@@ -582,10 +582,80 @@ pub fn run_to_end(command: &CommandSpec, size: PtySize) -> Result<PtyOutput, Pty
     drop(pair.slave);
 
     let mut reader = pair.master.try_clone_reader()?;
-    let mut bytes = Vec::new();
-    reader.read_to_end(&mut bytes)?;
-    let status = child.wait()?;
-    Ok(PtyOutput { bytes, status })
+    #[cfg(windows)]
+    {
+        // ConPTY keeps the output pipe open until ClosePseudoConsole.
+        // Drain concurrently so closing the console can flush its output.
+        let drain = thread::Builder::new()
+            .name("wmcterm-pty-dump".into())
+            .spawn(move || {
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes)?;
+                Ok::<_, std::io::Error>(bytes)
+            })?;
+        let status = child.wait();
+        drop(pair.master);
+        let bytes = drain
+            .join()
+            .map_err(|_| std::io::Error::other("PTY output reader stopped unexpectedly"))??;
+        Ok(PtyOutput {
+            bytes,
+            status: status?,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        let status = child.wait()?;
+        Ok(PtyOutput { bytes, status })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn conpty_dump_drains_final_output_on_exit() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let command = CommandSpec::new("cmd.exe").args(["/d", "/c", "echo CONPTY-OK"]);
+            let _ = tx.send(run_to_end(&command, PtySize::new(80, 24)));
+        });
+        let output = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.bytes).contains("CONPTY-OK"));
+    }
+
+    #[test]
+    fn conpty_actor_accepts_input_and_resize() {
+        let session = PtySession::spawn(
+            CommandSpec::new("cmd.exe").args(["/d", "/q", "/c", "set /p value= && set value"]),
+            PtySize::new(80, 24),
+        )
+        .unwrap();
+        session
+            .send(PtyCommand::Resize(PtySize::new(96, 28)))
+            .unwrap();
+        session
+            .send(PtyCommand::Input(b"conpty-roundtrip\r".to_vec()))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut output = Vec::new();
+        loop {
+            match session.events().recv_deadline(deadline).unwrap() {
+                PtyEvent::Output(bytes) => output.extend(bytes),
+                PtyEvent::Exited(status) => {
+                    assert!(status.success());
+                    break;
+                }
+                PtyEvent::Error(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert!(String::from_utf8_lossy(&output).contains("value=conpty-roundtrip"));
+    }
 }
 
 #[cfg(all(test, unix))]
