@@ -3391,7 +3391,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wmcterm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -3412,7 +3412,7 @@ dependencies = [
 
 [[package]]
 name = "wmcterm-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "serde",
@@ -3423,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "wmcterm-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3451,7 +3451,7 @@ dependencies = [
 
 [[package]]
 name = "wmcterm-claude"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3461,7 +3461,7 @@ dependencies = [
 
 [[package]]
 name = "wmcterm-codex"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "serde",
@@ -3477,7 +3477,7 @@ dependencies = [
 
 [[package]]
 name = "wmcterm-config"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "serde",
@@ -3487,7 +3487,7 @@ dependencies = [
 
 [[package]]
 name = "wmcterm-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3497,7 +3497,7 @@ dependencies = [
 
 [[package]]
 name = "wmcterm-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "serde",
@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "wmcterm-pty"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "flume",
@@ -3521,7 +3521,7 @@ dependencies = [
 
 [[package]]
 name = "wmcterm-renderer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3536,7 +3536,7 @@ dependencies = [
 
 [[package]]
 name = "wmcterm-session"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "serde",
@@ -3547,7 +3547,7 @@ dependencies = [
 
 [[package]]
 name = "wmcterm-surface"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror 2.0.20",
  "uuid",
@@ -3555,7 +3555,7 @@ dependencies = [
 
 [[package]]
 name = "wmcterm-terminal"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flume",
  "libghostty-vt",
