@@ -153,11 +153,7 @@ impl CodexPermissions {
             key,
             "approval_policy" | "approvals_reviewer" | "sandbox_mode"
         ) {
-            if key == "permissions"
-                || key.starts_with("permissions.")
-                || key == "sandbox_workspace_write"
-                || key.starts_with("sandbox_workspace_write.")
-            {
+            if is_managed_permission_table(key) {
                 return Err(BridgeError::Protocol(format!(
                     "managed Codex does not support permission override {key}"
                 )));
@@ -198,13 +194,8 @@ impl CodexPermissions {
             config.retain(|key, _| {
                 !matches!(
                     key.as_str(),
-                    "approval_policy"
-                        | "approvals_reviewer"
-                        | "sandbox_mode"
-                        | "permissions"
-                        | "sandbox_workspace_write"
-                ) && !key.starts_with("permissions.")
-                    && !key.starts_with("sandbox_workspace_write.")
+                    "approval_policy" | "approvals_reviewer" | "sandbox_mode"
+                ) && !is_managed_permission_table(key)
             });
         }
         params.insert("approvalPolicy".into(), self.approval_policy.clone());
@@ -236,6 +227,13 @@ impl CodexPermissions {
         }
         Ok(())
     }
+}
+
+fn is_managed_permission_table(key: &str) -> bool {
+    matches!(
+        key.split('.').next(),
+        Some("permissions" | "sandbox_workspace_write")
+    )
 }
 
 pub(super) fn control(
@@ -743,7 +741,7 @@ mod tests {
                 root_surface_id: "surface".into(),
                 codex_program: "codex".into(),
                 workspace_cwd: std::env::temp_dir(),
-                max_auto_depth: 2,
+                max_auto_depth: Some(2),
             };
             let worker = std::thread::spawn(move || {
                 relay(
@@ -804,7 +802,7 @@ mod tests {
                 root_surface_id: "surface".into(),
                 codex_program: "codex".into(),
                 workspace_cwd: "/tmp".into(),
-                max_auto_depth: 2,
+                max_auto_depth: Some(2),
             };
             let provider = std::thread::spawn(move || {
                 let mut socket = tungstenite::accept(upstream.accept().unwrap().0).unwrap();
@@ -1111,11 +1109,18 @@ mod tests {
                 "sandbox_workspace_write.network_access": true,
                 "permissions": {"default": "full-access"},
                 "permissions.default": "full-access", "sandbox_mode": "danger-full-access",
-                "approval_policy": "never", "approvals_reviewer": "auto_review", "model": "test-model"
+                "approval_policy": "never", "approvals_reviewer": "auto_review", "model": "test-model",
+                "apps.calendar.tools.calendar_create_event.approvals_reviewer": "user"
             }
         }});
         permissions.apply(&mut request).unwrap();
-        assert_eq!(request["params"]["config"], json!({"model": "test-model"}));
+        assert_eq!(
+            request["params"]["config"],
+            json!({
+                "model": "test-model",
+                "apps.calendar.tools.calendar_create_event.approvals_reviewer": "user"
+            })
+        );
         assert_eq!(request["params"]["sandbox"], "read-only");
         assert_eq!(request["params"]["approvalPolicy"], "on-request");
         assert!(request["params"].get("permissions").is_none());

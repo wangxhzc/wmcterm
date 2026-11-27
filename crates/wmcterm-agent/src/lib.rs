@@ -480,6 +480,8 @@ fn agent_management_command(kind: AgentKind, arguments: &[&str]) -> bool {
             | "--ask-for-approval"
             | "-a"
             | "--add-dir"
+            | "--remote"
+            | "--remote-auth-token-env"
             | "--image"
             | "-i"
             | "--enable"
@@ -509,11 +511,23 @@ fn agent_management_command(kind: AgentKind, arguments: &[&str]) -> bool {
                             | "completions"
                             | "mcp"
                             | "mcp-server"
+                            | "plugin"
+                            | "remote-control"
+                            | "doctor"
+                            | "queue"
+                            | "archive"
+                            | "unarchive"
+                            | "delete"
+                            | "migrate-rollouts"
+                            | "migrate-nfs-db"
+                            | "exec-server"
+                            | "cloud"
                             | "app-server"
                             | "app"
                             | "debug"
                             | "sandbox"
                             | "apply"
+                            | "a"
                             | "features"
                     ),
                     AgentKind::Claude => matches!(
@@ -530,6 +544,16 @@ fn agent_management_command(kind: AgentKind, arguments: &[&str]) -> bool {
                             | "mcp"
                             | "plugin"
                             | "plugins"
+                            | "auto-mode"
+                            | "gateway"
+                            | "import"
+                            | "logs"
+                            | "stop"
+                            | "kill"
+                            | "respawn"
+                            | "rm"
+                            | "purge"
+                            | "ultrareview"
                             | "setup-token"
                     ),
                 };
@@ -2543,6 +2567,14 @@ mod tests {
             "codex --version",
             "codex mcp list",
             "codex app-server",
+            "codex doctor",
+            "codex plugin list",
+            "codex remote-control status",
+            "codex queue --thread saved-session",
+            "codex archive saved-session",
+            "codex delete saved-session",
+            "codex migrate-rollouts --help",
+            "codex --remote ws://127.0.0.1:43123 plugin list",
             "codex --model gpt-test update",
             "codex -c model=codex login",
             "node /opt/codex/bin/codex.js update",
@@ -2551,6 +2583,12 @@ mod tests {
             "claude auth login",
             "claude plugin list",
             "claude setup-token",
+            "claude auto-mode",
+            "claude logs saved-session",
+            "claude respawn saved-session",
+            "claude stop saved-session",
+            "claude kill saved-session",
+            "claude rm saved-session",
             "node /opt/node_modules/@anthropic-ai/claude-code/cli.js update",
             "echo codex",
             "cat /tmp/codex",
@@ -2564,6 +2602,8 @@ mod tests {
             "codex fork",
             "codex exec review",
             "codex review",
+            "codex agents",
+            "codex --remote ws://127.0.0.1:43123 resume saved-session",
             "codex --model update",
             "codex -- update",
             "codex 'please update dependencies'",
@@ -2576,7 +2616,13 @@ mod tests {
                 "{command}"
             );
         }
-        for command in ["claude", "claude --resume", "claude -p update"] {
+        for command in [
+            "claude",
+            "claude --resume",
+            "claude -p update",
+            "claude agents",
+            "claude attach saved-session",
+        ] {
             assert_eq!(
                 AgentKind::from_process_command(command),
                 Some(AgentKind::Claude),

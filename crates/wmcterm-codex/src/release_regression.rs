@@ -14,7 +14,7 @@ fn config() -> BridgeConfig {
         root_surface_id: "surface".into(),
         codex_program: "codex".into(),
         workspace_cwd: std::env::temp_dir(),
-        max_auto_depth: 0,
+        max_auto_depth: Some(0),
     }
 }
 

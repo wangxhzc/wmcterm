@@ -248,7 +248,7 @@ mod tests {
             root_surface_id: "surface".into(),
             codex_program: "codex".into(),
             workspace_cwd: std::env::temp_dir(),
-            max_auto_depth: 2,
+            max_auto_depth: Some(2),
         }
     }
 
@@ -572,7 +572,7 @@ mod tests {
             root_surface_id: "surface".into(),
             codex_program: "codex".into(),
             workspace_cwd: std::env::temp_dir(),
-            max_auto_depth: 2,
+            max_auto_depth: Some(2),
         };
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());

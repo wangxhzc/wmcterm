@@ -534,8 +534,8 @@ pub struct BridgeConfig {
     pub root_surface_id: String,
     pub codex_program: PathBuf,
     pub workspace_cwd: PathBuf,
-    #[serde(default = "default_depth")]
-    pub max_auto_depth: usize,
+    #[serde(default)]
+    pub max_auto_depth: Option<usize>,
 }
 
 /// The subprocess arguments used by [`launch_codex_teams`]. Keeping this
@@ -597,8 +597,26 @@ fn has_explicit_cwd(args: &[String]) -> bool {
         })
 }
 
-const fn default_depth() -> usize {
-    2
+fn default_auto_split_depth(user_agent: Option<&str>) -> usize {
+    // The first product token contains the server version. Later tokens can
+    // include our own client version.
+    let server_version = user_agent
+        .and_then(|agent| agent.split_ascii_whitespace().next())
+        .and_then(|product| product.split_once('/'))
+        .and_then(|(_, version)| {
+            let mut parts = version.split('.');
+            let version = (
+                parts.next()?.parse::<u32>().ok()?,
+                parts.next()?.parse::<u32>().ok()?,
+                parts.next()?.parse::<u32>().ok()?,
+            );
+            parts.next().is_none().then_some(version)
+        });
+    if server_version.is_some_and(|version| version >= (0, 171, 0)) {
+        0
+    } else {
+        2
+    }
 }
 
 #[derive(Debug, Error)]
@@ -721,6 +739,7 @@ type Socket = WebSocket<MaybeTlsStream<std::net::TcpStream>>;
 
 pub struct CodexWatcher {
     config: BridgeConfig,
+    max_auto_depth: usize,
     known: HashSet<String>,
     depths: HashMap<String, usize>,
     pending: HashMap<String, Vec<SubagentThread>>,
@@ -738,6 +757,7 @@ pub struct CodexWatcher {
 impl CodexWatcher {
     pub fn new(config: BridgeConfig) -> Self {
         Self {
+            max_auto_depth: config.max_auto_depth.unwrap_or(0),
             config,
             known: HashSet::new(),
             depths: HashMap::new(),
@@ -823,6 +843,11 @@ impl CodexWatcher {
             };
             if response_matches(&value, initialize_id) {
                 ensure_success_response(&value, "initialize")?;
+                self.max_auto_depth = self.config.max_auto_depth.unwrap_or_else(|| {
+                    default_auto_split_depth(
+                        value.pointer("/result/userAgent").and_then(Value::as_str),
+                    )
+                });
                 break;
             }
             self.handle_server_value(socket, &value)?;
@@ -1098,7 +1123,7 @@ impl CodexWatcher {
             .unwrap_or(0);
         let depth = parent_depth.saturating_add(1).max(child.depth);
         self.depths.insert(child.thread_id.clone(), depth);
-        let maximum = self.config.max_auto_depth.min(ABSOLUTE_MAX_AUTO_DEPTH);
+        let maximum = self.max_auto_depth.min(ABSOLUTE_MAX_AUTO_DEPTH);
         if depth > maximum {
             self.opened.insert(child.thread_id);
             return Ok(());
@@ -1723,7 +1748,7 @@ mod tests {
             root_surface_id: "surface".into(),
             codex_program: "codex".into(),
             workspace_cwd: PathBuf::from("/tmp/project"),
-            max_auto_depth: default_depth(),
+            max_auto_depth: Some(2),
         }
     }
 
@@ -1976,7 +2001,7 @@ mod tests {
     }
 
     #[test]
-    fn loaded_threads_are_resumed_for_approval_delivery() {
+    fn native_panes_keep_child_thread_subscriptions_without_spawning_surfaces() {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
@@ -1987,9 +2012,11 @@ mod tests {
             let initialize = read_server_json(&mut socket);
             socket
                 .send(Message::Text(
-                    json!({"id": initialize["id"], "result": {}})
-                        .to_string()
-                        .into(),
+                    json!({"id": initialize["id"], "result": {
+                        "userAgent": "wmcterm/0.172.0 (Linux; x86_64) wmcterm/0.1.0"
+                    }})
+                    .to_string()
+                    .into(),
                 ))
                 .unwrap();
             assert_eq!(read_server_json(&mut socket)["method"], "initialized");
@@ -2020,7 +2047,7 @@ mod tests {
                 .send(Message::Text(
                     json!({
                         "id": loaded["id"],
-                        "result": {"data": ["existing-thread"], "nextCursor": null}
+                        "result": {"data": ["existing-thread", "child-thread"], "nextCursor": null}
                     })
                     .to_string()
                     .into(),
@@ -2043,13 +2070,47 @@ mod tests {
                     .into(),
                 ))
                 .unwrap();
+            let resume = read_server_json(&mut socket);
+            assert_eq!(resume["method"], "thread/resume");
+            assert_eq!(
+                resume["params"],
+                json!({"threadId": "child-thread", "excludeTurns": true})
+            );
+            let child = json!({
+                "id": resume["id"],
+                "result": {"thread": {
+                    "id": "child-thread",
+                    "source": {"subAgent": {"thread_spawn": {"parent_thread_id": "existing-thread"}}}
+                }}
+            });
+            socket
+                .send(Message::Text(child.to_string().into()))
+                .unwrap();
             server_stop.store(true, Ordering::Release);
         });
 
-        let mut watcher = CodexWatcher::new(test_config(endpoint));
+        let mut config = test_config(endpoint);
+        config.max_auto_depth = None;
+        let mut watcher = CodexWatcher::new(config);
         watcher.run_until(&stop).unwrap();
         assert_eq!(watcher.depths.get("existing-thread"), Some(&0));
+        assert_eq!(watcher.depths.get("child-thread"), Some(&1));
+        assert!(watcher.subscriptions.contains("child-thread"));
+        assert!(watcher.open_attempts.is_empty());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn native_pane_default_requires_a_supported_stable_server_version() {
+        for (user_agent, expected) in [
+            (None, 2),
+            (Some("wmcterm/0.170.0 wmcterm/0.172.0"), 2),
+            (Some("wmcterm/0.171.0-alpha.1"), 2),
+            (Some("wmcterm/0.171.0"), 0),
+            (Some("wmcterm/1.0.0"), 0),
+        ] {
+            assert_eq!(default_auto_split_depth(user_agent), expected);
+        }
     }
 
     #[test]
@@ -2487,7 +2548,7 @@ mod tests {
     #[test]
     fn configured_depth_is_capped_by_explicit_absolute_maximum() {
         let mut config = test_config("ws://127.0.0.1:1".into());
-        config.max_auto_depth = usize::MAX;
+        config.max_auto_depth = Some(usize::MAX);
         let mut watcher = CodexWatcher::new(config);
         watcher.observe(&json!({"id": "root"})).unwrap();
         watcher

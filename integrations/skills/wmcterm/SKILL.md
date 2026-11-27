@@ -209,7 +209,9 @@ from the currently focused UI item: the user may be viewing another workspace.
   permission mode. Never pass `bypassPermissions` or dangerous-skip flags.
 - Managed Claude interactive launches default to `--permission-mode manual`;
   an explicitly supplied safe permission mode takes precedence.
-- Codex 0.163.0 and Claude Code 2.1.304 are the checked integration versions.
+- Codex 0.172.0 and Claude Code 2.1.332 are the checked integration versions.
+- Managed Claude runs in the current terminal. Use Claude's native CLI for
+  `--bg`, `--background`, `--cloud`, `--environment`, `--desktop`, and `--tmux`.
 - Managed Claude rejects `--bare`, `--safe-mode`, `--restricted`, custom
   `--setting-sources`, and additional or discovered settings that enable
   `disableAllHooks` or `allowManagedHooksOnly`. Enabled `CLAUDE_CODE_SIMPLE` and
@@ -377,6 +379,11 @@ The sidebar scrollbar track extends to the bottom. The 32px blank context-menu
 area follows the last workspace as part of the scrollable list.
 
 ## Restore Agent sessions
+
+Managed Codex 0.171.0 and later stable releases use the native TUI for subagent
+views by default. Set `WMCTERM_CODEX_MAX_AUTO_DEPTH` before launch to opt into
+automatic wmcterm splits or set it to `0` to disable them. Thread subscriptions
+and centralized requests work in either layout.
 
 Managed Codex sessions with a saved managed restore record retain their original
 interactive, auto-review, or dangerous full-access mode after restarting wmcterm.

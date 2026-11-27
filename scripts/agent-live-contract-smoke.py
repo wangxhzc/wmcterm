@@ -41,7 +41,7 @@ class ModelFixture(BaseHTTPRequestHandler):
         if self.path.endswith("/responses"):
             calls = sum(path.endswith("/responses") for path, _ in self.server.requests)
             events = [{"type": "response.created", "response": {"id": f"resp-{calls}"}}]
-            if calls == 1:
+            if calls == 1 and not getattr(self.server, "plain_codex", False):
                 events.append({"type": "response.output_item.done", "item": {
                     "type": "function_call", "call_id": "ask-target", "name": "request_user_input",
                     "arguments": json.dumps({"questions": [{"id": "target", "header": "Target",

@@ -52,22 +52,28 @@ Validation includes tracker and RPC regressions plus
 The smoke uses a disposable Codex home, an independent GUI/socket and a loopback
 model fixture; it does not call paid APIs or modify existing workspaces.
 
-## Agent Release Compatibility (2026-10-20)
+## Agent Release Compatibility (2026-11-27)
 
-The audit uses installed Codex 0.163.0 and Claude Code 2.1.304, GitHub release
-tags, upstream source, and generated app-server schemas. Codex 0.163.0 fixes
-connection-bound request replies and cold resume of saved permissions/network
-grants, and enables instant turn interruption. Regression coverage checks the
+The audit uses installed Codex 0.172.0 and Claude Code 2.1.332, GitHub release
+tags, upstream source, and generated app-server schemas. Linux smoke tests cover
+real Codex TUI launch, managed restart, centralized input, Claude permission hook
+failures, and MCP elicitation. Codex 0.172.0 resolves connected-app tool reviewers
+per tool under upstream managed requirements. The proxy verifies the thread
+reviewer and forwards app configuration for upstream resolution.
+
+Codex 0.163.0 fixed connection-bound request replies and cold resume of saved
+permissions and network grants. It also enabled instant turn interruption.
+Regression coverage checks the
 watcher's same-connection replies and stale-connection cancellation. The managed
 permission profile continues to take precedence over restored settings, including
-whole-table sandbox overrides. Claude's public tree exposes plugins and mods,
-not the CLI core; core behavior remains a documented/runtime contract.
+whole-table sandbox overrides. Claude CLI behavior is verified against official
+documentation and runtime tests. The public repository provides plugins and mods.
 
 Claude PermissionRequest command hooks set `onFailure: "block"` (requires
 2.1.295+). Telemetry hooks retain non-blocking failures. UserPromptSubmit
 projects activity without storing prompt text. Managed launches reject detached,
-cloud, Desktop and tmux entry points. Background service sessions need a future
-explicit ownership/resume design before they can be managed safely.
+cloud (`--cloud` and `--environment`), Desktop and tmux entry points.
+Background service sessions require an explicit ownership and resume design.
 
 The OSC 7501 scanner keeps at most 64 records, evicts the least recently updated,
 validates hierarchical ids and base64/control-character limits, supports clear,
@@ -91,13 +97,22 @@ Permissions requests expose a separate `strict` decision, mapped to
 once/session choices retain their semantics. Test contracts use the installed
 generated schemas rather than copying assumptions from release notes.
 
-Sources: [Codex release](https://github.com/openai/codex/releases/tag/rust-v0.163.0),
-[permission protocol](https://github.com/openai/codex/blob/rust-v0.163.0/codex-rs/app-server-protocol/src/protocol/v2/permissions.rs),
-[Claude release](https://github.com/anthropics/claude-code/releases/tag/v2.1.304),
+[Codex release](https://github.com/openai/codex/releases/tag/rust-v0.172.0),
+[app tool reviewers](https://github.com/openai/codex/pull/62360),
+[permission protocol](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/app-server-protocol/src/protocol/v2/permissions.rs),
+[Claude release](https://github.com/anthropics/claude-code/releases/tag/v2.1.332),
 [Claude hooks](https://code.claude.com/docs/en/hooks),
 [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status).
 
 ## Managed Codex Turn State
+
+The watcher reads the upstream version from the app-server `initialize`
+response. Starting with Codex 0.171.0 stable, new child threads are presented
+inside the native TUI by default. Older and unidentified versions default to
+two levels of wmcterm splits. An explicit `WMCTERM_CODEX_MAX_AUTO_DEPTH`
+overrides either default. The depth limit governs new surfaces. The watcher
+subscribes to loaded and announced threads in both layouts, and saved child
+surfaces reconnect through the existing restore path.
 
 The permission proxy projects verified app-server `turn/started` and
 `turn/completed` notifications into the shared Agent event reducer. The UI
@@ -293,7 +308,7 @@ thread. Explicit native resume remains available as a user-selected alternative.
 
 ## Hook and Input Integration
 
-The release baseline is Codex 0.163.0 and Claude Code 2.1.304. Claude command
+The tested releases are Codex 0.172.0 and Claude Code 2.1.332. Claude command
 hooks use native executable-plus-args invocation, retaining `onFailure: block`
 for permissions. Explicit reinstall removes obsolete wmcterm shell entries while
 preserving unrelated hooks. No worktree creation/removal hooks are installed:
@@ -421,6 +436,8 @@ The local `portable-pty` 0.9.0 patch disables ConPTY cursor inheritance.
 Each surface starts with its own VT cursor, and a surface closed immediately
 after spawn can shut down before an inherited-cursor query would be answered.
 The PTY reader continues draining Windows output while the pseudoconsole closes.
+The one-shot `dump` path waits for the child and closes ConPTY while its reader
+continues draining, then returns the final output and exit status.
 
 ## Validation
 

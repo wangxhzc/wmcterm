@@ -315,11 +315,14 @@ agent ID 跟踪后台子 Agent；只要任一子 Agent 仍活动，Workspace 就
 ### 托管 Agent 与运行模式
 
 `wmcterm codex-teams [CODEX_ARG...]` 会启动实验性的私有 Codex app-server，并连接
-根 Codex TUI。子 Agent 的线程创建事件会生成原生 wmcterm 窗格且不抢夺焦点：第一个
-窗格在右侧打开，后续 Agent 向下打开。自动展开默认最多两层，可通过
-`WMCTERM_CODEX_MAX_AUTO_DEPTH` 限制。此集成要求 Codex CLI 提供
+根 Codex TUI。Codex 0.171.0 及更新稳定版默认由原生 TUI 展示子 Agent。旧版和
+无法识别服务端版本时，wmcterm 默认自动分窗至多两层。
+设置 `WMCTERM_CODEX_MAX_AUTO_DEPTH=2` 可在任意版本启用两层独立分窗，
+设为 `0` 可关闭自动分窗。独立窗格在右侧或下方打开，不抢夺焦点。
+线程订阅、集中审批、问答和已保存子窗格的恢复在两种布局下均可使用。
+此集成要求 Codex CLI 提供
 `app-server --listen` 和 `--remote` 选项，以及带 `approvalsReviewer` 的线程恢复协议
-（已核验 Codex 0.163.0）。集成或权限核验失败会显示错误，不再自动回退到普通 TUI。
+（已核验 Codex 0.172.0）。集成或权限核验失败会显示错误，不再自动回退到普通 TUI。
 退出后的终端可按 Enter 重试；需要独立恢复时，用户可另开 Shell 执行
 `codex resume <会话ID>`，或显式添加 `--approve-for-me` 选择自动审查。
 如果长时间运行期间最后创建的子 Agent 窗格已被关闭，后续线程会自动回退到仍存活的
@@ -330,6 +333,11 @@ transcript 加载到监视器。它识别所有携带线程 ID 的 `thread/*` �
 线程列表，因此遗漏的 resume 通知不会永久绕过审批桥。
 托管 Codex 默认以 `--ask-for-approval on-request --sandbox workspace-write` 启动：
 普通工作区操作无需提示即可进行，沙箱外请求则路由至 wmcterm 的集中式审批 UI。
+在 Windows 上，请先为 Codex 配置可用的原生沙箱。若 app-server 返回 `readOnly`
+而启动模式要求 `workspaceWrite`，wmcterm 会停止启动。在支持的机器上可配置
+Codex 的 `windows.sandbox`，例如按上游说明选择受限令牌模式
+`windows.sandbox = "unelevated"`。
+[Codex Windows 沙箱配置](https://learn.chatgpt.com/docs/windows/windows-sandbox)
 需要自动审查权限请求时，可从命令面板选择“新建 Codex/Claude Code（自动审查）”，
 或运行 `wmcterm agent --mode unattended codex|claude`。该模式使用 provider 原生的
 自动审查能力：Codex 使用 `--approve-for-me`（该参数自身启用 `workspace-write`
@@ -338,11 +346,12 @@ transcript 加载到监视器。它识别所有携带线程 ID 的 `thread/*` �
 Claude Code 2.1.268 起，`-p`/`--print` 也会触发 `PermissionRequest` Hook。
 托管 Claude 交互启动默认显式传入 `--permission-mode manual`，避免新版 Claude
 默认 auto 模式改变交互入口的行为；用户显式指定的安全权限模式仍保留。
-已核验 Claude Code 2.1.304；旧名称 `default` 仍可显式使用。
+已核验 Claude Code 2.1.332。旧名称 `default` 仍可显式使用。
 Claude 2.1.295+ 的审批 Hook 使用 `onFailure: "block"`，启动失败、崩溃或超时会
 拒绝请求；普通状态 Hook 不阻断操作。`UserPromptSubmit` 会及时更新运行状态，
-不保存用户提示内容。托管入口拒绝 `--bg` / `--background`、`--cloud`、`--desktop`
-和 `--tmux`，避免会话脱离当前终端；原生后台会话暂不纳入托管恢复。
+不保存用户提示内容。托管入口要求会话归属当前终端，因此拒绝
+`--bg` / `--background`、`--cloud`、`--environment`、`--desktop` 和 `--tmux`。
+原生后台会话由 Claude Code 管理。
 托管入口拒绝 `--bare`、`--safe-mode`、`--restricted` 和自定义 `--setting-sources`，
 并检查 `--settings` JSON/文件以及发现的用户、项目设置，拒绝启用
 `disableAllHooks` 或 `allowManagedHooksOnly`。继承的 `CLAUDE_CODE_SIMPLE` /
@@ -407,6 +416,8 @@ Workspace cwd 显式传给私有 app-server 的远程 TUI。Codex 0.149.1 至 0.
 Codex 0.158.0 的 `thread/settings/update` 和 `turn/settings/update` 同样受代理约束：
 权限、审批 reviewer 和 cwd 的非空更新会在转发前被拒绝，需通过 wmcterm 以所需模式和
 工作目录重新启动。模型等普通设置仍可更新；未核验的线程不能更新设置。
+Codex 0.172.0 起，连接应用的工具可以配置独立的审批 reviewer。wmcterm 核验线程级
+reviewer；匹配到应用工具的请求由 Codex 按工具配置和上游托管策略选择 reviewer。
 `turn/start` 同样不能改变已核验的 cwd 和 `runtimeWorkspaceRoots`；相同值和 null
 会在转发前移除，保留服务端已核验的线程设置。旧协议未返回根路径时按空列表处理。
 已对照 Codex 0.163.0 协议核验恢复订阅：watcher 不覆盖线程保存的 cwd、权限或
@@ -674,7 +685,9 @@ scripts/runtime-control-smoke.sh
 xvfb-run -a python3 scripts/session-checkpoint-smoke.py target/debug/wmcterm
 python3 scripts/codex-permissions-smoke.py
 python3 scripts/codex-release-smoke.py
-# Checked with Codex 0.163.0; launch and restore tests never start model turns:
+# Checked with Codex 0.172.0; native pane test uses a loopback model fixture:
+xvfb-run -a python3 scripts/codex-tui-launch-smoke.py target/debug/wmcterm --native-pane
+# Launch and restore tests below start no model turns:
 xvfb-run -a python3 scripts/codex-tui-launch-smoke.py
 xvfb-run -a node scripts/claude-notifications-smoke.mjs target/debug/wmcterm
 xvfb-run -a node scripts/claude-input-smoke.mjs target/debug/wmcterm

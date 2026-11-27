@@ -98,6 +98,11 @@ impl WmctermApplication {
                     "failure": "no automatic permission downgrade; Enter retries an exited terminal",
                     "legacy": "missing managed restore record uses interactive provider resume"
                 },
+                "codex_child_layout": {
+                    "default": "native TUI on Codex 0.171.0+ stable; two split levels on older or unidentified versions",
+                    "auto_split_depth_env": "WMCTERM_CODEX_MAX_AUTO_DEPTH",
+                    "max_auto_split_depth": wmcterm_codex::ABSOLUTE_MAX_AUTO_DEPTH
+                },
                 "claude_launch": {
                     "interactive_permission_mode": "manual",
                     "unattended_permission_mode": "auto",
@@ -109,7 +114,7 @@ impl WmctermApplication {
                     "auto_denials": "PermissionDenied is informational; never retries or creates approval buttons",
                     "directory_events": "root CwdChanged and DirectoryAdded update session metadata; child directories cannot change the root",
                     "prompt_submission_event": true,
-                    "detached_modes": "bg, background, cloud, desktop and tmux rejected"
+                    "detached_modes": "bg, background, cloud, environment, desktop and tmux rejected"
                 },
                 "codex_input": {
                     "methods": ["item/tool/requestUserInput", "mcpServer/elicitation/request"],

@@ -171,12 +171,13 @@ fn print_help() {
          \x20 wmcterm agent [--mode interactive|unattended|full-access] claude|codex [ARG...]\n\
          \x20 wmcterm codex-teams [CODEX_ARG...]\n\
          \x20   Codex defaults: --ask-for-approval on-request --sandbox workspace-write\n\
+         \x20   Codex 0.171+ uses native panes by default; set WMCTERM_CODEX_MAX_AUTO_DEPTH to auto-split\n\
          \x20   Claude interactive defaults: --permission-mode manual (explicit modes are preserved)\n\
          \x20   Auto review (--mode unattended): Codex --approve-for-me/workspace-write; Claude --permission-mode auto\n\
          \x20   --mode full-access is blocked in CLI and requires UI-authorized flow\n\
          \x20   Managed Codex/Claude bypass options are rejected\n\
          \x20   Managed Claude rejects hook-disabling modes, settings sources, settings and environment\n\
-         \x20   Managed Claude rejects --bg/--background, --cloud, --desktop and --tmux\n\
+         \x20   Managed Claude rejects --bg/--background, --cloud, --environment, --desktop and --tmux\n\
          \x20   Managed Codex restores its saved mode and Teams bridge after restart\n\
          \x20   Remote /resume permissions are applied and verified server-side; failures do not downgrade\n\
          \x20   Managed Codex rejects in-session permission/cwd settings updates; restart with the desired profile\n\
@@ -409,8 +410,7 @@ fn codex_teams_config(
         workspace_cwd: env::current_dir().context("could not determine the Codex workspace cwd")?,
         max_auto_depth: max_auto_depth
             .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(2)
-            .min(wmcterm_codex::ABSOLUTE_MAX_AUTO_DEPTH),
+            .map(|depth| depth.min(wmcterm_codex::ABSOLUTE_MAX_AUTO_DEPTH)),
     })
 }
 
@@ -1270,10 +1270,10 @@ fn plan_claude_launch_args(mode: AgentRunMode, args: &[String]) -> Result<Vec<St
         let option = argument.split('=').next().unwrap_or(argument);
         if matches!(
             option,
-            "--bg" | "--background" | "--cloud" | "--desktop" | "--tmux"
+            "--bg" | "--background" | "--cloud" | "--environment" | "--desktop" | "--tmux"
         ) {
             bail!(
-                "Claude option {option} detaches from the managed terminal and is not supported; start an interactive session instead"
+                "Claude option {option} detaches from the managed terminal; use the native claude command for this mode"
             );
         }
         if matches!(
@@ -3399,7 +3399,7 @@ mod tests {
         );
         assert_eq!(
             config.max_auto_depth,
-            wmcterm_codex::ABSOLUTE_MAX_AUTO_DEPTH
+            Some(wmcterm_codex::ABSOLUTE_MAX_AUTO_DEPTH)
         );
     }
 
@@ -3653,6 +3653,8 @@ mod tests {
             "--background",
             "--bg=true",
             "--cloud",
+            "--environment",
+            "--environment=ccpool_example",
             "--desktop",
             "--tmux=classic",
         ] {
