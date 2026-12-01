@@ -14202,6 +14202,11 @@ fn is_manual_agent_resume_command(command: &str) -> bool {
     command.contains(MANUAL_AGENT_RESUME_MARKER)
 }
 
+#[cfg(not(windows))]
+fn manual_agent_resume_shell() -> std::ffi::OsString {
+    env::var_os("SHELL").unwrap_or_else(|| "sh".into())
+}
+
 fn manual_agent_resume_command(resume: &str) -> String {
     #[cfg(windows)]
     {
@@ -14228,7 +14233,7 @@ fn manual_agent_resume_command(resume: &str) -> String {
     }
     #[cfg(not(windows))]
     {
-        let shell = env::var_os("SHELL").unwrap_or_else(|| "sh".into());
+        let shell = manual_agent_resume_shell();
         format!(
             "{MANUAL_AGENT_RESUME_MARKER}=1 {resume}; exec {} -l",
             shell_quote_command(&shell.to_string_lossy())
@@ -15111,13 +15116,36 @@ fn terminal_target_in_line(
     let trimmed = token.trim_start_matches(|character: char| {
         matches!(character, '"' | '\'' | '<' | '(' | '[' | '{')
     });
-    let trimmed = trimmed.trim_end_matches(|character: char| {
-        matches!(
-            character,
-            '"' | '\'' | '>' | ')' | ']' | '}' | '.' | ',' | ';' | '!' | '?'
-        )
-    });
-    let trimmed_start = start + token.find(trimmed)?;
+    let prefix_len = token.len() - trimmed.len();
+    let closing_parenthesis = if token[..prefix_len].ends_with('(') {
+        let mut depth = 0;
+        trimmed
+            .char_indices()
+            .find_map(|(index, character)| match character {
+                '(' => {
+                    depth += 1;
+                    None
+                }
+                ')' if depth == 0 => Some(index),
+                ')' => {
+                    depth -= 1;
+                    None
+                }
+                _ => None,
+            })
+    } else {
+        None
+    };
+    let trimmed = match closing_parenthesis {
+        Some(index) => &trimmed[..index],
+        None => trimmed.trim_end_matches(|character: char| {
+            matches!(
+                character,
+                '"' | '\'' | '>' | ')' | ']' | '}' | '.' | ',' | ';' | '!' | '?'
+            )
+        }),
+    };
+    let trimmed_start = start + prefix_len;
     if clicked_byte < trimmed_start || clicked_byte >= trimmed_start + trimmed.len() {
         return None;
     }
@@ -15539,6 +15567,53 @@ mod tests {
         assert!(!can_preserve_manual_resume(&state, &sessions, terminal));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn manual_resume_shell_handoff_clears_the_saved_agent_and_command() {
+        let mut state = AppState::new("restore", env::current_dir().unwrap());
+        let surface = state.surfaces.values_mut().next().unwrap();
+        let SurfaceKind::Terminal(terminal) = surface.kind else {
+            panic!("terminal");
+        };
+        let surface_id = surface.id;
+        surface.agent = Some(wmcterm_core::AgentMetadata {
+            name: "codex".into(),
+            state: AgentState::Idle,
+            session_id: Some("restored-thread".into()),
+            run_mode: AgentRunMode::Interactive,
+        });
+        let mut app = WmctermApplication::new_configured(
+            AppEventProxy::Headless,
+            Config::default(),
+            Some(state),
+            HashMap::from([(terminal, "exit".into())]),
+            HashMap::new(),
+            None,
+            HashMap::new(),
+            HashMap::new(),
+            false,
+        )
+        .unwrap();
+        let resume = manual_agent_resume_command("codex resume restored-thread");
+        let shell = manual_agent_resume_shell();
+        let wrapper = format!("{} -lc {resume}", shell.to_string_lossy());
+        app.commands.insert(terminal, resume.clone());
+
+        assert!(!app.update_foreground_agent(terminal, &[]));
+        assert!(!app.update_foreground_agent(terminal, &[wrapper]));
+        assert_eq!(
+            app.session_snapshot(false).terminals[0].command.as_deref(),
+            Some(resume.as_str())
+        );
+
+        let login_shell = format!("{} -l", shell.to_string_lossy());
+        assert!(app.update_foreground_agent(terminal, &[login_shell]));
+        let saved = app.session_snapshot(false);
+        assert!(saved.app.surfaces[&surface_id].agent.is_none());
+        assert!(saved.terminals[0].agent.is_none());
+        assert!(restored_terminal_command(&saved.terminals[0]).is_none());
+    }
+
     #[test]
     fn restoring_explicit_agent_launch_preserves_its_mode() {
         let mut state = AppState::new("restore", PathBuf::from("/tmp"));
@@ -15882,6 +15957,27 @@ mod tests {
             Some(TerminalOpenTarget::Path(PathBuf::from("/tmp/report.txt")))
         );
         assert_eq!(terminal_target_in_line("ordinary", 3, cwd), None);
+    }
+
+    #[test]
+    fn terminal_path_detection_stops_at_the_closing_parenthesis_before_prose() {
+        let cwd = Path::new("/work/project");
+        for path in [
+            "dingtalk-export/exports/work-reports/2026-11-01至2026-11-30每日工作周报.md",
+            "reports/工作周报(修订版).md",
+            "reports/工作周报(修订版)",
+        ] {
+            let line = format!("查看周报 ({path})。7 位联系人的事项已更新");
+            let path_start = line.find(path).unwrap();
+            let path_end = path_start + path.len();
+            assert_eq!(
+                terminal_target_in_line(&line, path_start, cwd),
+                Some(TerminalOpenTarget::Path(cwd.join(path)))
+            );
+            for outside in [path_start - 1, path_end, path_end + ")。".len()] {
+                assert_eq!(terminal_target_in_line(&line, outside, cwd), None);
+            }
+        }
     }
 
     #[test]

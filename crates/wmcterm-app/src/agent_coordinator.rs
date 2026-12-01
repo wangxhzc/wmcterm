@@ -727,6 +727,24 @@ impl WmctermApplication {
         terminal: TerminalId,
         commands: &[String],
     ) -> bool {
+        // A resumed Agent can share the non-interactive wrapper's process
+        // group and never appear in the foreground chain. The wrapper execs
+        // the login shell on exit, changing the terminal root's command line.
+        #[cfg(target_os = "linux")]
+        let resume_finished = self
+            .commands
+            .get(&terminal)
+            .is_some_and(|command| is_manual_agent_resume_command(command))
+            && commands.last().is_some_and(|root| {
+                root == &format!("{} -l", manual_agent_resume_shell().to_string_lossy())
+            });
+        #[cfg(not(target_os = "linux"))]
+        let resume_finished = false;
+        if resume_finished {
+            self.close_agent_session_for_terminal(terminal, "Agent returned to the shell".into());
+            self.clear_manual_agent_resume_after_terminal_exit(terminal);
+        }
+
         self.claude_hook_modes.retain(|id, (lifecycle, _, _)| {
             self.terminals
                 .get(id)
@@ -757,7 +775,7 @@ impl WmctermApplication {
         });
         let previous = self.foreground_agents.get(&terminal).copied();
         if previous == detected {
-            return false;
+            return resume_finished;
         }
         match detected {
             Some((agent, run_mode)) => {
