@@ -438,3 +438,8 @@ Use `wmcterm execution get EXECUTION_UUID` to find node IDs and
 `wmcterm run transcript RUN_UUID`. These platform Run IDs are distinct from the
 terminal surface IDs used by interactive Codex or Claude. `wmcterm service status`
 reports the current backend execution gate.
+
+`wmcterm run diagnose RUN_UUID` provides the evidence for an uncertain Run.
+Keep the write lease while any required evidence remains unavailable. A
+structured input request accepts a JSON answer file through
+`wmcterm request reply REQUEST_UUID REVISION ANSWERS_JSON_FILE`.

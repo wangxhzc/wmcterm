@@ -36,3 +36,16 @@ pub fn run_fixture() -> anyhow::Result<()> {
     let host = runner::FixtureHost::from_args()?;
     server::run(scheduler::Dispatch::Fixture(std::sync::Arc::new(host)))
 }
+
+#[cfg(target_os = "linux")]
+pub fn check_host() -> anyhow::Result<()> {
+    let status = containment::current_capabilities();
+    println!("{}", serde_json::to_string_pretty(&status)?);
+    anyhow::ensure!(
+        status["cgroup_v2"] == true
+            && status["unavailable"] == serde_json::json!([])
+            && status["not_enabled"] == serde_json::json!([]),
+        "runner resource delegation is unavailable"
+    );
+    Ok(())
+}

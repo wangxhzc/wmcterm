@@ -51,7 +51,8 @@ fn claim(
           AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks ancestor ON ancestor.id=d.requires_task_id
            WHERE d.task_id=t.id AND ancestor.state!='succeeded')
           AND NOT EXISTS(SELECT 1 FROM runs r JOIN nodes rn ON rn.id=r.node_id JOIN executions re ON re.id=rn.execution_id
-           WHERE re.task_id=t.id AND r.state='uncertain')
+           WHERE re.task_id=t.id AND r.state='uncertain' AND NOT EXISTS(
+               SELECT 1 FROM operation_intents i WHERE i.resource_id=r.id AND i.resource_type='run' AND i.kind='run.reconcile' AND i.state='done'))
           AND (SELECT COUNT(*) FROM runs WHERE state IN ('claimed','starting','running','waiting_input','stopping'))<4
           AND (SELECT COUNT(*) FROM runs r JOIN nodes rn ON rn.id=r.node_id
            JOIN executions re ON re.id=rn.execution_id JOIN tasks rt ON rt.id=re.task_id

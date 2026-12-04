@@ -203,3 +203,27 @@ P1 收口已提交为 `f641edeb0dc608648c3c95843dd5a51de466c9db`（本地），�
 - `python3 -B scripts/orchestration-runtime-smoke.py --cli target/debug/wmcterm --fixture target/debug/examples/wmctermd-runtime-fixture --gui`。Fake、正式调度、Run/Session/Turn、写租约以及原生 GUI 草稿与重开通过。
 - 上述验收脚本带 `--codex` 和 `--unit` 在临时单元执行实际 Codex 链路。通过真实工具落盘、访问隔离、资源记录、CLI 拒绝审批、关闭并重新打开原生 GUI 后处理同一待审批、同一 Session 多轮、主动中断、App Server 异常退出、SQLite 完成写入失败和 daemon SIGKILL 恢复。
 - `xvfb-run -a python3 -B scripts/orchestration-p1-smoke.py --gui --p2-catalog`、`scripts/runtime-control-smoke.sh target/debug/wmcterm`、`scripts/ui-smoke.sh`、`scripts/window-state-smoke.sh` 均通过。保留现有未使用依赖清单警告。宿主验证未覆盖 Windows 或 macOS。
+
+### P2 收口逐项复核
+
+保留已验收核心在本地提交 `fba22f74f0e59e0bf633ab92a047c702a082d2a4`，其父提交为 `f641edeb0dc608648c3c95843dd5a51de466c9db`。应用版本 `0.1.1`，真实协议固定 Codex `0.174.0`。当前收口范围为 daemon 主机检测、恢复与租约、Codex 工具摘要、Git 核查、CLI/GUI、测试脚本及原有设计文档。
+
+| 任务 | 当前验收证据 | 尚未满足 |
+| --- | --- | --- |
+| P2-00 | Codex 与 Fake 共用 Provider 接口和正式调度，内置单节点与不可变 revision 已验证。 | 生产资源配额配置及策略校验。 |
+| P2-01 | 工作区测试覆盖协议解析、请求关联、乱序、超限及未知反向请求。Runner 分离并限制 stderr 采样。 | 生产 stderr 脱敏、保留和诊断。 |
+| P2-02 | 固定握手、命名权限核验、实际 Turn、同线程继续、中断及工具摘要。 | 生产在线会话历史核验。 |
+| P2-03 | 瞬时系统单元中的真实普通用户 Runner 已验证 cgroup 资源、实际隔离和清场。新增 `check-host`。 | 当前用户管理器子树仍缺活跃 CPU 委托。配置已加载，下次激活后待验证。 |
+| P2-04 | 真实 App Server 已验证 CLI/GUI 拒绝、超时拒绝、结构化答案、旧 revision 拒绝、GUI 重开后处理同一请求及审批确认写入失败。 | 正向批准与线上外层边界，完整并发、连接及 epoch 故障组合。 |
+| P2-05 | 任务版本、依赖校验、自动分配受管目录、显式绑定、幂等、运行取消与新批次重试。 | 完整多客户端压力测试。 |
+| P2-06 | 事务认领、全局和项目限制、Worktree 写租约、暂停、优先级老化、轮转及最短重试退避。 | 合成时钟与突发入队的完整资源上限测试。 |
+| P2-07 | 实际 Runner 进程异常、daemon SIGKILL、工具变更后提交失败、审批确认写入失败、脏目录协调拒绝及清场后的人工解封与新批次。保留旧 Run 与处置事件。 | 认领、启动、Turn 和审批发送前后的完整矩阵，磁盘满，跨生产单元处置。 |
+| P2-08 | 原生操作视图支持草稿、状态、历史、待审批、继续、结束、中断及异常证据。GUI 重开可处理仍待决的真实审批。 | 独立 Task/Run 面板与完整中英文、组合字符和焦点矩阵。 |
+| P2-09 | Fake、真实 Codex 本机 SSE、原生 GUI 与真实离线 Codex 链路通过。 | 在线模型端到端，尚未执行。 |
+| P2-10 | Trace 用量累计去重路径、有界输出、归一化工具完成摘要、资源计量与异常原因。 | 完整日志脱敏与留存，慢客户端和可观测性压力验证。 |
+
+当前生产门未通过，生产后台执行入口仍关闭。本轮只使用合成数据和本机 SSE，未读取现有 Codex 登录凭据或调用在线模型。
+
+宿主回归通过 `cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、`cargo clippy --offline -p wmcterm-daemon --all-targets --features runtime-fixture -- -D warnings`、`cargo test --offline --workspace`（482 通过、0 失败、3 个宿主用例默认忽略）、`cargo build --offline --release --bin wmcterm`、`cargo build --offline --release -p wmcterm-daemon`。Fake 及真实 Codex 集成复用 `scripts/orchestration-runtime-smoke.py --gui`，真实分支在瞬时单元加 `--unit` 和 `--codex`。 `xvfb-run -a python3 -B scripts/orchestration-p1-smoke.py --gui --p2-catalog`、`scripts/runtime-control-smoke.sh target/debug/wmcterm`、`scripts/ui-smoke.sh`、`scripts/window-state-smoke.sh` 均通过。 `wmctermd check-host` 在当前用户临时单元实测以非零退出并报告缺少 CPU 控制器，符合 fail-closed 设计。
+
+最终宿主瞬时单元 `wmcterm-verify-runtime-1796381639.service` 返回成功。真实 Codex 审批确认写入故障保留 uncertain 请求和写租约，Git 干净也无法解封；工具写入后的失败在保留产物并核实基线后可以显式协调，原 Run 历史保留。

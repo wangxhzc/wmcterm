@@ -32,10 +32,19 @@ class Fixture(BaseHTTPRequestHandler):
             return
         approval = "request fixture approval" in prompt
         measurement = "measure fixture isolation" in prompt
-        call_id = "host-approval" if approval else "host-isolation"
+        structured = "request fixture input" in prompt
+        call_id = "host-input" if structured else ("host-approval" if approval else "host-isolation")
         result = next((i for i in inputs if i.get("type") == "function_call_output"
                        and i.get("call_id") == call_id), None)
-        if (approval or measurement) and result is None:
+        if structured and result is None:
+            tools = {t.get("name") for t in body.get("tools", [])}
+            assert "request_user_input" in tools, tools
+            item = {"type": "function_call", "call_id": call_id, "name": "request_user_input",
+                    "arguments": json.dumps({"questions": [{"id": "choice", "header": "Color",
+                        "question": "Which synthetic color?", "options": [
+                            {"label": "Saffron", "description": "Warm"},
+                            {"label": "Indigo", "description": "Cool"}]}]})}
+        elif (approval or measurement) and result is None:
             tools = {t.get("name") for t in body.get("tools", [])}
             name = "exec_command" if "exec_command" in tools else "shell_command"
             assert name in tools
@@ -47,6 +56,8 @@ class Fixture(BaseHTTPRequestHandler):
             item = {"type": "function_call", "call_id": call_id, "name": name,
                     "arguments": json.dumps(args)}
         else:
+            if structured and result:
+                self.server.structured_result = result.get("output")
             if measurement and result:
                 raw = result.get("output", "")
                 if not isinstance(raw, str):

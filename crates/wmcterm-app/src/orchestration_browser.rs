@@ -36,6 +36,11 @@ pub(crate) enum Action {
 pub(crate) enum Prompt {
     TaskTitle(String),
     TaskSpec(String, String),
+    Reconcile {
+        run: String,
+        revision: i64,
+        view: View,
+    },
     Answers {
         request: String,
         revision: i64,
@@ -54,6 +59,11 @@ impl Prompt {
         match self {
             Self::TaskTitle(_) => label(lang, "Task title", "任务标题"),
             Self::TaskSpec(..) => label(lang, "Task instructions", "任务说明"),
+            Self::Reconcile { .. } => label(
+                lang,
+                "Record the checked effects and authorize release",
+                "记录已核查的副作用并授权解除写租约",
+            ),
             Self::Answers { .. } => label(
                 lang,
                 "Enter answers as a JSON object",
@@ -71,6 +81,15 @@ impl Prompt {
                 json!({"project_id":project,
                  "title":title,"spec":input}),
                 View::Tasks(project),
+            ),
+            Self::Reconcile {
+                run,
+                revision,
+                view,
+            } => command(
+                "run.reconcile",
+                json!({"run_id":run,"expected_revision":revision,"operator_note":input,"decision":"release_for_retry"}),
+                view,
             ),
             Self::Answers {
                 request,
@@ -311,6 +330,60 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
             if let Some(reason) = run["reason_code"].as_str() {
                 rows.push(item(reason, Action::None));
             }
+            if run["state"] == "uncertain" {
+                let diagnostic = rpc("run.diagnose", json!({"run_id":id}))?;
+                let proof = &diagnostic["evidence"];
+                for (key, title) in [
+                    (
+                        "scope_empty",
+                        t("Runner scope empty", "Runner 作用域已清空"),
+                    ),
+                    (
+                        "git_baseline_clean",
+                        t("Git baseline clean", "Git 基线干净"),
+                    ),
+                    (
+                        "connections_closed",
+                        t("Old connections closed", "旧连接已关闭"),
+                    ),
+                    (
+                        "side_effects_bounded",
+                        t("Known operation scope", "已核实操作范围"),
+                    ),
+                ] {
+                    rows.push(item(
+                        format!(
+                            "{title} · {}",
+                            if proof[key] == true {
+                                t("verified", "已验证")
+                            } else {
+                                t("pending", "待核实")
+                            }
+                        ),
+                        Action::None,
+                    ));
+                }
+                for intent in diagnostic["operation_intents"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    rows.push(item(
+                        format!("{} · {}", text(intent, "kind"), text(intent, "state")),
+                        Action::None,
+                    ));
+                }
+                if diagnostic["can_release_for_retry"] == true {
+                    rows.push(item(
+                        t("Reconcile and release for retry", "协调并释放租约"),
+                        Action::Prompt(Prompt::Reconcile {
+                            run: id.clone(),
+                            revision: number(&run, "revision"),
+                            view: view.clone(),
+                        }),
+                    ));
+                }
+            }
             if run["state"] == "waiting_input" {
                 rows.push(item(
                     t("Continue", "继续"),
@@ -366,6 +439,17 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
             if !session.is_empty() {
                 let turns = rpc("turn.list", json!({"session_id":session}))?;
                 for turn in items(&turns) {
+                    if run["state"] == "running" && turn["state"] == "running" {
+                        rows.push(item(
+                            t("Interrupt current Turn", "中断当前轮次"),
+                            command(
+                                "run.interrupt",
+                                json!({"run_id":id,"session_id":session,"active_turn_id":turn["id"],
+                                "expected_revision":run["revision"]}),
+                                view.clone(),
+                            ),
+                        ));
+                    }
                     rows.push(item(
                         format!(
                             "{} · {} · {} {}",
@@ -380,6 +464,17 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
             }
             let transcript = rpc("run.transcript", json!({"run_id":id,"limit":25}))?;
             for output in items(&transcript) {
+                if let Some(tool) = output["item"]["tool"].as_str() {
+                    rows.push(item(
+                        format!(
+                            "{} · {} · {}",
+                            t("Tool", "工具"),
+                            tool,
+                            text(&output["item"], "status")
+                        ),
+                        Action::None,
+                    ));
+                }
                 let delta = text(&output["item"], "delta");
                 for line in delta.lines().take(10) {
                     rows.push(item(

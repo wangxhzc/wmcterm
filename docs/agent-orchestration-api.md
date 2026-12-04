@@ -125,3 +125,13 @@ Linux 的 `wmctermd` 在私有数据目录下使用 `daemon.sock` 和 `SO_PEERCR
 - `run.list` 按 `node_id` 查询，`run.get` 返回 Run 状态、revision、Session ID 和汇总资源。继续与结束要求 `waiting_input`、当前 Session 和 revision。中断要求当前平台 Turn ID，字段为 `active_turn_id`。所有写控制使用幂等键，并按 epoch 和 generation 投递。
 - `request.list` 使用 `run_id` 和可选 `page_token/limit`。答复使用 UUID、revision 与幂等键。拒绝使用 `decision=decline`，用户输入使用 `decision=answers` 和按问题 ID 索引的字符串对象。答复写入账本后异步发往原连接，provider 确认后为 `resolved`。扩大权限的批准返回 `invalid_state`，界面显示可选的拒绝操作。
 - `run.transcript` 用 `run_id/after_seq/limit` 查询有界 Agent 消息增量。每条增量最多 1 KiB、每轮最多 64 KiB，每次最多 25 条。Token 按 Turn 记录累计通知。资源投影中的 `cgroup_memory_peak` 是 cgroup 计量峰值。进程退出证据只保留有界 stderr 字节计数和截断标志。Codex 原生会话及历史继续由 provider 管理。
+
+### 运行诊断与人工协调
+
+`wmctermd check-host` 输出当前进程 cgroup v2 的 CPU、Memory、PIDs 控制器可用及启用情况。缺少控制器或无法读取 cgroup v2 时返回非零。 `service.status.host_resources` 提供同一读视图。独立宿主验收 launcher 另检查实际委托给 Runner 的父作用域，并拒绝缺少配额控制器的配置。
+
+`run.diagnose` 读取 `run_id` 对应的异常原因、作用域退出证据、Git 绑定及基线检查、连接关闭情况与操作意图摘要。结合 `run.get`、`session.get`、`turn.list`、`request.list`、`run.transcript` 和 `operation.get` 完成核查。Transcript 同时包含有界消息增量及归一化工具完成摘要，摘要记录工具类型、状态和退出码。
+
+`run.reconcile` 接受 `run_id`、`expected_revision`、`decision=release_for_retry`、1–1024 字节的 `operator_note` 及幂等键。服务在释放事务中重查原始写租约、进程退出证据、原仓库及 Worktree 绑定、原提交和干净状态、旧连接和请求以及可验证的离线副作用范围。已发布的离线证据只来自隔离 fixture launcher。通过后新增人工处置操作及事件，保留 Run 的 `uncertain` 历史，将上层任务设为可用 `task.retry` 显式启动新批次的状态。未满足条件时返回 `ambiguous_external_effect`。
+
+`wmcterm request reply REQUEST_UUID REVISION ANSWERS_JSON_FILE` 提交结构化输入。JSON 对象的键为上游问题 ID，值为答案字符串。无文件参数的 `request reply` 提交拒绝。守护进程按原连接和当前 revision 关联，重复提交不会再次发送已确认决定。

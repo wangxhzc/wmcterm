@@ -342,6 +342,7 @@ impl Supervisor<'_> {
         let mut interrupt_intent = None;
         let mut task_cancel = false;
         let mut remaining_output = 64 * 1024;
+        let mut tool_items = std::collections::HashSet::new();
         loop {
             let time = Instant::now();
             if cancel_deadline.is_some_and(|end| time >= end) || time >= deadline {
@@ -456,6 +457,32 @@ impl Supervisor<'_> {
                 Some(Event::RequestResolved { id, thread: from }) if from == thread => {
                     self.transaction(|tx| {
                         crate::requests::resolved(tx, session, &self.claim.epoch, &id)
+                    })?;
+                }
+                Some(Event::ToolSummary {
+                    thread: from,
+                    turn: provider_turn,
+                    item,
+                    kind,
+                    status,
+                    exit_code,
+                }) if from == thread
+                    && upstream.as_deref() == Some(provider_turn.as_str())
+                    && tool_items.len() < 128
+                    && tool_items.insert(item.clone()) =>
+                {
+                    self.transaction(|tx| {
+                        store::event(
+                            tx,
+                            "run.tool",
+                            "run",
+                            &self.claim.run,
+                            0,
+                            &self.claim.project,
+                            &json!({"session_id":session,"turn_id":turn,"item_id":item,"tool":kind,
+                                "status":status,"exit_code":exit_code}),
+                        )?;
+                        Ok(())
                     })?;
                 }
                 Some(Event::Usage {
@@ -666,7 +693,7 @@ pub(super) fn transcript(db: &Connection, p: &Value) -> Result<Value> {
     let cursor = p["after_seq"].as_i64().unwrap_or(0).max(0);
     let limit = p["limit"].as_i64().unwrap_or(25).clamp(1, 25);
     let mut stmt = db.prepare("SELECT seq,time_ms,event_json FROM events
-        WHERE object_type='run' AND object_id=?1 AND kind='run.output' AND seq>?2 ORDER BY seq LIMIT ?3")?;
+        WHERE object_type='run' AND object_id=?1 AND kind IN ('run.output','run.tool') AND seq>?2 ORDER BY seq LIMIT ?3")?;
     let items = stmt
         .query_map(params![run, cursor, limit], |row| {
             Ok((

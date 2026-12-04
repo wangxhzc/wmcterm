@@ -745,3 +745,10 @@ The regular service reports the production execution gate in `wmcterm service
 status`. The separate runtime fixture exercises the same service and scheduler
 with synthetic tasks and credentials. See the current verification record in
 [Orchestration tasks](docs/agent-orchestration-tasks.md).
+
+Run `wmctermd check-host` from the intended Linux service cgroup to inspect
+CPU, Memory and PIDs delegation. `wmcterm run diagnose RUN_UUID` reads the
+evidence for an uncertain attempt. A verified offline attempt can be released
+with `wmcterm run reconcile RUN_UUID REVISION OPERATOR_NOTE` and explicitly
+retried as a new Execution. The original attempt and its audit record remain in
+the daemon history.

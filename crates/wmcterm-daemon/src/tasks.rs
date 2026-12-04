@@ -360,7 +360,8 @@ fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Value> {
     ensure!(state != "archived", "invalid_state: archived project");
     let has_unknown: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM runs r JOIN nodes n ON n.id=r.node_id
-        JOIN executions e ON e.id=n.execution_id WHERE e.task_id=?1 AND r.state='uncertain')",
+        JOIN executions e ON e.id=n.execution_id WHERE e.task_id=?1 AND r.state='uncertain' AND NOT EXISTS(
+            SELECT 1 FROM operation_intents i WHERE i.resource_id=r.id AND i.resource_type='run' AND i.kind='run.reconcile' AND i.state='done'))",
         [&task_id],
         |r| r.get(0),
     )?;

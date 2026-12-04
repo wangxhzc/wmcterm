@@ -197,6 +197,9 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 assert db.execute("SELECT kind,state FROM operation_intents WHERE resource_id=? ORDER BY kind",
                                   (run,)).fetchall() == [("runner.launch", "done"), ("turn.start", "done")]
             if server:
+                transcript = cli("run", "transcript", run)["items"]
+                assert any(entry["item"].get("tool") == "commandExecution" and
+                           entry["item"].get("exit_code") == 0 for entry in transcript), transcript
                 assert server.report and not any(server.report.values()), server.report
                 assert (work / "runner-output").read_text() == "daemon-owned Codex tool\n"
                 metrics = cli("run", "get", run)["resources"]
@@ -224,6 +227,25 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 assert cli("request", "list", active[0]["id"])["items"][0]["state"] == "resolved"
                 print("PASS: real Codex approval through daemon persisted request, CLI decline, provider resolution")
 
+                input_task = cli("task", "create", project["id"], other, "Input", "request fixture input")
+                queued = cli("task", "enqueue", input_task["id"], input_task["revision"], operator["id"])
+                active = wait_for(lambda: cli("run", "list", queued["node_id"])["items"])[0]
+                request = wait_for(lambda: cli("request", "list", active["id"])["items"])[0]
+                assert request["method"] == "item/tool/requestUserInput"
+                answer = root / "answer.json"
+                answer.write_text(json.dumps({"choice": "Saffron"}))
+                assert cli("request", "reply", request["id"], request["revision"], answer)["state"] == "decided"
+                try:
+                    cli("request", "reply", request["id"], request["revision"], answer)
+                except subprocess.CalledProcessError:
+                    pass
+                else:
+                    raise AssertionError("stale structured reply accepted")
+                wait_for(lambda: cli("task", "get", input_task["id"])["state"] == "succeeded")
+                assert "Saffron" in json.dumps(server.structured_result), server.structured_result
+                assert cli("request", "list", active["id"])["items"][0]["state"] == "resolved"
+                print("PASS: real Codex structured input, persisted CLI answer and stale reply rejection")
+
                 if args.gui:
                     with display(root, env) as x11:
                         with window(args, root, x11) as key:
@@ -245,6 +267,45 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                         wait_for(lambda: cli("task", "get", restored["id"])["state"] in ("succeeded","failed"))
                     print("PASS: real Codex approval survives GUI exit and is resolved in the reopened native GUI")
 
+                short_data = json.loads(profile.read_text())
+                short_data["key"] = "timeout-case"
+                short_data["definition"]["approval_seconds"] = 2
+                short_profile = root / "short-profile.json"
+                short_profile.write_text(json.dumps(short_data))
+                short_agent = cli("agent-definition", "publish", project["id"], 0, short_profile)
+                timeout_task = cli("task", "create", project["id"], other,
+                                   "Timeout approval", "request fixture approval")
+                queued = cli("task", "enqueue", timeout_task["id"], timeout_task["revision"], short_agent["id"])
+                active = wait_for(lambda: cli("run", "list", queued["node_id"])["items"])[0]
+                wait_for(lambda: cli("task", "get", timeout_task["id"])["state"] in ("succeeded", "failed"))
+                with sqlite3.connect(data / "state.db") as db:
+                    outcome = db.execute("SELECT q.state,json_extract(q.decision_json,'$.kind') "
+                                         "FROM agent_requests q JOIN sessions s ON s.id=q.session_id WHERE s.run_id=?",
+                                         (active["id"],)).fetchone()
+                    assert outcome == ("resolved", "timed_out"), outcome
+                print("PASS: real Codex approval deadline sends a persisted decline and resolves")
+                ack_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
+                with sqlite3.connect(data / "state.db") as db:
+                    uuid_fragment = ack_tree.replace("-", "")
+                    assert len(uuid_fragment) == 32 and all(c in "0123456789abcdef" for c in uuid_fragment)
+                    db.execute(f"""CREATE TRIGGER fixture_fail_request_ack BEFORE UPDATE OF state ON agent_requests
+                        WHEN NEW.state='resolved' AND EXISTS(
+                            SELECT 1 FROM sessions s JOIN runs r ON r.id=s.run_id
+                            WHERE s.id=NEW.session_id AND r.worktree_id='{ack_tree}')
+                        BEGIN SELECT RAISE(ABORT,'fixture storage failure after request sent'); END""")
+                ack_task = cli("task", "create", project["id"], ack_tree,
+                               "Request persistence fault", "request fixture approval")
+                queued = cli("task", "enqueue", ack_task["id"], ack_task["revision"], operator["id"])
+                active = wait_for(lambda: cli("run", "list", queued["node_id"])["items"])[0]
+                request = wait_for(lambda: cli("request", "list", active["id"])["items"])[0]
+                cli("request", "reply", request["id"], request["revision"])
+                wait_for(lambda: cli("task", "get", ack_task["id"])["state"] == "blocked")
+                assert cli("request", "list", active["id"])["items"][0]["state"] == "uncertain"
+                view = cli("run", "diagnose", active["id"])
+                assert view["evidence"]["git_baseline_clean"] and not view["can_release_for_retry"]
+                with sqlite3.connect(data / "state.db") as db:
+                    db.execute("DROP TRIGGER fixture_fail_request_ack")
+                print("PASS: approval confirmation storage failure retains uncertain request and lease even with a clean Worktree")
                 profile_data["definition"]["approval"] = "deny"
                 profile_data["definition"]["max_turns"] = 3
                 profile.write_text(json.dumps(profile_data))
@@ -281,6 +342,12 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 assert cli("task", "get", interrupted["id"])["state"] == "failed"
                 print("PASS: daemon interrupted a specific active Codex Turn")
 
+                cancelled, queued = active_model_task(other, "Task cancel")
+                active_task = cli("task", "get", cancelled["id"])
+                cli("task", "cancel", cancelled["id"], queued["execution_id"], active_task["revision"])
+                wait_for(lambda: cli("task", "get", cancelled["id"])["state"] == "cancelled")
+                server.release.set()
+                print("PASS: active real Codex task cancellation persists and settles")
                 failed_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
                 failed, queued = active_model_task(failed_tree, "App Server exit")
                 with sqlite3.connect(data / "state.db") as db:
@@ -313,6 +380,27 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                     assert json.loads(evidence)["exit"]["scope_empty"]
                     assert db.execute("SELECT COUNT(*) FROM worktree_claims WHERE run_id=?", (run,)).fetchone() == (1,)
                     db.execute("DROP TRIGGER fixture_fail_turn_completion")
+                diagnose = cli("run", "diagnose", run)
+                assert diagnose["evidence"]["scope_empty"] and not diagnose["can_release_for_retry"]
+                try:
+                    cli("run", "reconcile", run, diagnose["evidence"]["revision"], "fixture dirty evidence")
+                except subprocess.CalledProcessError:
+                    pass
+                else:
+                    raise AssertionError("dirty Worktree was unsealed")
+                # Preserve the fixture artifact outside the Worktree. The daemon touches no checkout files.
+                (data / "worktrees" / atomic_tree / "runner-output").rename(root / "preserved-output")
+                diagnose = cli("run", "diagnose", run)
+                assert diagnose["can_release_for_retry"], diagnose
+                resolution = cli("run", "reconcile", run, diagnose["evidence"]["revision"], "fixture artifact preserved")
+                assert resolution["state"] == "uncertain" and resolution["operation_id"]
+                failed = cli("task", "get", atomic_task["id"])
+                assert failed["state"] == "failed"
+                retried = cli("task", "retry", atomic_task["id"], failed["execution_id"], failed["revision"], agent["id"])
+                assert retried["execution_id"] != failed["execution_id"]
+                wait_for(lambda: cli("task", "get", atomic_task["id"])["state"] == "succeeded")
+                assert cli("run", "get", run)["state"] == "uncertain"
+                print("PASS: dirty evidence blocks reconciliation; verified clean baseline and explicit decision allow a new Execution")
                 print("PASS: real tool effect persists after injected SQLite completion failure; lease remains held")
 
                 server.waiting = threading.Event()

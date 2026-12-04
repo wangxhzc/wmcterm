@@ -68,3 +68,157 @@ pub fn quarantine_previous_epoch(db: &mut Connection, epoch: &str) -> Result<()>
     tx.commit()?;
     Ok(())
 }
+
+#[derive(serde::Serialize)]
+struct RunEvidence {
+    run: String,
+    revision: i64,
+    state: String,
+    reason: Option<String>,
+    task: String,
+    execution: String,
+    node: String,
+    project: String,
+    worktree: String,
+    epoch: String,
+    generation: i64,
+    lease: bool,
+    scope_empty: bool,
+    offline_boundary: bool,
+    git_baseline_clean: bool,
+    connections_closed: bool,
+    side_effects_bounded: bool,
+}
+
+impl RunEvidence {
+    fn ready(&self) -> bool {
+        self.state == "uncertain"
+            && self.lease
+            && self.scope_empty
+            && self.offline_boundary
+            && self.git_baseline_clean
+            && self.connections_closed
+            && self.side_effects_bounded
+    }
+}
+
+fn evidence(db: &Connection, id: &str) -> Result<RunEvidence> {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
+    let (mut result, raw_path, branch, base): (RunEvidence, Vec<u8>, String, String) = db.query_row(
+        "SELECT r.revision,r.state,r.reason_code,t.id,e.id,n.id,t.project_id,w.id,r.daemon_epoch,r.generation,
+              EXISTS(SELECT 1 FROM worktree_claims c WHERE c.run_id=r.id AND c.epoch=r.daemon_epoch AND c.worktree_id=w.id),
+              COALESCE(json_extract(r.process_json,'$.exit.scope_empty')=1 OR
+                       json_extract(r.process_json,'$.restart_scope_empty')=1,0),
+              EXISTS(SELECT 1 FROM operation_intents i WHERE i.resource_id=r.id AND i.resource_type='run'
+                AND i.kind='runner.launch' AND i.daemon_epoch=r.daemon_epoch AND i.generation=r.generation
+                AND json_extract(i.input_json,'$.effect_boundary') IN ('isolated_loopback','in_process_fake')),
+              NOT EXISTS(SELECT 1 FROM sessions s WHERE s.run_id=r.id AND s.state IN ('created','attached')),
+              NOT EXISTS(SELECT 1 FROM sessions s JOIN agent_requests q ON s.id=q.session_id
+                WHERE s.run_id=r.id AND (q.state IN ('pending','decided','sent','uncertain') OR
+                  COALESCE(json_extract(q.decision_json,'$.kind'),'decline') NOT IN ('decline','timed_out')))
+                AND NOT EXISTS(SELECT 1 FROM operation_intents i WHERE i.resource_id=r.id AND i.resource_type='run'
+                  AND (i.state IN ('planned','dispatching') OR i.kind NOT IN ('runner.launch','turn.start','run.continue','run.finish','run.interrupt','run.reconcile'))),
+              w.path,w.branch_ref,e.base_oid
+         FROM runs r JOIN nodes n ON n.id=r.node_id JOIN executions e ON e.id=n.execution_id
+         JOIN tasks t ON t.id=e.task_id JOIN worktrees w ON w.id=r.worktree_id AND w.id=e.primary_worktree_id
+         WHERE r.id=?1", [id], |row| Ok((RunEvidence {
+             run:id.into(),revision:row.get(0)?,state:row.get(1)?,reason:row.get(2)?,task:row.get(3)?,
+             execution:row.get(4)?,node:row.get(5)?,project:row.get(6)?,worktree:row.get(7)?,
+             epoch:row.get(8)?,generation:row.get(9)?,lease:row.get(10)?,scope_empty:row.get(11)?,
+             offline_boundary:row.get(12)?,git_baseline_clean:false,connections_closed:row.get(13)?,
+             side_effects_bounded:row.get(14)?,
+         },row.get(15)?,row.get(16)?,row.get(17)?)))?;
+    let path = PathBuf::from(OsString::from_vec(raw_path));
+    let git_check = || -> Result<bool> {
+        let repo = crate::service::repository(db, &result.project)?;
+        let linked = wmcterm_git::discover(&path)?;
+        Ok(linked.root == path
+            && linked.identity == repo.identity
+            && wmcterm_git::resolve_commit(&path, "HEAD")? == base
+            && wmcterm_git::worktrees(&repo.root)?.iter().any(|tree| {
+                tree.path == path && tree.branch.as_deref() == Some(&branch) && !tree.locked
+            })
+            && wmcterm_git::worktree_clean(&path)?)
+    };
+    result.git_baseline_clean = git_check().unwrap_or(false);
+    Ok(result)
+}
+
+pub(super) fn inspect(db: &Connection, params: &serde_json::Value) -> Result<serde_json::Value> {
+    let id = crate::service::uuid(params, "run_id")?;
+    let found = evidence(db, &id)?;
+    let mut stmt=db.prepare("SELECT id,kind,state FROM operation_intents WHERE resource_type='run' AND resource_id=?1 ORDER BY created_ms,id LIMIT 100")?;
+    let intents=stmt.query_map([id], |r|Ok(json!({"id":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,"state":r.get::<_,String>(2)?})))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!({"evidence":found,"can_release_for_retry":found.ready(),"operation_intents":intents}))
+}
+
+pub(super) fn reconcile(
+    db: &mut Connection,
+    namespace: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    use anyhow::{Context, ensure};
+    let id = crate::service::uuid(params, "run_id")?;
+    let note = crate::service::field(params, "operator_note")?;
+    ensure!(
+        note.len() <= 1024 && params["decision"] == "release_for_retry",
+        "invalid reconciliation decision"
+    );
+    store::mutate(db, namespace, "run.reconcile", params, |tx| {
+        let found = evidence(tx, &id)?;
+        crate::service::revision(params, found.revision)?;
+        ensure!(found.ready(), "ambiguous_external_effect");
+        let changed = tx.execute(
+            "DELETE FROM worktree_claims WHERE run_id=?1 AND worktree_id=?2 AND epoch=?3",
+            params![id, found.worktree, found.epoch],
+        )?;
+        ensure!(changed == 1, "ambiguous_external_effect");
+        let time = now();
+        // Preserve the original uncertain Run and its evidence. Only the aggregate becomes retryable.
+        tx.execute("UPDATE runs SET revision=revision+1 WHERE id=?1", [&id])?;
+        for (sql, target) in [
+            (
+                "UPDATE nodes SET state='failed',finished_ms=?1,revision=revision+1 WHERE id=?2 AND state='blocked'",
+                &found.node,
+            ),
+            (
+                "UPDATE executions SET state='failed',finished_ms=?1,revision=revision+1 WHERE id=?2 AND state='blocked'",
+                &found.execution,
+            ),
+            (
+                "UPDATE tasks SET state='failed',desired_state='idle',updated_ms=?1,revision=revision+1 WHERE id=?2 AND state='blocked'",
+                &found.task,
+            ),
+        ] {
+            ensure!(
+                tx.execute(sql, params![time, target])? == 1,
+                "invalid_state: blocked execution changed"
+            );
+        }
+        let intent = uuid::Uuid::new_v4().to_string();
+        let record = json!({"decision":"release_for_retry","operator_note":note,"verified":found,"principal":"local_socket_owner"});
+        let epoch: String = tx
+            .query_row(
+                "SELECT daemon_epoch FROM service_meta WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .context("missing service epoch")?;
+        tx.execute("INSERT INTO operation_intents(id,kind,resource_type,resource_id,daemon_epoch,generation,state,input_json,outcome_json,created_ms,updated_ms)
+            VALUES (?1,'run.reconcile','run',?2,?3,?4,'done','{}',?5,?6,?6)",
+            params![intent,id,epoch,found.generation,record.to_string(),time])?;
+        let seq = store::event(
+            tx,
+            "run.reconciled",
+            "run",
+            &id,
+            found.revision + 1,
+            &found.project,
+            &json!({"operation_id":intent,"decision":"release_for_retry"}),
+        )?;
+        Ok(
+            json!({"run_id":id,"state":"uncertain","revision":found.revision+1,"operation_id":intent,"event_seq":seq}),
+        )
+    })
+}

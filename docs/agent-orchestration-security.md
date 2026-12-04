@@ -248,3 +248,9 @@ stream_max_retries = 0
 Linux launcher 从临时单元专用委托树为 Run UUID 建立 cgroup，设置 CPU、Memory、PIDs，且在 exec 前加入作用域。Bubblewrap 只映射只读系统运行时、当前 Worktree、只读 Worktree `.git` 指针和隔离的 Codex home。可信 launcher 从固定模板生成配置并以只读挂载提供。启动协商验证 Codex 0.174.0 和实际生效的命名 ID，SSE fixture 同时验证实际工具访问范围。宿主用户服务树依旧缺少 CPU 委托，当前使用管理员授权的瞬时系统单元以普通用户运行。生产部署方式仍需确定。
 
 真实后台测试已验证工具受限写入、daemon Socket、数据库、合成凭据、另一 Worktree、Git 共用元数据和模型端口隔离。实际 Codex 审批通过持久账本拒绝，空闲会话可以继续和结束。daemon 在活动 Turn 中被 SIGKILL 后，重启根据持久 launch intent 的专用 cgroup 路径及父树 inode 定位该作用域并清场。Run 继续为 uncertain，保留写租约等待外部事实协调。生产正向批准、外部模型凭据隔离及完整故障注入仍是发布门。
+
+### 单用户委托与最终放行边界
+
+经授权新增 `/etc/systemd/system/user@1000.service.d/60-wmcterm-cpu-delegate.conf`，内容为 `[Service]` 与 `Delegate=cpu memory pids`，随后执行 `systemctl daemon-reload`。生效的单元配置及用户管理器根 cgroup 报告三个控制器。当前活动用户管理器的子树只启用了 Memory 与 PIDs，临时用户子单元即使申明 CPUQuota 也没有 `cpu.max`。本次保留登录会话及应用进程，尚待用户管理器下次激活后的验证。回退范围是移除上述专属文件并执行 `sudo -n systemctl daemon-reload`。宿主集成验证仍由瞬时系统单元授予 CPU、Memory、PIDs，daemon 及其子进程使用普通用户身份。
+
+本轮 launcher 启动前校验 CPU、Memory、PIDs 委托，并验证离线测试命名空间只有 loopback 网络设备。外部副作用协调要求受信启动证据、作用域已核实退出、已关闭连接、未决审批清理及当前 Git 干净基线。旧作用域对账按 Run UUID、父树 inode 和 boot ID 联合验证。未证实在线传输、进程或外部副作用时保留租约。结构化用户输入按原 Turn 回复；扩大权限的批准保持拒绝。当前账户可独立授权登录专用 `CODEX_HOME`，生产凭据隔离与在线访问边界仍待验证，本轮未接触现有登录文件。

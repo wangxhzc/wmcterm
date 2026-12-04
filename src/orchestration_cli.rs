@@ -162,6 +162,12 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
             "run.finish",
             json!({"run_id":id,"session_id":session,"expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
         )?,
+        ("run", ["diagnose", id]) => rpc("run.diagnose", json!({"run_id":id}))?,
+        ("run", ["reconcile", id, rev, note]) => rpc(
+            "run.reconcile",
+            json!({"run_id":id,"expected_revision":rev.parse::<i64>()?,"operator_note":note,
+                "decision":"release_for_retry","idempotency_key":key}),
+        )?,
         ("run", ["transcript", id]) => rpc("run.transcript", json!({"run_id":id}))?,
         ("run", ["get", id]) => rpc("run.get", json!({"run_id":id}))?,
         ("run", ["list", node]) => rpc("run.list", json!({"node_id":node}))?,
@@ -169,6 +175,19 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
         ("turn", ["get", id]) => rpc("turn.get", json!({"turn_id":id}))?,
         ("turn", ["list", session]) => rpc("turn.list", json!({"session_id":session}))?,
         ("request", ["list", run]) => rpc("request.list", json!({"run_id":run}))?,
+        ("request", ["reply", id, revision, file]) => {
+            let meta = std::fs::metadata(file)?;
+            anyhow::ensure!(
+                meta.is_file() && meta.len() <= 24 * 1024,
+                "answer file must be a regular JSON file up to 24 KiB"
+            );
+            let answers: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+            rpc(
+                "request.reply",
+                json!({"request_id":id,"expected_revision":revision.parse::<i64>()?,
+                "decision":"answers","answers":answers,"idempotency_key":key}),
+            )?
+        }
         ("request", [action @ ("reply" | "cancel"), id, revision]) => rpc(
             &format!("request.{action}"),
             json!({"request_id":id,"expected_revision":revision.parse::<i64>()?,"decision":"decline","idempotency_key":key}),

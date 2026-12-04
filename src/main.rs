@@ -145,7 +145,7 @@ fn ensure_supported_windows() -> Result<()> {
 
 fn print_help() {
     println!(
-        "Orchestration: service start|status|stop, project register|list|get|pause|resume|archive, worktree create|list|get|remove, operation get, task create|enqueue|retry|get|list|cancel, scheduler status|pause|resume, agent-definition publish|get|list, execution get, run get|list, session get, turn get|list, request list|reply|cancel"
+        "Orchestration: service start|status|stop, project register|list|get|pause|resume|archive, worktree create|list|get|remove, operation get, task create|enqueue|retry|get|list|cancel, scheduler status|pause|resume, agent-definition publish|get|list, execution get, run get|list|continue|finish|interrupt|transcript|diagnose|reconcile, session get, turn get|list, request list|reply|cancel"
     );
     println!(
         "wmcterm - GPU terminal workspace\n\

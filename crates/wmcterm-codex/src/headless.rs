@@ -496,6 +496,32 @@ impl StdioConnection {
                     }))
                 }
             }
+            "item/completed" => {
+                let item = &params["item"];
+                let Some(
+                    kind @ ("commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall"),
+                ) = item["type"].as_str()
+                else {
+                    return Ok(None);
+                };
+                let turn = required(params, "/turnId")?;
+                if !self.active_turn(&turn) {
+                    return Ok(None);
+                }
+                Ok(Some(Event::ToolSummary {
+                    thread,
+                    turn,
+                    item: required(item, "/id")?,
+                    kind: kind.into(),
+                    status: item["status"]
+                        .as_str()
+                        .filter(|status| {
+                            matches!(*status, "completed" | "failed" | "declined" | "interrupted")
+                        })
+                        .map(str::to_owned),
+                    exit_code: item["exitCode"].as_i64(),
+                }))
+            }
             "serverRequest/resolved" => {
                 let id = serde_json::from_value(params["requestId"].clone())
                     .map_err(|_| protocol("invalid resolved request ID"))?;

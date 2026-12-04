@@ -65,6 +65,16 @@ impl FixtureHost {
                             && s.ends_with(".service"))),
                     "expected dedicated transient systemd unit"
                 );
+                crate::containment::validate_delegation(&cgroup)?;
+                let links = fs::read_to_string("/proc/net/dev")?;
+                ensure!(
+                    links
+                        .lines()
+                        .skip(2)
+                        .filter_map(|line| line.split_once(':'))
+                        .all(|(device, _)| device.trim() == "lo"),
+                    "Codex fixture requires loopback-only network namespace"
+                );
                 Config::Codex {
                     executable,
                     cgroup,
@@ -87,10 +97,10 @@ impl FixtureHost {
 
     pub(crate) fn launch_evidence(&self, run: &str) -> Result<serde_json::Value> {
         match &self.config {
-            Config::Fake => Ok(json!({"provider":"fake"})),
+            Config::Fake => Ok(json!({"provider":"fake","effect_boundary":"in_process_fake"})),
             Config::Codex { cgroup, .. } => Ok(
                 json!({"provider":"codex","scope":cgroup.join(format!("wmcterm-run-{}", Uuid::parse_str(run)?)),
-                "parent_inode":fs::metadata(cgroup)?.ino()}),
+                "parent_inode":fs::metadata(cgroup)?.ino(),"boot_id":boot_id()?,"effect_boundary":"isolated_loopback"}),
             ),
         }
     }
@@ -100,6 +110,7 @@ impl FixtureHost {
             return Ok(());
         };
         let inode = fs::metadata(cgroup)?.ino();
+        let boot = boot_id()?;
         let mut stmt = db.prepare("SELECT i.resource_id,i.input_json FROM operation_intents i JOIN runs r ON r.id=i.resource_id
             WHERE i.kind='runner.launch' AND i.resource_type='run' AND r.state='uncertain' AND r.daemon_epoch<>?1")?;
         let rows = stmt.query_map([epoch], |row| {
@@ -111,6 +122,7 @@ impl FixtureHost {
             let path = cgroup.join(format!("wmcterm-run-{}", Uuid::parse_str(&run)?));
             if planned["scope"].as_str() != path.to_str()
                 || planned["parent_inode"].as_u64() != Some(inode)
+                || planned["boot_id"].as_str() != Some(&boot)
             {
                 continue;
             }
@@ -227,6 +239,7 @@ check_for_update_on_startup = false
 enabled = false
 [features]
 code_mode = false
+default_mode_request_user_input = true
 [model_providers.local]
 name = "Synthetic loopback"
 base_url = "http://127.0.0.1:{port}/v1"
@@ -339,6 +352,10 @@ stream_max_retries = 0
 }
 
 use std::os::unix::fs::DirBuilderExt;
+
+fn boot_id() -> Result<String> {
+    Ok(Uuid::parse_str(fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim())?.to_string())
+}
 
 fn reply(result: serde_json::Value) -> Event {
     Event::Reply {

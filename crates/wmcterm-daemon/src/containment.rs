@@ -18,6 +18,48 @@ pub struct Limits {
     pub cpu_millicores: Option<u32>,
 }
 
+pub(crate) fn controller_status(path: &Path) -> Result<serde_json::Value> {
+    let available = fs::read_to_string(path.join("cgroup.controllers"))
+        .context("read cgroup v2 controllers")?;
+    let delegated = fs::read_to_string(path.join("cgroup.subtree_control"))
+        .context("read cgroup v2 delegation")?;
+    let missing = |table: &str| {
+        ["cpu", "memory", "pids"]
+            .into_iter()
+            .filter(|key| !table.split_whitespace().any(|name| name == *key))
+            .collect::<Vec<_>>()
+    };
+    Ok(
+        serde_json::json!({"cgroup_v2":true,"unavailable":missing(&available),"not_enabled":missing(&delegated)}),
+    )
+}
+
+#[cfg(feature = "runtime-fixture")]
+pub(crate) fn validate_delegation(path: &Path) -> Result<()> {
+    let status = controller_status(path)?;
+    ensure!(
+        status["unavailable"] == serde_json::json!([])
+            && status["not_enabled"] == serde_json::json!([]),
+        "runner CPU, Memory and PIDs delegation required: {status}"
+    );
+    Ok(())
+}
+
+pub(crate) fn current_capabilities() -> serde_json::Value {
+    let probe = || -> Result<_> {
+        let membership = fs::read_to_string("/proc/self/cgroup")?;
+        let path = membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .context("cgroup v2 membership absent")?;
+        let directory = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+        controller_status(&directory)
+    };
+    probe().unwrap_or_else(
+        |error| serde_json::json!({"cgroup_v2":false,"probe_error":error.to_string()}),
+    )
+}
+
 struct Scope {
     path: PathBuf,
 }

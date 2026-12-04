@@ -197,6 +197,14 @@ pub enum Event {
         item: String,
         delta: String,
     },
+    ToolSummary {
+        thread: String,
+        turn: String,
+        item: String,
+        kind: String,
+        status: Option<String>,
+        exit_code: Option<i64>,
+    },
     Usage {
         thread: String,
         turn: String,

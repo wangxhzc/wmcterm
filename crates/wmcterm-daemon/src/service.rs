@@ -116,7 +116,8 @@ impl Service {
             ),
             "service.status" => Ok(
                 json!({"instance_id":self.epoch,"phase":"ready","agent_execution_enabled":false,
-                    "execution_block_reason":"production_isolation_unverified","fixture_provider":self.fixture_provider}),
+                    "execution_block_reason":"production_isolation_unverified","fixture_provider":self.fixture_provider,
+                    "host_resources":crate::containment::current_capabilities()}),
             ),
             "service.stop" => {
                 ensure!(
@@ -285,6 +286,8 @@ impl Service {
             "run.continue" | "run.finish" | "run.interrupt" => {
                 crate::runner::control(&mut self.db, namespace, method, p)
             }
+            "run.diagnose" => crate::recovery::inspect(&self.db, p),
+            "run.reconcile" => crate::recovery::reconcile(&mut self.db, namespace, p),
             "run.transcript" => crate::runner::transcript(&self.db, p),
             "run.get" | "run.list" | "session.get" | "turn.get" | "turn.list" => {
                 crate::runner::query(&self.db, method, p)

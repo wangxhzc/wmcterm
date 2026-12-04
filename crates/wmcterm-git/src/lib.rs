@@ -312,6 +312,32 @@ pub fn add(root: &Path, path: &Path, branch_ref: &str, oid: &str) -> Result<()> 
     Ok(())
 }
 
+/// Applies the same read-only preflight used for safe managed-worktree removal.
+pub fn worktree_clean(path: &Path) -> Result<bool> {
+    validate_config(path)?;
+    let status = git(
+        path,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    let index = git(path, &["ls-files", "--stage", "-z"])?;
+    let tagged = git(path, &["ls-files", "-v", "-z"])?;
+    Ok(status.is_empty()
+        && tagged
+            .split(|&b| b == 0)
+            .filter(|line| !line.is_empty())
+            .all(|line| line.starts_with(b"H "))
+        && index
+            .split(|&b| b == 0)
+            .all(|line| !line.starts_with(b"160000 ")))
+}
+
 pub fn remove(root: &Path, path: &Path) -> Result<()> {
     let entries = worktrees(root)?;
     let entry = entries
@@ -319,27 +345,9 @@ pub fn remove(root: &Path, path: &Path) -> Result<()> {
         .find(|entry| entry.path == path)
         .context("worktree missing from Git")?;
     ensure!(!entry.locked, "worktree is locked");
-    validate_config(path)?;
     ensure!(
-        git(
-            path,
-            &[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-                "--ignored",
-                "--ignore-submodules=none"
-            ]
-        )?
-        .is_empty(),
+        worktree_clean(path)?,
         "worktree contains changes or untracked/ignored files"
-    );
-    ensure!(
-        git(path, &["ls-files", "--stage", "-z"])?
-            .split(|&b| b == 0)
-            .all(|line| !line.starts_with(b"160000 ")),
-        "worktree contains submodules"
     );
     run(
         root,
