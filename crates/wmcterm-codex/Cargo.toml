@@ -14,5 +14,6 @@ toml.workspace = true
 uuid.workspace = true
 wmcterm-core = { path = "../wmcterm-core" }
 wmcterm-ipc = { path = "../wmcterm-ipc" }
+wmcterm-orchestration = { path = "../wmcterm-orchestration" }
 thiserror.workspace = true
 tungstenite.workspace = true

@@ -25,7 +25,7 @@ def wait_for(predicate):
     raise AssertionError("timed out waiting for fixture")
 
 
-def test(daemon, cli, root, gui, require_nul):
+def test(daemon, cli, root, gui, require_nul, p2_catalog):
     data = root / "data"
     repo = root / "checkout with 空格"
     repo.mkdir()
@@ -127,6 +127,51 @@ def test(daemon, cli, root, gui, require_nul):
         assert tree["state"] == "ready" and git("rev-parse", "HEAD", cwd=path) == oid
         assert (path / "hello.txt").read_text() == "fixture\n"
         assert run_cli("project", "register", str(path))["id"] == project["id"]
+        if p2_catalog:
+            profile = root / "agent.json"
+            definition = {
+                "provider": "codex", "role": "implementation", "model": "default",
+                "instructions": "Fixture only", "sandbox": "read_only", "approval": "deny",
+                "max_turns": 1, "wall_seconds": 30, "approval_seconds": 10,
+            }
+            profile.write_text(json.dumps({"key": "fixture", "name": "Fixture", "definition": definition}))
+            revision = run_cli("agent-definition", "publish", project["id"], "0", str(profile))
+            definition["instructions"] = "Changed fixture"
+            profile.write_text(json.dumps({"key": "fixture", "name": "Fixture", "definition": definition}))
+            second_revision = run_cli("agent-definition", "publish", project["id"], "1", str(profile))
+            assert second_revision["version"] == 2
+            assert run_cli("agent-definition", "get", revision["id"])["definition"]["instructions"] == "Fixture only"
+            scheduler = run_cli("scheduler", "status")
+            paused = run_cli("scheduler", "pause", str(scheduler["revision"]))
+            assert paused["paused"] and not paused["dispatch_enabled"]
+            task = run_cli("task", "create", project["id"], tree["id"], "Fixture", "No external execution")
+            enq = dict(task_id=task["id"], expected_revision=task["revision"],
+                       agent_revision_id=revision["id"], idempotency_key=str(uuid.uuid4()))
+            execution = rpc("task.enqueue", **enq)
+            assert execution == rpc("task.enqueue", **enq) and execution["state"] == "queued"
+            frozen = rpc("execution.get", execution_id=execution["execution_id"])
+            assert frozen["primary_worktree_id"] == frozen["nodes"][0]["worktree_id"] == tree["id"]
+            assert frozen["nodes"][0]["agent_revision_id"] == revision["id"]
+            assert frozen["base_oid"] == oid
+            blocked = rpc("worktree.remove", worktree_id=tree["id"], expected_revision=tree["revision"],
+                          idempotency_key=str(uuid.uuid4()))
+            assert blocked["code"] == -32015
+            run_cli("service", "stop")
+            assert proc.wait(timeout=6) == 0
+            proc = start()
+            assert run_cli("scheduler", "status")["paused"]
+            assert run_cli("task", "get", task["id"])["execution_id"] == execution["execution_id"]
+            assert not run_cli("scheduler", "resume", str(paused["revision"]))["dispatch_enabled"]
+            cancelled = run_cli("task", "cancel", task["id"], execution["execution_id"], str(execution["revision"]))
+            assert cancelled["state"] == "cancelled"
+            with sqlite3.connect(data / "state.db") as db:
+                assert db.execute("SELECT COUNT(*) FROM runs").fetchone() == (0,)
+                db.execute("INSERT INTO runs (id,node_id,worktree_id,attempt_no,generation,daemon_epoch,state,effective_json,created_ms,deadline_ms) VALUES (?,?,?,?,?,?,'uncertain','{}',0,0)",
+                           (str(uuid.uuid4()), execution["node_id"], tree["id"], 1, 1, "old-epoch"))
+            retry = rpc("task.retry", task_id=task["id"], expected_revision=cancelled["revision"],
+                        parent_execution_id=execution["execution_id"], agent_revision_id=revision["id"],
+                        idempotency_key=str(uuid.uuid4()))
+            assert retry["code"] == -32019
         (path / "untracked").write_text("preserve")
         blocked = rpc("worktree.remove", worktree_id=tree["id"], expected_revision=tree["revision"],
                       idempotency_key=str(uuid.uuid4()))
@@ -240,6 +285,40 @@ exec {real_git} "$@"
         proc = start()
         assert run_cli("worktree", "get", recovered[0]["id"])["state"] == "needs_attention"
         assert (displaced / "hello.txt").read_text() == "fixture\n"
+        if p2_catalog:
+            # Real daemon crash with a known live fixture process and a durable
+            # old-epoch Run. Recovery must quarantine the Run and keep its lease.
+            old = run_cli("service", "status")["instance_id"]
+            orphan = subprocess.Popen(["/bin/sleep", "30"])
+            processes.append(orphan)
+            task = run_cli("task", "create", project["id"], preflight, "Restart fixture", "No actual Agent")
+            execution = rpc("task.enqueue", task_id=task["id"], expected_revision=task["revision"],
+                            agent_revision_id=revision["id"], idempotency_key=str(uuid.uuid4()))
+            run_id = str(uuid.uuid4())
+            with sqlite3.connect(data / "state.db") as db:
+                db.execute("UPDATE tasks SET state='running' WHERE id=?", (task["id"],))
+                db.execute("UPDATE executions SET state='running' WHERE id=?", (execution["execution_id"],))
+                db.execute("UPDATE nodes SET state='running' WHERE id=?", (execution["node_id"],))
+                db.execute("INSERT INTO runs (id,node_id,worktree_id,attempt_no,generation,daemon_epoch,state,effective_json,process_json,created_ms,deadline_ms) VALUES (?,?,?,?,?,?,'running','{}',?,0,0)",
+                           (run_id, execution["node_id"], preflight, 1, 1, old, json.dumps({"pid": orphan.pid})))
+                db.execute("INSERT INTO worktree_claims (worktree_id,claim_id,run_id,owner_kind,epoch,acquired_ms) VALUES (?,?,?,'run',?,0)",
+                           (preflight, str(uuid.uuid4()), run_id, old))
+            proc.kill()
+            proc.wait(timeout=5)
+            proc = start()
+            assert orphan.poll() is None
+            blocked_task = run_cli("task", "get", task["id"])
+            assert blocked_task["state"] == "blocked"
+            with sqlite3.connect(data / "state.db") as db:
+                assert db.execute("SELECT state,reason_code FROM runs WHERE id=?", (run_id,)).fetchone() == ("uncertain", "daemon_epoch_changed")
+                assert db.execute("SELECT run_id FROM worktree_claims WHERE worktree_id=?", (preflight,)).fetchone() == (run_id,)
+            retry = rpc("task.retry", task_id=task["id"], expected_revision=blocked_task["revision"],
+                        parent_execution_id=execution["execution_id"], agent_revision_id=revision["id"],
+                        idempotency_key=str(uuid.uuid4()))
+            assert retry["code"] == -32019
+            orphan.terminate()
+            orphan.wait(timeout=5)
+            print("PASS: live fixture survives real daemon crash; restart quarantines old epoch and retains write claim")
         run_cli("service", "stop")
         assert proc.wait(timeout=6) == 0
     finally:
@@ -250,9 +329,12 @@ exec {real_git} "$@"
 
 
 if __name__ == "__main__":
-    args = [arg for arg in sys.argv[1:] if arg not in ("--gui", "--require-nul")]
+    args = [arg for arg in sys.argv[1:] if arg not in ("--gui", "--require-nul", "--p2-catalog")]
     daemon = Path(args[0] if args else "target/debug/wmctermd").resolve()
     cli = Path(args[1] if len(args) > 1 else "target/debug/wmcterm").resolve()
     with tempfile.TemporaryDirectory(prefix="wmcterm-p1-") as directory:
-        test(daemon, cli, Path(directory), "--gui" in sys.argv, "--require-nul" in sys.argv)
+        test(daemon, cli, Path(directory), "--gui" in sys.argv, "--require-nul" in sys.argv, "--p2-catalog" in sys.argv)
     print("PASS: isolated P1 CLI, daemon, Git, duplicate requests, dirty/path protection and crash recovery")
+
+    if "--p2-catalog" in sys.argv:
+        print("PASS: P2 catalog, durable pause, frozen binding, cancellation and uncertain retry gate")

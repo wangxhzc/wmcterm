@@ -35,7 +35,11 @@ fn main() -> Result<()> {
     if mode.is_none() || mode.as_deref() == Some("gui") {
         return wmcterm_app::run();
     }
-    if let Some(scope @ ("service" | "project" | "worktree" | "operation")) = mode.as_deref() {
+    if let Some(
+        scope @ ("service" | "project" | "worktree" | "operation" | "task" | "scheduler"
+        | "agent-definition" | "run" | "session" | "turn" | "execution" | "request"),
+    ) = mode.as_deref()
+    {
         return orchestration_cli::run(scope, env::args().skip(2).collect());
     }
     if let Some(project_dir) = mode.as_deref().filter(|value| Path::new(value).is_dir()) {
@@ -141,7 +145,7 @@ fn ensure_supported_windows() -> Result<()> {
 
 fn print_help() {
     println!(
-        "Orchestration: service start|status|stop, project register|list|get|pause|resume|archive, worktree create|list|get|remove, operation get"
+        "Orchestration: service start|status|stop, project register|list|get|pause|resume|archive, worktree create|list|get|remove, operation get, task create|enqueue|retry|get|list|cancel, scheduler status|pause|resume, agent-definition publish|get|list, execution get, run get|list, session get, turn get|list, request list|reply|cancel"
     );
     println!(
         "wmcterm - GPU terminal workspace\n\

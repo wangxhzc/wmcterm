@@ -1122,6 +1122,11 @@ impl Default for ActionRegistry {
         Self {
             actions: vec![
                 BuiltinAction {
+                    id: "orchestration.tasks",
+                    title: "Open Project Tasks",
+                    command: || AppCommand::App(AppAction::CommandPalette),
+                },
+                BuiltinAction {
                     id: "project.navigate",
                     title: "Open Registered Project",
                     command: || AppCommand::App(AppAction::CommandPalette),

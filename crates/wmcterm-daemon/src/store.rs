@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const SCHEMA: &str = include_str!("0001.sql");
+const P2_SCHEMA: &str = include_str!("0002.sql");
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -15,11 +16,15 @@ pub fn now() -> i64 {
         .as_millis() as i64
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
 pub fn open(path: &Path, epoch: &str) -> Result<Connection> {
+    open_at(path, epoch, 2)
+}
+
+fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
     let mut db = Connection::open(path)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2500; PRAGMA synchronous=FULL;")?;
     let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
@@ -27,7 +32,7 @@ pub fn open(path: &Path, epoch: &str) -> Result<Connection> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        matches!(version, 0 | 1),
+        (0..=target).contains(&version) && target <= 2,
         "unsupported database version {version}"
     );
     let checksum = digest(SCHEMA.as_bytes());
@@ -53,6 +58,27 @@ pub fn open(path: &Path, epoch: &str) -> Result<Connection> {
             "UPDATE service_meta SET daemon_epoch=?1 WHERE singleton=1",
             [epoch],
         )?;
+    }
+    if target >= 2 {
+        let checksum = digest(P2_SCHEMA.as_bytes());
+        if version < 2 {
+            tx.execute_batch(P2_SCHEMA)?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES (2,?1,?2)",
+                params![checksum, now()],
+            )?;
+            tx.pragma_update(None, "user_version", 2)?;
+        } else {
+            let recorded: String = tx.query_row(
+                "SELECT checksum FROM schema_migrations WHERE version=2",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                recorded == checksum,
+                "database migration 2 checksum mismatch"
+            );
+        }
     }
     tx.commit()?;
     Ok(db)
@@ -161,7 +187,13 @@ mod tests {
         }
         let scratch = Scratch(dir);
         let file = scratch.0.join("test.db");
-        let mut db = open(&file, "first")?;
+        let mut db = open_at(&file, "first", 1)?;
+        db.execute_batch("
+            INSERT INTO repositories VALUES ('repo',x'01',x'02','unix_bytes','sha1',0);
+            INSERT INTO projects VALUES ('project','repo','legacy',x'03','HEAD','paused','{}',3,0,0);
+            INSERT INTO worktrees VALUES ('tree','project',x'04',x'04','refs/heads/fixture','base','managed','ready',2,0,0);
+        ")?;
+        let old_checksum = digest(SCHEMA.as_bytes());
         let database_id = stream(&db)?;
         let params = json!({"idempotency_key":"test-command-key"});
         assert!(
@@ -179,6 +211,30 @@ mod tests {
         drop(db);
         let mut db = open(&file, "second")?;
         assert_eq!(stream(&db)?, database_id);
+        assert_eq!(
+            db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))?,
+            2
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT checksum FROM schema_migrations WHERE version=1",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            old_checksum
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT p.state,w.revision FROM projects p JOIN worktrees w ON w.project_id=p.id",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            )?,
+            ("paused".into(), 2)
+        );
+        assert!(
+            !db.query_row("SELECT paused FROM scheduler_control", [], |r| r
+                .get::<_, bool>(0))?
+        );
         assert_eq!(
             mutate(&mut db, "test", "project.register", &params, |_| panic!(
                 "replayed command"

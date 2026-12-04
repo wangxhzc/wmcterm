@@ -112,3 +112,16 @@ P1/P2 基线采用快照加短轮询。快照一次读取受限范围并返回 `
 ## P1 已实现的协议子集
 
 Linux 的 `wmctermd` 在私有数据目录下使用 `daemon.sock` 和 `SO_PEERCRED`。一个连接先握手，再执行一个请求。客户端按需发起新连接，事件使用 `events.list` 分批续读。P1 项目/Worktree 列表使用 ID 作为继续读取的游标，保留全量事件。项目更新使用顶层的 `name`、`base_ref`、`state`、`path` 可选字段。路径输入目前接受 UTF-8 字符串；项目 `checkout_path` 可为空，非 UTF-8 路径仍可按 ID 查询显示标签。备份、事件裁剪、push 和全局 Scheduler RPC 按后续阶段启用。GUI 的原有控制 socket 与协议维持各自的路由。
+
+### P2 已启用的数据接口
+
+当前 daemon 额外开放 `agent_definition.publish/get/list`、`task.create/get/list/enqueue/cancel/retry`、`execution.get` 和 `scheduler.status/pause/resume`。发布请求的 `definition` 为有界 JSON，`expected_revision=0` 表示首次创建。同一 key 的后续发布创建新 revision。P2 首个模板只允许一个 Agent 节点，入队需要明确 Agent revision 和已有的 ready Worktree。Scheduler 状态包含 `dispatch_enabled=false` 和 `production_isolation_unverified`；恢复全局开关不绕开安全门。Task/Worktree 绑定及已持久化的旧 epoch 写租约按 fail-closed 处理。
+
+### P2 单 Agent Runtime 运行契约
+
+正式 daemon 与独立构建的宿主验收入口共享 IPC、Scheduler、Runner、SQLite 和恢复代码。普通 `wmctermd run` 的 `service.status.agent_execution_enabled` 和 `scheduler.status.dispatch_enabled` 保持 `false`，原因码为 `production_isolation_unverified`。验收服务另返回 `fixture_provider` 以标识本机测试入口。两类入口均可读取任务、运行、审批和输出投影。
+
+- `task.update` 使用 `task_id`、`expected_revision`、`idempotency_key` 和可选 `title/spec/priority/requires`。草稿更新在同一事务校验依赖归属与环路。入队优先使用显式 Worktree，其次沿用 Task 指定 Worktree，最后选择同项目可用的受管 Worktree。无可用目录时返回 `invalid_state`。手动重试保留父 Execution，最短退避 5 秒，存在未协调 uncertain Run 时拒绝。
+- `run.list` 按 `node_id` 查询，`run.get` 返回 Run 状态、revision、Session ID 和汇总资源。继续与结束要求 `waiting_input`、当前 Session 和 revision。中断要求当前平台 Turn ID，字段为 `active_turn_id`。所有写控制使用幂等键，并按 epoch 和 generation 投递。
+- `request.list` 使用 `run_id` 和可选 `page_token/limit`。答复使用 UUID、revision 与幂等键。拒绝使用 `decision=decline`，用户输入使用 `decision=answers` 和按问题 ID 索引的字符串对象。答复写入账本后异步发往原连接，provider 确认后为 `resolved`。扩大权限的批准返回 `invalid_state`，界面显示可选的拒绝操作。
+- `run.transcript` 用 `run_id/after_seq/limit` 查询有界 Agent 消息增量。每条增量最多 1 KiB、每轮最多 64 KiB，每次最多 25 条。Token 按 Turn 记录累计通知。资源投影中的 `cgroup_memory_peak` 是 cgroup 计量峰值。进程退出证据只保留有界 stderr 字节计数和截断标志。Codex 原生会话及历史继续由 provider 管理。

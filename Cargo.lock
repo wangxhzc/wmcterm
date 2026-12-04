@@ -3548,6 +3548,7 @@ dependencies = [
  "uuid",
  "wmcterm-core",
  "wmcterm-ipc",
+ "wmcterm-orchestration",
 ]
 
 [[package]]
@@ -3581,6 +3582,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "uuid",
+ "wmcterm-codex",
  "wmcterm-git",
  "wmcterm-orchestration",
 ]

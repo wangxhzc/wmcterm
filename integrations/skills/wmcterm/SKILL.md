@@ -429,3 +429,12 @@ resulting operation. An uncertain operation requires inspection before further
 changes. Worktree removal uses an explicit Worktree UUID and revision and
 requires the user's authorization. These operations are separate from
 interactive workspace, pane, and surface control.
+
+### Linux orchestration task views
+
+`wmcterm task list PROJECT_UUID` reads the independent daemon's task catalog.
+Use `wmcterm execution get EXECUTION_UUID` to find node IDs and
+`wmcterm run list NODE_UUID` to find Run IDs. Inspect the available history with
+`wmcterm run transcript RUN_UUID`. These platform Run IDs are distinct from the
+terminal surface IDs used by interactive Codex or Claude. `wmcterm service status`
+reports the current backend execution gate.

@@ -732,3 +732,16 @@ project state changes. Managed worktree removal preserves its branch and
 refuses dirty, locked, or unrecognized directories. Uncertain results remain
 available through `wmcterm operation get OPERATION_UUID`. Background Agent
 execution requires the later execution safety gate.
+
+### Linux task catalog and Runtime previews
+
+Use **Open Project Tasks** in the command palette to browse registered projects,
+create a draft, inspect a Run, or review its output and pending requests. CLI
+navigation includes `wmcterm task list PROJECT_UUID`, `wmcterm execution get
+EXECUTION_UUID`, `wmcterm run list NODE_UUID`, and `wmcterm run transcript
+RUN_UUID`. Scheduler and project pause controls are persistent.
+
+The regular service reports the production execution gate in `wmcterm service
+status`. The separate runtime fixture exercises the same service and scheduler
+with synthetic tasks and credentials. See the current verification record in
+[Orchestration tasks](docs/agent-orchestration-tasks.md).

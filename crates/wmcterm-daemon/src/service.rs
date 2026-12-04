@@ -1,5 +1,5 @@
 use crate::store::{self, now};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
 use std::ffi::OsString;
@@ -14,20 +14,21 @@ pub struct Service {
     pub epoch: String,
     pub root: PathBuf,
     pub stop: bool,
+    pub fixture_provider: Option<&'static str>,
 }
 
-fn field<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
+pub(super) fn field<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
     p[key]
         .as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= 4096)
         .with_context(|| format!("invalid {key}"))
 }
 
-fn uuid(p: &Value, key: &str) -> Result<String> {
+pub(super) fn uuid(p: &Value, key: &str) -> Result<String> {
     Ok(Uuid::parse_str(field(p, key)?)?.to_string())
 }
 
-fn revision(p: &Value, current: i64) -> Result<()> {
+pub(super) fn revision(p: &Value, current: i64) -> Result<()> {
     ensure!(
         p["expected_revision"].as_i64() == Some(current),
         "revision_conflict"
@@ -67,7 +68,7 @@ fn query_project(db: &Connection, id: &str) -> Result<Value> {
         .context("project not found")
 }
 
-fn repository(db: &Connection, id: &str) -> Result<git::Repository> {
+pub(super) fn repository(db: &Connection, id: &str) -> Result<git::Repository> {
     let (checkout, identity, common): (Vec<u8>, Vec<u8>, Vec<u8>) =
         db.query_row(&format!("{PROJECT} WHERE projects.id=?1"), [id], |row| {
             Ok((row.get(2)?, row.get(6)?, row.get(7)?))
@@ -110,11 +111,12 @@ impl Service {
         match method {
             "service.hello" => Ok(
                 json!({"protocol":{"major":1,"minor":0}, "instance_id":self.epoch,
-                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events"],
+                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests"],
                 "limits":{"frame_bytes":wmcterm_orchestration::MAX_FRAME}}),
             ),
             "service.status" => Ok(
-                json!({"instance_id":self.epoch,"phase":"ready","agent_execution_enabled":false}),
+                json!({"instance_id":self.epoch,"phase":"ready","agent_execution_enabled":false,
+                    "execution_block_reason":"production_isolation_unverified","fixture_provider":self.fixture_provider}),
             ),
             "service.stop" => {
                 ensure!(
@@ -276,7 +278,18 @@ impl Service {
                 })
             }
             "worktree.create" | "worktree.remove" => self.worktree_command(namespace, method, p),
-            _ => bail!("method_not_found"),
+            "request.list" => crate::requests::list(&self.db, p),
+            "request.reply" | "request.cancel" => {
+                crate::requests::decide(&mut self.db, namespace, method, p)
+            }
+            "run.continue" | "run.finish" | "run.interrupt" => {
+                crate::runner::control(&mut self.db, namespace, method, p)
+            }
+            "run.transcript" => crate::runner::transcript(&self.db, p),
+            "run.get" | "run.list" | "session.get" | "turn.get" | "turn.list" => {
+                crate::runner::query(&self.db, method, p)
+            }
+            _ => crate::tasks::dispatch(self, namespace, method, p),
         }
     }
 
@@ -321,6 +334,13 @@ impl Service {
                 )?;
                 let rev = value["revision"].as_i64().unwrap();
                 revision(p, rev)?;
+                let bound: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM executions WHERE primary_worktree_id=?1 AND state IN ('queued','running','blocked','awaiting_review','cancelling'))
+                      OR EXISTS(SELECT 1 FROM worktree_claims WHERE worktree_id=?1)",[&id],|r|r.get(0))?;
+                ensure!(
+                    !bound,
+                    "invalid_state: worktree is bound to an active execution"
+                );
                 ensure!(
                     value["state"] == "ready",
                     "invalid_state: worktree is not ready"
@@ -351,8 +371,9 @@ impl Service {
     }
 
     pub fn recover(&mut self) -> Result<()> {
+        crate::recovery::quarantine_previous_epoch(&mut self.db, &self.epoch)?;
         let ids: Vec<String> = {
-            let mut query = self.db.prepare("SELECT id FROM operation_intents WHERE state IN ('planned','dispatching') ORDER BY created_ms,id")?;
+            let mut query = self.db.prepare("SELECT id FROM operation_intents WHERE kind IN ('worktree.create','worktree.remove') AND state IN ('planned','dispatching') ORDER BY created_ms,id")?;
             query
                 .query_map([], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?

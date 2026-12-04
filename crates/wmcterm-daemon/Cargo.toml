@@ -14,8 +14,16 @@ rusqlite = { version = "0.32.1", features = ["bundled", "backup"] }
 sha2 = "0.10"
 libc = "0.2"
 wmcterm-orchestration = { path = "../wmcterm-orchestration" }
+wmcterm-codex = { path = "../wmcterm-codex" }
 wmcterm-git = { path = "../wmcterm-git" }
 
 [[bin]]
 name = "wmctermd"
 path = "src/main.rs"
+
+[features]
+runtime-fixture = []
+
+[[example]]
+name = "wmctermd-runtime-fixture"
+required-features = ["runtime-fixture"]

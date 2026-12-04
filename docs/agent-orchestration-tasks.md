@@ -140,3 +140,66 @@ P1 基础准入以 P0-01 和 Git/SQLite 可行性为准。P0-03 的执行隔离�
 - `xvfb-run -a python3 scripts/orchestration-p1-smoke.py --gui` 使用 Git 2.34.1，通过三阶段恢复测试。持久的无冲突 planned 意图在重启时执行。dispatching 阶段杀 daemon 且旧 Git 仍持锁时拒绝新实例，旧进程退出后接管并保留 uncertain。Git 已成功但未入库时，通过实际路径、ref 和 HEAD 核实并补记完成。
 - 在临时目录用 Git 2.47.3 源码构建真实 Git，`python3 scripts/orchestration-p1-smoke.py --require-nul` 通过。断言 NUL 列表保留含空格、中文、引号与换行的外部 Worktree 路径，随后在同库运行 daemon 操作及恢复。
 - 跨用户 IPC 未通过实测。当前 UID 为 1000，默认沙箱禁止提权，宿主 `sudo -n -u nobody id` 需要密码，`newuidmap/newgidmap` 缺失，宿主 `unshare` 不支持 `--map-auto`。源码复核确认实际采用私有路径权限和 `SO_PEERCRED`。这项缺口不阻塞 P2-A 的协议和 Fake 验证，仍是生产后台启用前的验收项。
+
+P1 收口已提交为 `f641edeb0dc608648c3c95843dd5a51de466c9db`（本地），版本 `0.1.1`。变更范围可用 `git show --stat f641ede` 复核。发布线 `v0.1.1` 与 `release/0.1.1` 仍锚定设计文档新增前的 `f201ccc`。
+
+## P2 实施与验收记录（进行中）
+
+当前交付的是协议、持久目录和保守恢复的增量。生产 daemon 的 `dispatch_enabled=false`；Fake 调度与 cgroup 进程试验不参与生产任务派发。
+
+| 任务 | 状态及实现位置 | 已验收及未完成 |
+| --- | --- | --- |
+| P2-00 | 已实现 Provider trait、静态注册表、Fake Provider、能力校验及不变 Agent revision；见 `wmcterm-orchestration/src/provider.rs`、`wmcterm-daemon/src/tasks.rs` | Fake 注入、缺能力、重复注册与 revision 校验单测通过。CLI 暂接受有界的 JSON 定义；已发布 revision 的旧内容通过集成测试。仓库 TOML 导入及完整资源策略仍待接入 |
+| P2-01 | 已实现有界 stdio 读写、请求关联、版本钉定及通知过滤；见 `wmcterm-codex/src/headless.rs` | pipe fixture 验证乱序、超限、EOF、未知反向请求及输入字段校验；真实 0.174.0 App Server 本机 SSE 测试通过。stderr 仍由外层 fixture/未来 supervisor 持有 |
+| P2-02 | 已实现握手、start/read/resume、turn start/interrupt、有效权限与 cwd 检查及作用域内事件 | 单测验证失败终态、旧 turn 通知与权限不符拒绝。真实测试通过握手、启动单轮、完成、历史读取和跨进程恢复；真实中断使用此前线协议探针，本次 Rust 适配器中断由 pipe fixture 验证 |
+| P2-03 | 部分。新增 Linux cgroup fixture 进程组件 `containment.rs`，生产入口未接入 | 私有 systemd 委托单元 shell 写入子 cgroup 的 `cgroup.procs` 返回 EIO，仅观察到 `memory pids` 且缺 CPU 控制器。真实进程树清理与工具级 socket/DB/凭据、跨 Worktree、Git 元数据和网络隔离均未证实；生产执行门保留关闭 |
+| P2-04 | 部分。Codex 连接内账本关联有类型的 request ID、有效 turn、输入与一次决策 | pipe fixture 验证相同数字/字符串 ID 分离、同连接回复、未知请求及重复拒绝。SQLite 请求表和重启过期规则就位，尚无已接入 runner 的持久请求事务、GUI 或 CLI 应答路由 |
+| P2-05 | 部分。新增迁移 `0002.sql`、任务目录、显式 Worktree 绑定、内置单节点冻结、入队、未启动任务取消和未知副作用重试拒绝 | P1 → P2 数据迁移保留目录与事件；CLI/RPC 在真实临时 Git checkout 上验证幂等、取消和固定 revision，不能删除仍与活动 Execution 绑定的 Worktree。首次入队要求已创建的 ready Worktree，自动分配和后续任务编辑未实现 |
+| P2-06 | 部分。持久全局暂停/恢复；项目暂停复用 P1 状态。事务调度由 `fixture_scheduler.rs` 的 in-process Fake 验证 | 重启维持暂停。Fake fixture 验证项目槽位、依赖顺序、优先级、租约和旧 generation 回调拒绝。真实 supervisor 驱动、运行中取消、退避与生产并发验收仍未接入 |
+| P2-07 | 部分。`recovery.rs` 启动隔离上一 epoch 的活动 Run，保留 Worktree 写认领 | Fixture 验证进程身份不可查证时 Run 与 Turn 为 uncertain、待处理请求过期、已送达请求状态待核实、租约保留。真实外部事实协调与可证明清场后的解封未完成 |
+| P2-10 | 部分。协议流可映射输出与用量通知，业务事件和迁移持久化 | Token 聚合、Transcript、资源统计、stderr 保存及运行诊断面未接入 |
+| P2-08、P2-09 | 未完成 | 未实现 P2 原生 Task/Run 操作面板，未执行含后台 Agent、审批/输入和继续动作的 CLI/GUI 完整链路。现有终端和 P1 原生项目导航参与回归 |
+
+### P2 前置验证
+
+- `cargo test --offline -p wmcterm-codex --lib actual_codex_stdio_loopback -- --ignored` 使用固定 Codex CLI 0.174.0、空临时 HOME、私有 CODEX_HOME、本机回环 SSE 和合成模型响应。没有授权外模型或真实凭据。默认 suite 有意忽略该测试，单独运行才计作实测。
+- `xvfb-run -a python3 scripts/orchestration-p1-smoke.py --gui --p2-catalog` 覆盖 P1 与冻结目录、版本不变性、排队记录、暂停恢复、取消及拒绝 uncertain 重试。带 `--require-nul --p2-catalog` 的版本使用临时构建的真实 Git 2.47.3。
+- 默认沙箱禁止部分已有 Codex 交互回归的 socket 创建；有效全工作区结果来自支持回环私有 socket 及 Zig 缓存的宿主环境执行。
+- 回归命令为 `cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、`cargo test --offline --workspace`、`cargo build --offline --release --bin wmcterm` 与 `cargo build --offline --release -p wmcterm-daemon`。工作区测试记录为 481 通过、0 失败、2 个环境相关用例默认忽略；真实 Codex fixture 单独通过，cgroup 用例未越过宿主 EIO 前置条件。
+- `scripts/runtime-control-smoke.sh target/debug/wmcterm`、`scripts/ui-smoke.sh` 和 `scripts/window-state-smoke.sh` 通过。未运行 Windows/macOS 后台与跨用户 IPC 实测。此次 P2 变更保持在工作区，未进入 P3。
+
+### Linux 宿主补充验收（2026-12-04）
+
+此记录补充并更新前述环境阻塞状态。[宿主验证矩阵](agent-orchestration-security.md#7-当前-linux-宿主验收2026-12-04)
+
+- P1-03 跨用户 IPC 已通过。使用真实 UID 65534 验证两个层级，默认私有目录的 DAC 拒绝，以及专用 fixture Socket 可连接时的 `SO_PEERCRED` 拒绝。没有改动系统配置。
+- P2-02 在 `wmcterm-codex/src/headless.rs` 加入固定版本的命名 profile 协商，要求启动与恢复响应确认生效 ID。pipe fixture 验证缺少 ID 时连接拒绝启动 Turn。真实 Codex 0.174.0 本机 SSE probe 验证命名 profile 的启动与恢复。旧的通用 sandbox 字段不足以区分读取权限。
+- P2-03 cgroup 环境问题已定位为 systemd ExecStart 转义。使用单次原始 `write("0")` 自迁移后，真实用户单元的 Memory/PIDs 限制与进程树清理、临时管理员委托单元的 CPU 限流均通过。宿主的 user/PID/mount/network namespace 和 bubblewrap 均通过。生产 daemon 尚未接入这套作用域建立与验证流程。
+- P2-04 真实工具流程验证命名 profile 针对 daemon Socket、数据库、合成凭据、另一 Worktree、共享 Git 元数据写与网络的隔离，并验证审批拒绝、继续、取消和异常恢复。headless 拒绝可扩大权限的接受回包。生产授权接受流程仍缺可证明的外层边界。
+- P2-07 扩展 `scripts/orchestration-p1-smoke.py --gui --p2-catalog`。真实 daemon 异常退出后查证仍活着的 fixture 进程，重启隔离旧 Run、保留 Worktree 认领、拒绝重跑。fixture 由测试结束时显式清理。现有 daemon 无生产后台启动路径，真实 daemon → Codex Runner → 持久审批、Transcript、原生 Run 面板仍未验收。
+- 本轮最终宿主回归通过 `cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、`cargo test --offline --workspace`、`cargo build --offline --release --bin wmcterm` 和 `cargo build --offline --release -p wmcterm-daemon`。默认测试 482 通过、0 失败、3 个环境用例默认忽略，三项随后通过对应的宿主验证入口单独执行。Runtime control、UI、窗口状态 smoke 与真实 daemon GUI/catalog fixture 通过。宿主构建日志还记录一条未使用的 workspace `tracing-subscriber` 清单警告。
+
+### P2 正式 Runtime 集成记录
+
+实施基线为 P1 提交 `f641edeb0dc608648c3c95843dd5a51de466c9db`，应用构建版本为 `0.1.1`，Codex 协议验收版本为 `0.174.0`。集成基于 2026-12-04 补充验收后的工作区。当前变更保存在该工作区，未创建新的 Git 提交。
+
+| 任务 | 实施位置和证据 | 剩余验收 |
+| --- | --- | --- |
+| P2-00～02 | `wmcterm-orchestration/src/provider.rs` 与 `wmcterm-codex/src/headless.rs`。Fake 与实际 Codex 均通过 daemon 的同一认领、Runner 和结算路径。实际 stdio 确认固定版本和命名 profile。 | 生产配置封装、在线模型与凭据注入。 |
+| P2-03 | `wmcterm-daemon/src/{server,scheduler,runner,runner_fixture,containment}.rs`。真实 App Server 和子工具由 daemon 管理，验证 CPU、Memory、PIDs 设置、资源记录、作用域清理、真实文件落盘和租约释放。 | 当前桌面用户服务树无 CPU 委托。生产需要确定具备三个控制器的运行模式及模型传输边界。 |
+| P2-04 | `wmcterm-daemon/src/requests.rs`。持久连接账本支持拒绝、到期、待发送标记和确认。真实 Codex 通过 CLI 拒绝及原连接确认。结构化输入接入 RPC 和 GUI。 | 真实结构化输入、审批超时及发送前后故障组合待实测。扩大权限的批准保持拒绝。 |
+| P2-05～06 | `wmcterm-daemon/src/{tasks,scheduler,runner}.rs` 与现有迁移 2。草稿更新、依赖环检查、自动分配已有受管目录、显式绑定、暂停、原子认领、写租约、优先级老化、项目轮转和手动重试退避。正式集成验证暂停、持续会话、结束和指定 Turn 中断。 | 动态资源配额与更完整的负载压测待验证。无可用受管 Worktree 时需先创建。 |
+| P2-07 | `wmcterm-daemon/src/{recovery,runner,runner_fixture}.rs`。真实 App Server 异常退出、实际工具写入后 SQLite 提交故障及 daemon SIGKILL 测试均保留 uncertain 写租约。重启可在原临时单元内清理有证据的旧 scope。 | 仍缺完整启动及审批阶段故障矩阵、跨单元旧进程对账、人工协调与可证明的租约释放。 |
+| P2-08～09 | `wmcterm-app/src/{lib,i18n,orchestration_browser}.rs`、`wmcterm-core/src/lib.rs`、`src/{main,orchestration_cli}.rs`。原生命令面板可读任务、Run、审批与消息，支持创建草稿、入队、取消、重试、继续、结束与调度控制。Xvfb 实测 GUI 创建及重开后持久状态。 | 目前以命令面板呈现，独立 Run 面板、完整交互回归与正向批准均待验收。 |
+| P2-10 | `wmcterm-daemon/src/runner.rs` 按游标查询有界消息增量，保存累计 Token、进程退出和 cgroup 资源。测试确认真实 Run 的 CPU 用量、内存峰值、PIDs 峰值及运行时长。 | 工具摘要、日志净化与保留、游标全量回放、完整诊断界面及磁盘满实测待完成。 |
+
+验证入口为 `scripts/orchestration-runtime-smoke.py`，通过 `cargo build --offline -p wmcterm-daemon --example wmctermd-runtime-fixture --features runtime-fixture` 构建独立测试二进制。Fake 在私有临时目录运行；真实 Codex 在经授权的瞬时 systemd 单元启用 `Delegate=cpu memory pids`、`PrivateNetwork=yes`、`KillMode=control-group`，使用本机 SSE fixture 和临时受管 Worktree。测试没有读取真实登录凭据或向在线模型发送请求。Git 保留 P1 原有的受管 Worktree 及意图路径。生产安全准入保持关闭，P3 尚未进入。
+
+最终宿主验证通过以下命令。
+
+- `cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、`cargo clippy --offline -p wmcterm-daemon --all-targets --features runtime-fixture -- -D warnings`。
+- `cargo test --offline --workspace`。482 通过，0 失败，3 个宿主专用用例默认忽略。真实 Codex 与 cgroup 以本轮正式 Runtime 集成验证为证据。
+- `cargo build --offline --release --bin wmcterm` 与 `cargo build --offline --release -p wmcterm-daemon`。
+- `python3 -B scripts/orchestration-runtime-smoke.py --cli target/debug/wmcterm --fixture target/debug/examples/wmctermd-runtime-fixture --gui`。Fake、正式调度、Run/Session/Turn、写租约以及原生 GUI 草稿与重开通过。
+- 上述验收脚本带 `--codex` 和 `--unit` 在临时单元执行实际 Codex 链路。通过真实工具落盘、访问隔离、资源记录、CLI 拒绝审批、关闭并重新打开原生 GUI 后处理同一待审批、同一 Session 多轮、主动中断、App Server 异常退出、SQLite 完成写入失败和 daemon SIGKILL 恢复。
+- `xvfb-run -a python3 -B scripts/orchestration-p1-smoke.py --gui --p2-catalog`、`scripts/runtime-control-smoke.sh target/debug/wmcterm`、`scripts/ui-smoke.sh`、`scripts/window-state-smoke.sh` 均通过。保留现有未使用依赖清单警告。宿主验证未覆盖 Windows 或 macOS。

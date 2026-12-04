@@ -83,3 +83,7 @@
 P1–P2 以显式入口开放服务。GUI 的 `state.json` 继续恢复现有布局、历史和交互 Agent；首次注册从磁盘探测仓库，用户主动绑定现有 Workspace。发布后在 Project 面板开放编排，禁用服务时保留数据库、worktree 与工件。已启用的任务按显式 stop 策略收尾。升级采用单实例、迁移前备份、迁移后校验；数据库回退按支持的 schema 或匹配备份办理。既有 GUI 启动和 IPC 路由独立验证。
 
 跨阶段出现高风险时以对应功能门控制发布。Codex 协议漂移禁用不兼容 profile，孤儿进程无法核实则锁定该 worktree，Git 对账失败阻止目录变更，数据库不再可写则暂停派发。每个门均可由单独状态与诊断命令查询，整改完成后重新执行该阶段的异常验收。
+
+### P2 Runtime 实施进度
+
+Linux 临时隔离单元已证明共享 daemon 服务、Scheduler、Runner、Codex stdio 和持久状态可完成 CLI 单 Agent 流程。真实模型端由本机 SSE fixture 模拟，Codex 工具实际修改受管 Worktree。生产派发仍受安全门控制。下一验收边界是部署级模型网络与凭据、受限批准语义、生产异常协调、完整原生任务视图及在线最小任务。现有生产入口仍承载 P1 与任务目录功能。[任务与验证记录](agent-orchestration-tasks.md) · [Runtime 安全边界](agent-orchestration-security.md#8-daemon-管理的真实-codex-验收边界)

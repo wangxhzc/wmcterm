@@ -1,0 +1,38 @@
+//! Headless orchestration components shared by the daemon and isolated fixtures.
+
+#[cfg(target_os = "linux")]
+pub mod containment;
+
+#[cfg(target_os = "linux")]
+mod recovery;
+
+#[cfg(target_os = "linux")]
+mod tasks;
+
+#[cfg(target_os = "linux")]
+mod store;
+
+#[cfg(target_os = "linux")]
+mod service;
+
+#[cfg(target_os = "linux")]
+mod server;
+
+#[cfg(target_os = "linux")]
+mod scheduler;
+
+#[cfg(target_os = "linux")]
+mod requests;
+#[cfg(target_os = "linux")]
+mod runner;
+
+#[cfg(target_os = "linux")]
+pub fn run() -> anyhow::Result<()> {
+    server::run(scheduler::Dispatch::Disabled)
+}
+
+#[cfg(all(target_os = "linux", feature = "runtime-fixture"))]
+pub fn run_fixture() -> anyhow::Result<()> {
+    let host = runner::FixtureHost::from_args()?;
+    server::run(scheduler::Dispatch::Fixture(std::sync::Arc::new(host)))
+}

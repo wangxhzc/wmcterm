@@ -3,6 +3,7 @@
 //! Protocol parsing intentionally lives outside the terminal core because the
 //! app-server command is experimental and may evolve independently.
 
+pub mod headless;
 mod input;
 mod permissions;
 #[cfg(all(test, unix))]

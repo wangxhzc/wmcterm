@@ -9,6 +9,7 @@ mod focus_regression;
 mod i18n;
 #[cfg(test)]
 mod input_regression;
+mod orchestration_browser;
 mod rpc;
 mod session_persistence;
 mod session_start_guard;
@@ -295,6 +296,11 @@ enum UserEvent {
     TerminalWake,
     Rpc(Request, SyncSender<Response>),
     WorkspaceMetadata(Vec<WorkspaceMetadata>),
+    OrchestrationBrowser {
+        view: orchestration_browser::View,
+        refresh: bool,
+        result: Result<Vec<orchestration_browser::Row>, String>,
+    },
     ProjectCatalog(Result<Vec<wmcterm_orchestration::Project>, String>),
 }
 
@@ -483,6 +489,7 @@ enum PromptKind {
     ChangeWorkspaceDirectory,
     FindDirectory,
     FilterLogs,
+    Orchestration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1072,6 +1079,10 @@ struct WmctermApplication {
     palette_index: usize,
     palette_scroll: usize,
     palette_query: TextEditor,
+    orchestration_rows: Option<Result<Vec<orchestration_browser::Row>, String>>,
+    orchestration_prompt: Option<orchestration_browser::Prompt>,
+    orchestration_loading: bool,
+    orchestration_refresh: Option<(orchestration_browser::View, std::time::Instant)>,
     project_catalog: Option<Result<Vec<wmcterm_orchestration::Project>, String>>,
     project_catalog_loading: bool,
     notifications_visible: bool,
@@ -1305,6 +1316,10 @@ impl WmctermApplication {
             palette_index: 0,
             palette_scroll: 0,
             palette_query: TextEditor::default(),
+            orchestration_rows: None,
+            orchestration_prompt: None,
+            orchestration_loading: false,
+            orchestration_refresh: None,
             project_catalog: None,
             project_catalog_loading: false,
             notifications_visible: false,
@@ -2723,6 +2738,7 @@ impl WmctermApplication {
                     }
                     Some('p') => {
                         self.project_catalog = None;
+                        self.orchestration_rows = None;
                         self.palette_visible = !self.palette_visible;
                         self.palette_query.clear();
                         self.palette_index = 0;
@@ -3074,6 +3090,17 @@ impl WmctermApplication {
 
     fn palette_actions(&self, registry: &ActionRegistry) -> Vec<(String, String)> {
         let query = self.palette_query.text().to_lowercase();
+        if let Some(rows) = &self.orchestration_rows {
+            return match rows {
+                Ok(rows) => rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.title.to_lowercase().contains(&query))
+                    .map(|(index, row)| (format!("orchestration.row:{index}"), row.title.clone()))
+                    .collect(),
+                Err(error) => vec![(String::new(), error.clone())],
+            };
+        }
         if let Some(catalog) = &self.project_catalog {
             return match catalog {
                 Ok(projects) if projects.is_empty() => vec![(
@@ -3189,7 +3216,67 @@ impl WmctermApplication {
         )
     }
 
+    fn orchestration_action(&mut self, action: orchestration_browser::Action) {
+        use orchestration_browser::Action;
+        match action {
+            Action::None => {
+                self.palette_visible = self.orchestration_rows.is_some();
+                self.rebuild_scene();
+            }
+            Action::Prompt(prompt) => {
+                self.orchestration_prompt = Some(prompt);
+                self.prompt = Some(TextPrompt {
+                    kind: PromptKind::Orchestration,
+                    editor: TextEditor::new(String::new()),
+                    error: None,
+                });
+                self.rebuild_scene();
+            }
+            Action::Show(view) => self.load_orchestration_view(view, None, false),
+            Action::Command {
+                method,
+                params,
+                view,
+            } => self.load_orchestration_view(view, Some((method, params)), false),
+        }
+    }
+
+    fn load_orchestration_view(
+        &mut self,
+        view: orchestration_browser::View,
+        command: Option<(&'static str, Value)>,
+        refresh: bool,
+    ) {
+        if self.orchestration_loading {
+            return;
+        }
+        self.orchestration_loading = true;
+        let proxy = self.proxy.clone();
+        let language = self.language;
+        thread::spawn(move || {
+            let action = match command {
+                Some((method, params)) => wmcterm_orchestration::call(method, params).map(|_| ()),
+                None => Ok(()),
+            };
+            let result = action.and_then(|()| orchestration_browser::load(&view, language));
+            let _ = proxy.send_event(UserEvent::OrchestrationBrowser {
+                view,
+                refresh,
+                result,
+            });
+        });
+    }
+
     fn execute_action(&mut self, action_id: &str) {
+        if let Some(index) = action_id
+            .strip_prefix("orchestration.row:")
+            .and_then(|n| n.parse::<usize>().ok())
+            && let Some(Ok(rows)) = &self.orchestration_rows
+            && let Some(row) = rows.get(index)
+        {
+            self.orchestration_action(row.action.clone());
+            return;
+        }
         if let Some(id) = action_id.strip_prefix("project.open:") {
             if let Some(Ok(projects)) = self.project_catalog.take()
                 && let Some(project) = projects.into_iter().find(|p| p.id.0.to_string() == id)
@@ -3203,10 +3290,14 @@ impl WmctermApplication {
             return;
         }
         match action_id {
+            "orchestration.tasks" => self.orchestration_action(
+                orchestration_browser::Action::Show(orchestration_browser::View::Projects),
+            ),
             "project.navigate" => self.request_project_catalog(false),
             "project.register_directory" => self.request_project_catalog(true),
             "command.palette" => {
                 self.project_catalog = None;
+                self.orchestration_rows = None;
                 self.palette_visible = !self.palette_visible;
                 self.palette_query.clear();
                 self.palette_index = 0;
@@ -4468,7 +4559,7 @@ impl WmctermApplication {
             PromptKind::DescribeWorkspace => workspace.description.clone(),
             PromptKind::ChangeWorkspaceDirectory => workspace.cwd.display().to_string(),
             PromptKind::FindDirectory => String::new(),
-            PromptKind::FilterLogs => String::new(),
+            PromptKind::FilterLogs | PromptKind::Orchestration => String::new(),
         };
         self.prompt = Some(TextPrompt {
             kind,
@@ -4574,6 +4665,19 @@ impl WmctermApplication {
         let Some(prompt) = self.prompt.take() else {
             return;
         };
+        if matches!(prompt.kind, PromptKind::Orchestration) {
+            let input = prompt.editor.text().trim();
+            if input.is_empty() {
+                self.prompt = Some(TextPrompt {
+                    error: Some(self.language.name_required().into()),
+                    ..prompt
+                });
+                self.rebuild_scene();
+            } else if let Some(next) = self.orchestration_prompt.take() {
+                self.orchestration_action(next.submit(input.to_owned()));
+            }
+            return;
+        }
         if matches!(prompt.kind, PromptKind::AgentInput) {
             self.submit_agent_input(prompt);
             return;
@@ -4592,7 +4696,7 @@ impl WmctermApplication {
             return;
         }
         let command = match prompt.kind {
-            PromptKind::AgentInput => return,
+            PromptKind::AgentInput | PromptKind::Orchestration => return,
             PromptKind::RenameWorkspace => AppCommand::Workspace(WorkspaceCommand::Rename {
                 id: workspace_id,
                 name: input,
@@ -9682,6 +9786,11 @@ impl WmctermApplication {
                     self.language.change_workspace_directory().to_owned()
                 }
                 PromptKind::FindDirectory => self.language.find_workspace().to_owned(),
+                PromptKind::Orchestration => self
+                    .orchestration_prompt
+                    .as_ref()
+                    .map(|prompt| prompt.label(self.language).to_owned())
+                    .unwrap_or_default(),
                 PromptKind::FilterLogs => self.language.filter_logs().to_owned(),
             };
             overlay_rectangles.push(RectBlock {
@@ -11560,6 +11669,17 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
         if let Some(blink_wait) = self.update_cursor_blink(now) {
             wait = wait.min(blink_wait);
         }
+        if self.palette_visible
+            && self.orchestration_rows.is_some()
+            && self.prompt.is_none()
+            && let Some((view, next)) = &self.orchestration_refresh
+        {
+            if *next <= now && !self.orchestration_loading {
+                self.load_orchestration_view(view.clone(), None, true);
+            } else if *next > now {
+                wait = wait.min(*next - now);
+            }
+        }
         self.rebuild_scene_if_due(now);
         if let Some(scene_wait) = self.scene_rebuild_wait(now) {
             wait = wait.min(scene_wait);
@@ -11572,8 +11692,36 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
             UserEvent::Rpc(request, response) => {
                 let _ = response.send(self.handle_rpc(request));
             }
+            UserEvent::OrchestrationBrowser {
+                view,
+                refresh,
+                result,
+            } => {
+                self.orchestration_loading = false;
+                if refresh && (!self.palette_visible || self.orchestration_rows.is_none()) {
+                    return;
+                }
+                self.orchestration_refresh =
+                    matches!(view, orchestration_browser::View::Run { .. }).then(|| {
+                        (
+                            view,
+                            std::time::Instant::now() + std::time::Duration::from_secs(2),
+                        )
+                    });
+                self.project_catalog = None;
+                self.orchestration_rows = Some(result);
+                self.palette_visible = true;
+                if !refresh {
+                    self.palette_query.clear();
+                    self.palette_index = 0;
+                    self.palette_scroll = 0;
+                    self.palette_hover = None;
+                }
+                self.rebuild_scene();
+            }
             UserEvent::ProjectCatalog(result) => {
                 self.project_catalog_loading = false;
+                self.orchestration_rows = None;
                 self.project_catalog = Some(result);
                 self.palette_visible = true;
                 self.palette_query.clear();

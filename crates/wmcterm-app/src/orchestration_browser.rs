@@ -1,0 +1,397 @@
+//! Native command-palette projections for the independent orchestration service.
+
+use crate::i18n::Language;
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug)]
+pub(crate) enum View {
+    Projects,
+    Tasks(String),
+    Task(String),
+    Agents {
+        task: String,
+        project: String,
+        revision: i64,
+        parent: Option<String>,
+    },
+    Run {
+        id: String,
+        task: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Action {
+    Show(View),
+    Command {
+        method: &'static str,
+        params: Value,
+        view: View,
+    },
+    Prompt(Prompt),
+    None,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Prompt {
+    TaskTitle(String),
+    TaskSpec(String, String),
+    Answers {
+        request: String,
+        revision: i64,
+        view: View,
+    },
+    Continue {
+        run: String,
+        session: String,
+        revision: i64,
+        view: View,
+    },
+}
+
+impl Prompt {
+    pub(crate) fn label(&self, lang: Language) -> &'static str {
+        match self {
+            Self::TaskTitle(_) => label(lang, "Task title", "任务标题"),
+            Self::TaskSpec(..) => label(lang, "Task instructions", "任务说明"),
+            Self::Answers { .. } => label(
+                lang,
+                "Enter answers as a JSON object",
+                "以 JSON 对象输入答案",
+            ),
+            Self::Continue { .. } => label(lang, "Continue with a message", "输入继续执行的消息"),
+        }
+    }
+
+    pub(crate) fn submit(self, input: String) -> Action {
+        match self {
+            Self::TaskTitle(project) => Action::Prompt(Self::TaskSpec(project, input)),
+            Self::TaskSpec(project, title) => command(
+                "task.create",
+                json!({"project_id":project,
+                 "title":title,"spec":input}),
+                View::Tasks(project),
+            ),
+            Self::Answers {
+                request,
+                revision,
+                view,
+            } => match serde_json::from_str::<Value>(&input) {
+                Ok(answers) => command(
+                    "request.reply",
+                    json!({"request_id":request,"expected_revision":revision,
+                        "decision":"answers","answers":answers}),
+                    view,
+                ),
+                Err(_) => Action::Prompt(Self::Answers {
+                    request,
+                    revision,
+                    view,
+                }),
+            },
+            Self::Continue {
+                run,
+                session,
+                revision,
+                view,
+            } => command(
+                "run.continue",
+                json!({"run_id":run,"session_id":session,"expected_revision":revision,"text":input}),
+                view,
+            ),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Row {
+    pub title: String,
+    pub action: Action,
+}
+
+pub(crate) fn label(lang: Language, en: &'static str, zh: &'static str) -> &'static str {
+    if lang == Language::SimplifiedChinese {
+        zh
+    } else {
+        en
+    }
+}
+
+fn item(title: impl Into<String>, action: Action) -> Row {
+    Row {
+        title: title.into(),
+        action,
+    }
+}
+fn show(title: impl Into<String>, view: View) -> Row {
+    item(title, Action::Show(view))
+}
+fn command(method: &'static str, mut params: Value, view: View) -> Action {
+    params["idempotency_key"] = json!(uuid::Uuid::new_v4());
+    Action::Command {
+        method,
+        params,
+        view,
+    }
+}
+fn rpc(method: &str, params: Value) -> Result<Value, String> {
+    wmcterm_orchestration::call(method, params)
+}
+fn text(value: &Value, key: &str) -> String {
+    value[key].as_str().unwrap_or_default().to_owned()
+}
+fn number(value: &Value, key: &str) -> i64 {
+    value[key].as_i64().unwrap_or_default()
+}
+fn items(page: &Value) -> impl Iterator<Item = &Value> {
+    page["items"].as_array().into_iter().flatten()
+}
+
+pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
+    let t = |en, zh| label(lang, en, zh);
+    let mut rows = vec![show(t("Refresh", "刷新"), view.clone())];
+    match view {
+        View::Projects => {
+            let status = rpc("scheduler.status", json!({}))?;
+            let label = if status["paused"] == true {
+                t("Resume scheduler", "恢复调度")
+            } else {
+                t("Pause scheduler", "暂停调度")
+            };
+            let method = if status["paused"] == true {
+                "scheduler.resume"
+            } else {
+                "scheduler.pause"
+            };
+            rows.push(item(
+                label,
+                command(
+                    method,
+                    json!({"expected_revision":status["revision"]}),
+                    view.clone(),
+                ),
+            ));
+            if status["dispatch_enabled"] == false {
+                rows.push(item(
+                    t(
+                        "Production execution is locked pending isolation verification",
+                        "生产执行已锁定，等待隔离验证",
+                    ),
+                    Action::None,
+                ));
+            }
+            for project in items(&rpc("project.list", json!({"limit":100}))?) {
+                rows.push(show(
+                    text(project, "name"),
+                    View::Tasks(text(project, "id")),
+                ));
+            }
+        }
+        View::Tasks(project) => {
+            rows.push(show(t("Projects", "项目"), View::Projects));
+            rows.push(item(
+                t("Create draft task", "创建任务草稿"),
+                Action::Prompt(Prompt::TaskTitle(project.clone())),
+            ));
+            for task in items(&rpc(
+                "task.list",
+                json!({"project_id":project,"limit":100}),
+            )?) {
+                rows.push(show(
+                    format!("{} · {}", text(task, "title"), text(task, "state")),
+                    View::Task(text(task, "id")),
+                ));
+            }
+        }
+        View::Task(id) => {
+            let task = rpc("task.get", json!({"task_id":id}))?;
+            let project = text(&task, "project_id");
+            let state = text(&task, "state");
+            let execution = text(&task, "execution_id");
+            rows.insert(
+                0,
+                item(
+                    format!("{} · {}", text(&task, "title"), state),
+                    Action::None,
+                ),
+            );
+            rows.push(show(
+                t("All project tasks", "项目任务列表"),
+                View::Tasks(project.clone()),
+            ));
+            if matches!(state.as_str(), "draft" | "failed" | "cancelled") {
+                rows.push(show(
+                    if state == "draft" {
+                        t("Select Agent and enqueue", "选择 Agent 并入队")
+                    } else {
+                        t("Select Agent and retry", "选择 Agent 并重试")
+                    },
+                    View::Agents {
+                        task: id.clone(),
+                        project,
+                        revision: number(&task, "revision"),
+                        parent: (!execution.is_empty()).then_some(execution.clone()),
+                    },
+                ));
+            }
+            if matches!(state.as_str(), "queued" | "running") {
+                rows.push(item(
+                    t("Cancel task", "取消任务"),
+                    command(
+                        "task.cancel",
+                        json!({"task_id":id,"execution_id":execution,
+                    "expected_revision":task["revision"]}),
+                        view.clone(),
+                    ),
+                ));
+            }
+            if !execution.is_empty() {
+                let execution = rpc("execution.get", json!({"execution_id":execution}))?;
+                for node in execution["nodes"].as_array().into_iter().flatten() {
+                    let list = rpc("run.list", json!({"node_id":node["id"]}))?;
+                    for run in items(&list) {
+                        rows.push(show(
+                            format!(
+                                "{} {} · {}",
+                                t("Run", "运行"),
+                                run["generation"],
+                                text(run, "state")
+                            ),
+                            View::Run {
+                                id: text(run, "id"),
+                                task: id.clone(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        View::Agents {
+            task,
+            project,
+            revision,
+            parent,
+        } => {
+            rows.push(show(
+                t("Task details", "任务详情"),
+                View::Task(task.clone()),
+            ));
+            let list = rpc(
+                "agent_definition.list",
+                json!({"project_id":project,"limit":50}),
+            )?;
+            for agent in items(&list) {
+                let mut params = json!({"task_id":task,"expected_revision":revision,"agent_revision_id":agent["id"]});
+                let method = if let Some(parent) = parent {
+                    params["parent_execution_id"] = json!(parent);
+                    "task.retry"
+                } else {
+                    "task.enqueue"
+                };
+                rows.push(item(
+                    format!("{} · v{}", text(agent, "key"), agent["version"]),
+                    command(method, params, View::Task(task.clone())),
+                ));
+            }
+        }
+        View::Run { id, task } => {
+            let run = rpc("run.get", json!({"run_id":id}))?;
+            let session = text(&run, "session_id");
+            rows.insert(
+                0,
+                item(
+                    format!("{} · {}", t("Run", "运行"), text(&run, "state")),
+                    Action::None,
+                ),
+            );
+            rows.push(show(
+                t("Task details", "任务详情"),
+                View::Task(task.clone()),
+            ));
+            if let Some(reason) = run["reason_code"].as_str() {
+                rows.push(item(reason, Action::None));
+            }
+            if run["state"] == "waiting_input" {
+                rows.push(item(
+                    t("Continue", "继续"),
+                    Action::Prompt(Prompt::Continue {
+                        run: id.clone(),
+                        session: session.clone(),
+                        revision: number(&run, "revision"),
+                        view: view.clone(),
+                    }),
+                ));
+                rows.push(item(t("Finish","结束"),command("run.finish",
+                    json!({"run_id":id,"session_id":session,"expected_revision":run["revision"]}),view.clone())));
+            }
+            for request in items(&rpc("request.list", json!({"run_id":id}))?) {
+                if request["state"] != "pending" {
+                    continue;
+                }
+                if request["method"] == "item/tool/requestUserInput" {
+                    for question in request["summary"]["questions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                    {
+                        rows.push(item(
+                            format!("{} · {}", text(question, "id"), text(question, "question")),
+                            Action::None,
+                        ));
+                    }
+                    rows.push(item(
+                        t("Respond to user input request", "回应输入请求"),
+                        Action::Prompt(Prompt::Answers {
+                            request: text(request, "id"),
+                            revision: number(request, "revision"),
+                            view: view.clone(),
+                        }),
+                    ));
+                }
+                rows.push(item(t("Decline pending request","拒绝待处理请求"),command("request.reply",
+                    json!({"request_id":request["id"],"expected_revision":request["revision"],"decision":"decline"}),view.clone())));
+            }
+            if let Some(wall) = run["resources"]["wall_ms"].as_i64() {
+                rows.push(item(
+                    format!(
+                        "{} {wall} ms · CPU {} µs · {} {}",
+                        t("Duration", "用时"),
+                        run["resources"]["cpu_usec"],
+                        t("Memory bytes", "内存字节"),
+                        run["resources"]["cgroup_memory_peak"]
+                    ),
+                    Action::None,
+                ));
+            }
+            if !session.is_empty() {
+                let turns = rpc("turn.list", json!({"session_id":session}))?;
+                for turn in items(&turns) {
+                    rows.push(item(
+                        format!(
+                            "{} · {} · {} {}",
+                            t("Turn", "轮次"),
+                            text(turn, "state"),
+                            t("Tokens", "Token"),
+                            turn["usage"]["total_tokens"]
+                        ),
+                        Action::None,
+                    ));
+                }
+            }
+            let transcript = rpc("run.transcript", json!({"run_id":id,"limit":25}))?;
+            for output in items(&transcript) {
+                let delta = text(&output["item"], "delta");
+                for line in delta.lines().take(10) {
+                    rows.push(item(
+                        line.chars()
+                            .filter(|c| !c.is_control())
+                            .take(200)
+                            .collect::<String>(),
+                        Action::None,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(rows)
+}

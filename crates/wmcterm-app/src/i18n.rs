@@ -592,6 +592,7 @@ impl Language {
             return fallback;
         }
         match id {
+            "orchestration.tasks" => "打开项目任务",
             "project.navigate" => "打开已注册项目",
             "project.register_directory" => "注册当前工作区为项目",
             "workspace.new" => "新建工作区",

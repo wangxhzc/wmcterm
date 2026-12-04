@@ -497,3 +497,5 @@ have independent ownership.
 
 [Orchestration design](agent-orchestration-design.md) ·
 [P1 validation record](agent-orchestration-tasks.md#p1-实施与验收记录)
+
+P2 adds a native **Open Project Tasks** command-palette view. The GUI reads task, run, request and transcript projections through daemon IPC on a background thread. The independent daemon owns the scheduler, write leases and provider lifetime. Production dispatch is gated pending the security acceptance recorded in the [Runtime security design](agent-orchestration-security.md).

@@ -95,11 +95,92 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
                 json!({"operation_id":result["operation_id"]}),
             )?
         }
+        ("scheduler", ["status"]) => rpc("scheduler.status", json!({}))?,
+        ("scheduler", [action @ ("pause" | "resume"), revision]) => rpc(
+            &format!("scheduler.{action}"),
+            json!({"expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
+        )?,
+        ("agent-definition", ["publish", project, revision, file]) => {
+            let metadata = std::fs::metadata(file)?;
+            anyhow::ensure!(
+                metadata.is_file() && metadata.len() <= 128 * 1024,
+                "agent definition must be a regular JSON file up to 128 KiB"
+            );
+            let mut input: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+            let object = input
+                .as_object_mut()
+                .ok_or_else(|| anyhow!("agent definition payload must be an object"))?;
+            object.insert("project_id".into(), json!(project));
+            object.insert("expected_revision".into(), json!(revision.parse::<i64>()?));
+            object.insert("idempotency_key".into(), json!(key));
+            rpc("agent_definition.publish", input)?
+        }
+        ("agent-definition", ["get", revision]) => {
+            rpc("agent_definition.get", json!({"revision_id":revision}))?
+        }
+        ("agent-definition", ["list", project]) => {
+            rpc("agent_definition.list", json!({"project_id":project}))?
+        }
+        ("task", ["create", project, title, spec]) => rpc(
+            "task.create",
+            json!({"project_id":project,"title":title,"spec":spec,"idempotency_key":key}),
+        )?,
+        ("task", ["retry", task, execution, revision, agent]) => rpc(
+            "task.retry",
+            json!({"task_id":task,"parent_execution_id":execution,"expected_revision":revision.parse::<i64>()?,
+                "agent_revision_id":agent,"idempotency_key":key}),
+        )?,
+        ("task", ["create", project, worktree, title, spec]) => rpc(
+            "task.create",
+            json!({
+            "project_id":project,"requested_worktree_id":worktree,"title":title,"spec":spec,"idempotency_key":key}),
+        )?,
+        ("task", ["enqueue", task, revision, agent]) => rpc(
+            "task.enqueue",
+            json!({
+            "task_id":task,"expected_revision":revision.parse::<i64>()?,"agent_revision_id":agent,"idempotency_key":key}),
+        )?,
+        ("task", ["get", id]) => rpc("task.get", json!({"task_id":id}))?,
+        ("task", ["list", project]) => rpc("task.list", json!({"project_id":project}))?,
+        ("task", ["cancel", task, execution, revision]) => rpc(
+            "task.cancel",
+            json!({
+            "task_id":task,"execution_id":execution,"expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
+        )?,
+        ("execution", ["get", id]) => rpc("execution.get", json!({"execution_id":id}))?,
+        ("run", ["continue", id, session, revision, text]) => rpc(
+            "run.continue",
+            json!({"run_id":id,"session_id":session,"expected_revision":revision.parse::<i64>()?,
+            "text":text,"idempotency_key":key}),
+        )?,
+        ("run", ["interrupt", id, session, revision, turn]) => rpc(
+            "run.interrupt",
+            json!({"run_id":id,"session_id":session,"expected_revision":revision.parse::<i64>()?,
+            "active_turn_id":turn,"idempotency_key":key}),
+        )?,
+        ("run", ["finish", id, session, revision]) => rpc(
+            "run.finish",
+            json!({"run_id":id,"session_id":session,"expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
+        )?,
+        ("run", ["transcript", id]) => rpc("run.transcript", json!({"run_id":id}))?,
+        ("run", ["get", id]) => rpc("run.get", json!({"run_id":id}))?,
+        ("run", ["list", node]) => rpc("run.list", json!({"node_id":node}))?,
+        ("session", ["get", id]) => rpc("session.get", json!({"session_id":id}))?,
+        ("turn", ["get", id]) => rpc("turn.get", json!({"turn_id":id}))?,
+        ("turn", ["list", session]) => rpc("turn.list", json!({"session_id":session}))?,
+        ("request", ["list", run]) => rpc("request.list", json!({"run_id":run}))?,
+        ("request", [action @ ("reply" | "cancel"), id, revision]) => rpc(
+            &format!("request.{action}"),
+            json!({"request_id":id,"expected_revision":revision.parse::<i64>()?,"decision":"decline","idempotency_key":key}),
+        )?,
         ("operation", ["get", id]) => rpc("operation.get", json!({"operation_id":id}))?,
         _ => bail!("invalid orchestration command; see wmcterm --help"),
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
-    if matches!(args.first(), Some(&"create" | &"remove")) && result["state"] != "done" {
+    if scope == "worktree"
+        && matches!(args.first(), Some(&"create" | &"remove"))
+        && result["state"] != "done"
+    {
         bail!("worktree operation did not complete");
     }
     Ok(())

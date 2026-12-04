@@ -1,0 +1,728 @@
+//! Supervisor for one single-node execution. External effects are bracketed by durable intents.
+
+use crate::{
+    scheduler::{Claim, Dispatch},
+    service::{Service, uuid},
+    store::{self, now},
+};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, Transaction, params};
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+use wmcterm_orchestration::provider::{Event, Operation, ProviderConnection, TurnStatus};
+
+#[derive(Clone, Copy)]
+pub(super) enum Outcome {
+    Completed,
+    Failed(&'static str),
+    Interrupted,
+    Cancelled,
+    Uncertain(&'static str),
+}
+
+impl Outcome {
+    pub fn states(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Completed => ("completed", "succeeded"),
+            Self::Failed(_) => ("failed", "failed"),
+            Self::Interrupted => ("interrupted", "failed"),
+            Self::Cancelled => ("cancelled", "cancelled"),
+            Self::Uncertain(_) => ("uncertain", "blocked"),
+        }
+    }
+
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Failed(reason) | Self::Uncertain(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn execute(
+    service: &Arc<Mutex<Service>>,
+    claim: &Claim,
+    dispatch: &Dispatch,
+) -> Outcome {
+    let mut runner = Supervisor {
+        service,
+        claim,
+        turn_dispatched: false,
+    };
+    let result = runner.run(dispatch);
+    match result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            eprintln!("runner {}: {error}", claim.run);
+            if runner.turn_dispatched {
+                Outcome::Uncertain("turn_outcome_unverified")
+            } else {
+                // Includes ambiguous startup and SQLite errors. Keep the lease until reconciled.
+                Outcome::Uncertain("runner_start_unverified")
+            }
+        }
+    }
+}
+
+struct Supervisor<'a> {
+    service: &'a Arc<Mutex<Service>>,
+    claim: &'a Claim,
+    turn_dispatched: bool,
+}
+
+impl Supervisor<'_> {
+    fn transaction<T>(&self, op: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut service = self.service.lock().unwrap();
+        ensure!(service.epoch == self.claim.epoch, "stale daemon epoch");
+        let tx = service.db.transaction()?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND generation=?2
+            AND daemon_epoch=?3 AND state IN ('claimed','starting','running','waiting_input','stopping'))",
+            params![self.claim.run, self.claim.generation, self.claim.epoch],
+            |r| r.get(0),
+        )?;
+        ensure!(active, "stale runner generation");
+        let value = op(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    fn cancelled(&self) -> Result<bool> {
+        let service = self.service.lock().unwrap();
+        Ok(service.stop
+            || service.db.query_row(
+                "SELECT desired_state='cancel' FROM tasks WHERE id=?1",
+                [&self.claim.task],
+                |r| r.get::<_, bool>(0),
+            )?)
+    }
+
+    fn intent(&self, tx: &Transaction<'_>, kind: &str, input: &Value) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        tx.execute("INSERT INTO operation_intents (id,kind,resource_type,resource_id,daemon_epoch,generation,state,input_json,created_ms,updated_ms)
+            VALUES (?1,?2,'run',?3,?4,?5,'dispatching',?6,?7,?7)",
+            params![id,kind,self.claim.run,self.claim.epoch,self.claim.generation,input.to_string(),now()])?;
+        Ok(id)
+    }
+
+    fn run(&mut self, dispatch: &Dispatch) -> Result<Outcome> {
+        if self.cancelled()? {
+            return Ok(Outcome::Cancelled);
+        }
+        if self.claim.prompt.len() > 64 * 1024 {
+            return Ok(Outcome::Failed("prompt_too_large"));
+        }
+        let root = self.service.lock().unwrap().root.clone();
+        // A submitted repository cannot choose the launcher or its host mounts.
+        ensure!(
+            self.claim.path == root.join("worktrees").join(&self.claim.worktree)
+                && self.claim.path.canonicalize()? == self.claim.path,
+            "managed worktree path changed"
+        );
+        let (expected_repo, branch, base) = {
+            let service = self.service.lock().unwrap();
+            let repo = crate::service::repository(&service.db, &self.claim.project)?;
+            let (branch, base): (String, String) = service.db.query_row(
+                "SELECT w.branch_ref,e.base_oid FROM worktrees w JOIN executions e ON e.primary_worktree_id=w.id
+                 WHERE w.id=?1 AND e.id=?2 AND w.state='ready'",
+                params![self.claim.worktree, self.claim.execution],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            (repo, branch, base)
+        };
+        let linked = wmcterm_git::discover(&self.claim.path)?;
+        if linked.identity != expected_repo.identity
+            || linked.root != self.claim.path
+            || wmcterm_git::resolve_commit(&self.claim.path, "HEAD")? != base
+            || !wmcterm_git::worktrees(&expected_repo.root)?
+                .iter()
+                .any(|tree| tree.path == self.claim.path && tree.branch.as_deref() == Some(&branch))
+        {
+            return Ok(Outcome::Failed("frozen_worktree_changed"));
+        }
+        let launch_evidence = dispatch.launch_evidence(&self.claim.run)?;
+        let (launch, session) = self.transaction(|tx| {
+            let launch = self.intent(tx, "runner.launch", &launch_evidence)?;
+            let session = Uuid::new_v4().to_string();
+            tx.execute("UPDATE runs SET state='starting',revision=revision+1 WHERE id=?1", [&self.claim.run])?;
+            tx.execute("INSERT INTO sessions (id,run_id,provider_key,provider_profile,state,connection_epoch,capability_json,created_ms,updated_ms)
+                VALUES (?1,?2,?3,'pinned','created',?4,'{}',?5,?5)",
+                params![session,self.claim.run,self.claim.definition.provider,self.claim.epoch,now()])?;
+            Ok((launch,session))
+        })?;
+        let mut endpoint = Endpoint::launch(dispatch, self.claim)?;
+        let evidence = endpoint.evidence();
+        self.transaction(|tx| {
+            tx.execute("UPDATE runs SET process_json=?1,revision=revision+1 WHERE id=?2",
+                params![evidence.to_string(),self.claim.run])?;
+            tx.execute("UPDATE operation_intents SET state='done',outcome_json=?1,updated_ms=?2 WHERE id=?3",
+                params![evidence.to_string(),now(),launch])?;
+            Ok(())
+        })?;
+        let outcome = self.drive(&session, &mut *endpoint.connection);
+        let exit = endpoint.stop();
+        if let Ok(exit) = &exit {
+            self.transaction(|tx| {
+                tx.execute("UPDATE runs SET process_json=json_set(process_json,'$.exit',json(?1)) WHERE id=?2",
+                    params![exit.to_string(),self.claim.run])?;
+                let stats = &exit["resources"];
+                tx.execute("INSERT INTO run_usage(run_id,cpu_usec,peak_rss_bytes,peak_processes,wall_ms,quality,updated_ms)
+                    SELECT id,?2,NULL,?3,MAX(0,?4-created_ms),?5,?4 FROM runs WHERE id=?1",
+                    params![self.claim.run,stats["cpu_usec"].as_i64(),
+                        stats["pids_peak"].as_i64(),now(),if stats.is_null() {"unknown"} else {"reported"}])?;
+                Ok(())
+            })?;
+        }
+        exit.context("verify runner exit and empty scope")?;
+        outcome
+    }
+
+    fn reply(
+        &self,
+        connection: &mut dyn ProviderConnection,
+        operation: Operation,
+        deadline: Instant,
+    ) -> Result<Option<Value>> {
+        let id = connection.send(operation)?;
+        while Instant::now() < deadline {
+            if self.cancelled()? {
+                return Ok(None);
+            }
+            match connection.receive(Duration::from_millis(100))? {
+                Some(Event::Reply {
+                    id: received,
+                    result,
+                }) if received == id => {
+                    return result.map(Some).map_err(|error| {
+                        #[cfg(feature = "runtime-fixture")]
+                        eprintln!(
+                            "fixture startup provider error: {:?}",
+                            error["message"]
+                                .as_str()
+                                .map(|s| &s[..prefix_boundary(s, 1024)])
+                        );
+                        anyhow::anyhow!(
+                            "provider rejected startup request (code {:?})",
+                            error["code"].as_i64()
+                        )
+                    });
+                }
+                Some(_) => bail!("unexpected startup provider event"),
+                None => {}
+            }
+        }
+        bail!("provider startup timed out")
+    }
+
+    fn drive(&mut self, session: &str, connection: &mut dyn ProviderConnection) -> Result<Outcome> {
+        let deadline =
+            Instant::now() + Duration::from_secs(u64::from(self.claim.definition.wall_seconds));
+        let startup = deadline.min(Instant::now() + Duration::from_secs(15));
+        if self
+            .reply(connection, Operation::Initialize, startup)?
+            .is_none()
+        {
+            return Ok(Outcome::Cancelled);
+        }
+        let Some(thread) = self.reply(connection, Operation::ThreadStart, startup)? else {
+            return Ok(Outcome::Cancelled);
+        };
+        let thread = thread
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .context("missing thread identity")?;
+        self.transaction(|tx| {
+            tx.execute("UPDATE sessions SET state='attached',provider_thread_id=?1,updated_ms=?2 WHERE id=?3",
+                params![thread, now(),session])?;
+            Ok(())
+        })?;
+        let mut prompt = self.claim.prompt.clone();
+        let mut followup = None;
+        for number in 1..=self.claim.definition.max_turns {
+            if self.cancelled()? {
+                return Ok(Outcome::Cancelled);
+            }
+            let outcome = self.run_turn(
+                (session, thread),
+                connection,
+                deadline,
+                (&prompt, followup.take()),
+            )?;
+            if !matches!(outcome, Outcome::Completed) || number == self.claim.definition.max_turns {
+                return Ok(outcome);
+            }
+            match self.wait_for_instruction(connection, deadline)? {
+                Followup::Continue { id, text } => {
+                    followup = Some(id);
+                    prompt = text;
+                }
+                Followup::Finish => return Ok(Outcome::Completed),
+                Followup::Cancel => return Ok(Outcome::Cancelled),
+                Followup::Timeout => return Ok(Outcome::Failed("followup_timed_out")),
+            }
+        }
+        bail!("invalid turn limit")
+    }
+
+    fn wait_for_instruction(
+        &self,
+        connection: &mut dyn ProviderConnection,
+        deadline: Instant,
+    ) -> Result<Followup> {
+        self.transaction(|tx| {
+            tx.execute(
+                "UPDATE runs SET state='waiting_input',revision=revision+1 WHERE id=?1",
+                [&self.claim.run],
+            )?;
+            Ok(())
+        })?;
+        while Instant::now() < deadline {
+            if self.cancelled()? {
+                return Ok(Followup::Cancel);
+            }
+            let instruction = self.transaction(|tx| {
+                use rusqlite::OptionalExtension;
+                let item: Option<(String,String,String)> = tx.query_row("SELECT id,kind,input_json FROM operation_intents
+                    WHERE resource_type='run' AND resource_id=?1 AND state='planned' AND generation=?2 AND daemon_epoch=?3
+                    AND kind IN ('run.continue','run.finish')", params![self.claim.run,self.claim.generation,self.claim.epoch],
+                    |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+                let Some((id,kind,payload))=item else { return Ok(None) };
+                let json:Value=serde_json::from_str(&payload)?;
+                let instruction=if kind=="run.finish" { Followup::Finish } else {
+                    Followup::Continue { id: id.clone(),text: json["text"].as_str().context("missing followup input")?.to_owned() }
+                };
+                tx.execute("UPDATE operation_intents SET state=?1,input_json='{}',updated_ms=?2 WHERE id=?3", params![if kind == "run.finish" {"done"} else {"dispatching"},now(),id])?;
+                Ok(Some(instruction))
+            })?;
+            if let Some(instruction) = instruction {
+                return Ok(instruction);
+            }
+            connection.receive(Duration::from_millis(150))?;
+        }
+        Ok(Followup::Timeout)
+    }
+
+    fn run_turn(
+        &mut self,
+        (session, thread): (&str, &str),
+        connection: &mut dyn ProviderConnection,
+        deadline: Instant,
+        (prompt, followup): (&str, Option<String>),
+    ) -> Result<Outcome> {
+        let turn = Uuid::new_v4().to_string();
+        let intent = self.transaction(|tx| {
+            let digest = store::digest(prompt.as_bytes());
+            let intent = self.intent(
+                tx,
+                "turn.start",
+                &json!({"session_id":session,"turn_id":turn,"input_digest":digest}),
+            )?;
+            tx.execute(
+                "INSERT INTO turns(id,session_id,intent_id,input_digest,state,created_ms)
+                VALUES (?1,?2,?3,?4,'dispatching',?5)",
+                params![turn, session, intent, digest, now()],
+            )?;
+            tx.execute(
+                "UPDATE runs SET state='running',revision=revision+1 WHERE id=?1",
+                [&self.claim.run],
+            )?;
+            Ok(intent)
+        })?;
+        self.turn_dispatched = true;
+        let id = connection.send(Operation::TurnStart {
+            thread: thread.into(),
+            text: prompt.to_owned(),
+        })?;
+        let mut upstream = None;
+        let mut cancel_deadline = None;
+        let mut interrupt_intent = None;
+        let mut task_cancel = false;
+        let mut remaining_output = 64 * 1024;
+        loop {
+            let time = Instant::now();
+            if cancel_deadline.is_some_and(|end| time >= end) || time >= deadline {
+                return Ok(Outcome::Uncertain("turn_stop_unconfirmed"));
+            }
+            if cancel_deadline.is_none() {
+                task_cancel = self.cancelled()?;
+                if task_cancel || upstream.is_some() {
+                    interrupt_intent =
+                        self.transaction(|tx| take_interrupt(tx, self.claim, &turn))?;
+                    if task_cancel || interrupt_intent.is_some() {
+                        let Some(provider_turn) = upstream.as_deref() else {
+                            return Ok(Outcome::Uncertain("cancel_before_turn_ack"));
+                        };
+                        connection.send(Operation::TurnInterrupt {
+                            thread: thread.into(),
+                            turn: String::from(provider_turn),
+                        })?;
+                        cancel_deadline = Some(time + Duration::from_secs(3));
+                    }
+                }
+            }
+            let sends = self.transaction(|tx| {
+                crate::requests::pending_send(tx, session, &turn, &self.claim.epoch)
+            })?;
+            for (wire, decision) in sends {
+                connection.reply(&wire, decision)?;
+            }
+            match connection.receive(Duration::from_millis(100))? {
+                Some(Event::Reply {
+                    id: received,
+                    result,
+                }) if received == id => {
+                    let response = result.map_err(|_| anyhow::anyhow!("turn request rejected"))?;
+                    let provider_turn = response
+                        .pointer("/turn/id")
+                        .and_then(Value::as_str)
+                        .context("missing provider turn ID")?;
+                    self.bind_turn(&turn, &intent, provider_turn, followup.as_deref())?;
+                    upstream = Some(provider_turn.to_owned());
+                }
+                Some(Event::TurnStarted {
+                    thread: from,
+                    turn: provider_turn,
+                }) if from == thread => {
+                    self.bind_turn(&turn, &intent, &provider_turn, followup.as_deref())?;
+                    upstream = Some(provider_turn);
+                }
+                Some(Event::TurnEnded {
+                    thread: from,
+                    turn: provider_turn,
+                    status,
+                }) if from == thread && upstream.as_deref() == Some(provider_turn.as_str()) => {
+                    let (state, outcome) = match status {
+                        TurnStatus::Completed => ("completed", Outcome::Completed),
+                        TurnStatus::Failed => ("failed", Outcome::Failed("provider_turn_failed")),
+                        TurnStatus::Interrupted if task_cancel => {
+                            ("interrupted", Outcome::Cancelled)
+                        }
+                        TurnStatus::Interrupted => ("interrupted", Outcome::Interrupted),
+                    };
+                    self.transaction(|tx| {
+                        tx.execute(
+                            "UPDATE turns SET state=?1,finished_ms=?2 WHERE id=?3",
+                            params![state, now(), turn],
+                        )?;
+                        if let Some(id) = &interrupt_intent {
+                            tx.execute("UPDATE operation_intents SET state='done',outcome_json=?1,updated_ms=?2 WHERE id=?3",
+                                params![json!({"turn_state":state}).to_string(),now(),id])?;
+                        }
+                        Ok(())
+                    })?;
+                    return Ok(outcome);
+                }
+                Some(Event::Output {
+                    thread: from,
+                    turn: provider_turn,
+                    item,
+                    delta,
+                }) if from == thread
+                    && upstream.as_deref() == Some(provider_turn.as_str())
+                    && remaining_output > 0 =>
+                {
+                    let length = prefix_boundary(&delta, remaining_output);
+                    remaining_output -= length;
+                    self.transaction(|tx| {
+                        let mut text = &delta[..length];
+                        while !text.is_empty() {
+                            let size = prefix_boundary(text, 1024);
+                            store::event(tx,"run.output","run",&self.claim.run,0,&self.claim.project,
+                                &json!({"session_id":session,"turn_id":turn,"item_id":item,"delta":&text[..size]}))?;
+                            text = &text[size..];
+                        }
+                        Ok(())
+                    })?;
+                }
+                Some(Event::Request { id, method, params })
+                    if params["threadId"] == thread
+                        && params["turnId"].as_str() == upstream.as_deref() =>
+                {
+                    self.transaction(|tx| {
+                        crate::requests::open(
+                            tx,
+                            (session, &turn, &self.claim.epoch),
+                            &id,
+                            &method,
+                            &params,
+                            self.claim.definition.approval_seconds,
+                        )
+                    })?;
+                }
+                Some(Event::RequestResolved { id, thread: from }) if from == thread => {
+                    self.transaction(|tx| {
+                        crate::requests::resolved(tx, session, &self.claim.epoch, &id)
+                    })?;
+                }
+                Some(Event::Usage {
+                    thread: from,
+                    turn: provider_turn,
+                    usage,
+                }) if from == thread && upstream.as_deref() == Some(provider_turn.as_str()) => {
+                    self.transaction(|tx| usage_update(tx, &turn, &usage))?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn bind_turn(
+        &self,
+        turn: &str,
+        intent: &str,
+        provider_turn: &str,
+        followup: Option<&str>,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            let changed = tx.execute("UPDATE turns SET state='running',provider_turn_id=?1
+                WHERE id=?2 AND (provider_turn_id IS NULL OR provider_turn_id=?1)", params![provider_turn,turn])?;
+            ensure!(changed == 1, "provider turn changed identity");
+            tx.execute("UPDATE operation_intents SET state='done',outcome_json=?1,updated_ms=?2 WHERE id=?3",
+                params![json!({"provider_turn_id":provider_turn}).to_string(),now(),intent])?;
+            if let Some(followup) = followup {
+                tx.execute("UPDATE operation_intents SET state='done',outcome_json=?1,updated_ms=?2
+                    WHERE id=?3 AND state='dispatching'", params![json!({"turn_id":turn}).to_string(),now(),followup])?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn prefix_boundary(text: &str, limit: usize) -> usize {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn usage_update(tx: &Transaction<'_>, turn: &str, usage: &Value) -> Result<()> {
+    let total = &usage["total"];
+    let get = |key: &str| total[key].as_i64().filter(|value| *value >= 0);
+    let Some(sum) = get("totalTokens") else {
+        return Ok(());
+    };
+    tx.execute("INSERT INTO turn_usage (turn_id,input_tokens,cached_input_tokens,output_tokens,reasoning_tokens,total_tokens,quality,updated_ms)
+        VALUES (?1,?2,?3,?4,?5,?6,'reported',?7) ON CONFLICT(turn_id) DO UPDATE SET
+        input_tokens=excluded.input_tokens,cached_input_tokens=excluded.cached_input_tokens,output_tokens=excluded.output_tokens,
+        reasoning_tokens=excluded.reasoning_tokens,total_tokens=excluded.total_tokens,updated_ms=excluded.updated_ms
+        WHERE excluded.total_tokens>turn_usage.total_tokens",
+        params![turn,get("inputTokens"),get("cachedInputTokens"),get("outputTokens"),get("reasoningOutputTokens"),sum,now()])?;
+    Ok(())
+}
+
+enum Followup {
+    Continue { id: String, text: String },
+    Finish,
+    Cancel,
+    Timeout,
+}
+
+fn take_interrupt(tx: &Transaction<'_>, claim: &Claim, turn: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    let operation = tx
+        .query_row(
+            "SELECT id FROM operation_intents
+        WHERE resource_type='run' AND resource_id=?1 AND daemon_epoch=?2 AND generation=?3
+        AND kind='run.interrupt' AND state='planned' AND json_extract(input_json,'$.turn_id')=?4",
+            params![claim.run, claim.epoch, claim.generation, turn],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(id) = &operation {
+        tx.execute(
+            "UPDATE operation_intents SET state='dispatching',updated_ms=?1 WHERE id=?2",
+            params![now(), id],
+        )?;
+    }
+    Ok(operation)
+}
+
+pub(super) fn control(
+    db: &mut Connection,
+    namespace: &str,
+    method: &str,
+    p: &Value,
+) -> Result<Value> {
+    store::mutate(db, namespace, method, p, |tx| {
+        let run = uuid(p, "run_id")?;
+        let session = uuid(p, "session_id")?;
+        let (revision,generation,epoch,state):(i64,i64,String,String)=tx.query_row(
+            "SELECT r.revision,r.generation,r.daemon_epoch,r.state FROM runs r JOIN sessions s ON s.run_id=r.id
+            JOIN service_meta m ON m.singleton=1 WHERE r.id=?1 AND s.id=?2 AND s.state='attached' AND r.daemon_epoch=m.daemon_epoch",
+            params![run,session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        crate::service::revision(p, revision)?;
+        let interrupt = method == "run.interrupt";
+        ensure!(
+            if interrupt {
+                state == "running"
+            } else {
+                state == "waiting_input"
+            },
+            "invalid_state: run is outside the required control state"
+        );
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operation_intents WHERE resource_type='run'
+            AND resource_id=?1 AND state='planned')",
+            [&run],
+            |r| r.get(0),
+        )?;
+        ensure!(!exists, "invalid_state: another control command is pending");
+        let payload = if method == "run.continue" {
+            let text = p["text"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && s.len() <= 32 * 1024)
+                .context("invalid followup text")?;
+            json!({"text":text})
+        } else if interrupt {
+            let turn_id = uuid(p, "active_turn_id")?;
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM turns WHERE id=?1 AND session_id=?2 AND state='running')",
+                params![turn_id, session],
+                |r| r.get(0),
+            )?;
+            ensure!(active, "invalid_state: active Turn changed");
+            json!({"turn_id":turn_id})
+        } else {
+            json!({})
+        };
+        let intent = Uuid::new_v4().to_string();
+        tx.execute("INSERT INTO operation_intents (id,kind,resource_type,resource_id,daemon_epoch,generation,state,input_json,created_ms,updated_ms)
+            VALUES (?1,?2,'run',?3,?4,?5,'planned',?6,?7,?7)",
+            params![intent,method,run,epoch,generation,payload.to_string(),now()])?;
+        tx.execute("UPDATE runs SET revision=revision+1 WHERE id=?1", [&run])?;
+        Ok(json!({"id":run,"revision":revision+1,"operation_id":intent,"state":state}))
+    })
+}
+
+struct Endpoint {
+    connection: Box<dyn ProviderConnection>,
+    #[cfg(feature = "runtime-fixture")]
+    process: Option<crate::containment::ContainedProcess>,
+    #[cfg(feature = "runtime-fixture")]
+    stderr: Option<std::thread::JoinHandle<(usize, bool)>>,
+}
+
+impl Endpoint {
+    fn launch(dispatch: &Dispatch, _claim: &Claim) -> Result<Self> {
+        match dispatch {
+            Dispatch::Disabled => bail!("production isolation unverified"),
+            #[cfg(feature = "runtime-fixture")]
+            Dispatch::Fixture(host) => host.launch(_claim),
+        }
+    }
+
+    fn evidence(&mut self) -> Value {
+        #[cfg(not(feature = "runtime-fixture"))]
+        let _ = self;
+        #[cfg(feature = "runtime-fixture")]
+        if let Some(process) = &mut self.process {
+            return json!({"pid":process.child_mut().id(),"scope":process.scope_path()});
+        }
+        json!({"provider":"fake"})
+    }
+
+    fn stop(self) -> Result<Value> {
+        drop(self.connection);
+        #[cfg(feature = "runtime-fixture")]
+        if let Some(mut process) = self.process {
+            use std::os::unix::process::ExitStatusExt;
+            let status = process.stop(Duration::from_secs(3))?;
+            let scope = process.scope_path();
+            let cpu = std::fs::read_to_string(scope.join("cpu.stat"))
+                .ok()
+                .and_then(|table| {
+                    table
+                        .lines()
+                        .find_map(|line| line.strip_prefix("usage_usec ")?.parse::<i64>().ok())
+                });
+            let peak = |name| {
+                std::fs::read_to_string(scope.join(name))
+                    .ok()?
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+            };
+            let resources = json!({"cpu_usec":cpu,"cgroup_memory_peak":peak("memory.peak"),"pids_peak":peak("pids.peak")});
+            let (stderr_bytes, stderr_truncated) = self
+                .stderr
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default();
+            return Ok(
+                json!({"status":status.code(),"signal":status.signal(),"scope_empty":true,
+                "stderr_bytes":stderr_bytes,"stderr_truncated":stderr_truncated,"resources":resources}),
+            );
+        }
+        Ok(json!({"scope_empty":true}))
+    }
+}
+
+pub(super) fn transcript(db: &Connection, p: &Value) -> Result<Value> {
+    let run = uuid(p, "run_id")?;
+    let cursor = p["after_seq"].as_i64().unwrap_or(0).max(0);
+    let limit = p["limit"].as_i64().unwrap_or(25).clamp(1, 25);
+    let mut stmt = db.prepare("SELECT seq,time_ms,event_json FROM events
+        WHERE object_type='run' AND object_id=?1 AND kind='run.output' AND seq>?2 ORDER BY seq LIMIT ?3")?;
+    let items = stmt
+        .query_map(params![run, cursor, limit], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .map(|row| {
+            let (seq, time, body) = row?;
+            Ok(json!({"seq":seq,"time_ms":time,"item":serde_json::from_str::<Value>(&body)?}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let cursor = items
+        .last()
+        .and_then(|last| last["seq"].as_i64())
+        .unwrap_or(cursor);
+    Ok(json!({"items":items,"after_seq":cursor}))
+}
+
+pub(super) fn query(db: &Connection, method: &str, p: &Value) -> Result<Value> {
+    let (sql, id, many) = match method {
+        "run.get" => (RUN_QUERY.to_owned() + " WHERE id=?1",uuid(p,"run_id")?,false),
+        "run.list" => (RUN_QUERY.to_owned() + " WHERE node_id=?1 ORDER BY attempt_no DESC LIMIT 50",uuid(p,"node_id")?,true),
+        "session.get" => ("SELECT json_object('id',id,'run_id',run_id,'provider',provider_key,'provider_thread_id',provider_thread_id,'state',state) FROM sessions WHERE id=?1".into(),uuid(p,"session_id")?,false),
+        "turn.get" => (TURN_QUERY.to_owned()+" WHERE id=?1",uuid(p,"turn_id")?,false),
+        "turn.list" => (TURN_QUERY.to_owned()+" WHERE session_id=?1 ORDER BY created_ms DESC LIMIT 50",uuid(p,"session_id")?,true),
+        _ => bail!("method_not_found"),
+    };
+    if many {
+        let mut statement = db.prepare(&sql)?;
+        let rows = statement
+            .query_map([id], |row| row.get::<_, String>(0))?
+            .map(|row| Ok(serde_json::from_str::<Value>(&row?)?))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(json!({"items":rows}))
+    } else {
+        let text: String = db.query_row(&sql, [id], |row| row.get(0))?;
+        Ok(serde_json::from_str(&text)?)
+    }
+}
+
+const RUN_QUERY: &str = "SELECT json_object('id',id,'node_id',node_id,'worktree_id',worktree_id,'state',state,
+    'reason_code',reason_code,'generation',generation,'revision',revision,'created_ms',created_ms,'finished_ms',finished_ms,
+    'session_id',(SELECT id FROM sessions WHERE run_id=runs.id AND parent_id IS NULL),
+    'resources',json((SELECT json_object('cpu_usec',cpu_usec,'cgroup_memory_peak',json_extract(runs.process_json,'$.exit.resources.cgroup_memory_peak'),
+        'pids_peak',peak_processes,'wall_ms',wall_ms,'quality',quality) FROM run_usage WHERE run_id=runs.id))) FROM runs";
+const TURN_QUERY: &str =
+    "SELECT json_object('id',id,'session_id',session_id,'provider_turn_id',provider_turn_id,
+    'state',state,'created_ms',created_ms,'finished_ms',finished_ms,
+    'usage',json((SELECT json_object('input_tokens',input_tokens,'output_tokens',output_tokens,
+        'cached_input_tokens',cached_input_tokens,'reasoning_tokens',reasoning_tokens,
+        'total_tokens',total_tokens,'quality',quality) FROM turn_usage WHERE turn_id=turns.id))) FROM turns";
+
+#[cfg(feature = "runtime-fixture")]
+pub use fixture::FixtureHost;
+#[cfg(feature = "runtime-fixture")]
+#[path = "runner_fixture.rs"]
+mod fixture;

@@ -221,3 +221,30 @@ stream_max_retries = 0
             server.release.set()
             server.shutdown()
 ```
+
+## 7. 当前 Linux 宿主验收（2026-12-04）
+
+使用 Ubuntu 22.04.5 LTS、Linux 6.8.0-151-generic、systemd 249.11、bubblewrap 0.6.1、Codex CLI 0.174.0。宿主普通用户 UID 1000。验证在默认执行沙箱与经授权的宿主模式中分别采样，并使用临时 Git 仓库、Worktree、数据目录、Socket 和独立 Codex home。模型端为本机 SSE fixture。
+
+| 项目 | 实测证据 | 验收范围 |
+| --- | --- | --- |
+| 默认沙箱与宿主 | 默认沙箱中的 cgroup 挂载只读，用户 systemd bus 和 Socket pair 返回 EPERM。宿主挂载可写、用户服务运行、`SO_PEERCRED` 返回正确 UID | 默认沙箱的限制不能用于推断宿主能力 |
+| 命名空间 | 宿主上 user、PID（fork）、mount、network 四组 `unshare` 各自通过，bubblewrap 的 user/PID/network namespace 组合通过 | 宿主提供 Linux 沙箱原语 |
+| 用户委托与 EIO | `user@1000.service` 委托 `memory pids`。systemd 249 把 ExecStart 字符串中的 `$$` 变为 `$`，写入无效 PID 后内核返回 EINVAL，原 Shell probe 将其显示为 I/O error。临时 driver 使用一次原始 `write("0")` 自迁移后，可建立子 cgroup | 恢复有效用户委托测试。修复见 `scripts/orchestration-cgroup-host.py` |
+| 实际资源控制 | 用户单元的 32 MiB Runner fixture 观察到 `memory.events max` 与受限 `memory.peak`，超出 8 个进程得到 EAGAIN 与 `pids.events max`；独立 `MemoryMax=32M` 单元也复现 OOM。另在管理员授权的临时系统单元，以普通用户运行测试，实测 `cpu.max=20000 100000` 和 `nr_throttled>0` | CPU 在宿主可用，当前桌面用户服务树无 CPU 委托。测试未改系统配置 |
+| 进程树清理 | Rust Runner fixture 核实孙进程属于专属 cgroup，`cgroup.kill` 后确认 `populated 0`。另在瞬时用户单元向 fixture supervisor 注入 SIGKILL，验证 systemd 回收该单元 | 内核清场机制通过。生产仍须把每个受管 Codex 绑定到实际 daemon 拥有且可验证的 scope |
+| 跨用户 IPC | 同 UID 正常握手，真实 UID 65534 先被目录权限拒绝。仅测试 fixture 临时允许连接后，UID 65534 可以打开 Socket，但未收到 RPC 帧，`SO_PEERCRED` 拒绝 | 使用 `scripts/orchestration-cross-uid-smoke.py`，需临时管理员认证 |
+| Codex 工具隔离 | 真实 Codex 旧 `workspace-write` 可读取合成凭据、daemon SQLite 与另一 Worktree。显式命名 profile 阻止这些读取，且拒绝 SQLite 写、daemon Socket、网络、共享 Git config 和 Worktree `.git` 指针写，允许当前 Worktree 读写 | 两种配置返回的传统 `sandbox` 投影相同。命名 profile 已通过所列合成路径验证，不能据此授权更广的生产路径或批准后提权 |
+| Codex 与 daemon 生命周期 | 本机 SSE fixture 实测 App Server 创建线程、工具 Turn、原连接拒绝授权、同线程继续、取消、进程异常退出后的 cold resume。实际 daemon 被 SIGKILL 时，另有一个受控 fixture 进程和已持久化的旧 Run；重启将 Run 标为 uncertain，保持写租约，拒绝重跑 | 两段使用真实程序。生产 daemon 尚未接入真实 Codex Runner，无法把这两段作为完整后台 E2E |
+
+命名 profile 在 `initialize` 明确申请 `experimentalApi`，在 `thread/start/resume` 发送 `permissions`，在响应中核对 `activePermissionProfile.id`。兼容测试验证缺少该字段时拒绝启动 Turn。命名 profile 由可信 launcher 配置，其标识不能代替对规则与 OS 作用域的证明。headless 适配器拒绝扩大工具权限的接受回包，继续支持拒绝和受支持的结构化输入。交互 Codex 的既有路径未改动。生产派发保持关闭。
+
+复现入口为 `scripts/orchestration-cgroup-host.py`（须置于新建且可回收的 `wmcterm-verify-*.service`）、`scripts/orchestration-cross-uid-smoke.py`、`scripts/orchestration-codex-host-smoke.py [--measure-legacy]` 和 `scripts/orchestration-p1-smoke.py --gui --p2-catalog`。命名 profile 测试与旧模式对照均只测合成文件。未调用外部模型或真实账户。此前基于 EIO 与跨 UID 不可用的环境判断由本节修正。[Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) · [systemd 资源控制](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html)
+
+## 8. Daemon 管理的真实 Codex 验收边界
+
+宿主验收入口由 Cargo 的 `runtime-fixture` feature 构建为独立示例可执行文件。它使用带固定命名前缀的私有 `/tmp` 目录和临时 systemd 单元。生产二进制入口始终使用关闭的派发策略。测试用的 SSE 服务与 App Server 位于同一独立网络命名空间，工具网络由命名 profile 另行拒绝。生产模型通信与凭据路由需要独立验证后才能开放。
+
+Linux launcher 从临时单元专用委托树为 Run UUID 建立 cgroup，设置 CPU、Memory、PIDs，且在 exec 前加入作用域。Bubblewrap 只映射只读系统运行时、当前 Worktree、只读 Worktree `.git` 指针和隔离的 Codex home。可信 launcher 从固定模板生成配置并以只读挂载提供。启动协商验证 Codex 0.174.0 和实际生效的命名 ID，SSE fixture 同时验证实际工具访问范围。宿主用户服务树依旧缺少 CPU 委托，当前使用管理员授权的瞬时系统单元以普通用户运行。生产部署方式仍需确定。
+
+真实后台测试已验证工具受限写入、daemon Socket、数据库、合成凭据、另一 Worktree、Git 共用元数据和模型端口隔离。实际 Codex 审批通过持久账本拒绝，空闲会话可以继续和结束。daemon 在活动 Turn 中被 SIGKILL 后，重启根据持久 launch intent 的专用 cgroup 路径及父树 inode 定位该作用域并清场。Run 继续为 uncertain，保留写租约等待外部事实协调。生产正向批准、外部模型凭据隔离及完整故障注入仍是发布门。
