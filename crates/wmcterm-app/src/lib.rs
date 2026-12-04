@@ -15112,12 +15112,61 @@ fn terminal_target_in_line(
         .char_indices()
         .find_map(|(index, character)| character.is_whitespace().then_some(clicked_byte + index))
         .unwrap_or(line.len());
+    let single = terminal_target_in_span(line, clicked_byte, cwd, start, end);
+    if matches!(single, Some(TerminalOpenTarget::Url(_))) {
+        return single;
+    }
+
+    // Existing filesystem entries distinguish spaces in a path from surrounding prose.
+    const MAX_NEIGHBORING_WORDS: usize = 16;
+    let starts = std::iter::once(0)
+        .chain(
+            line[..start]
+                .match_indices(char::is_whitespace)
+                .map(|(index, ch)| index + ch.len()),
+        )
+        .collect::<Vec<_>>();
+    let ends = line[end..]
+        .match_indices(char::is_whitespace)
+        .map(|(index, _)| end + index)
+        .chain(std::iter::once(line.len()))
+        .filter(|&index| line[..index].ends_with(|ch: char| !ch.is_whitespace()))
+        .take(MAX_NEIGHBORING_WORDS)
+        .collect::<Vec<_>>();
+    for candidate_start in starts
+        .into_iter()
+        .rev()
+        .filter(|&index| line[index..].starts_with(|ch: char| !ch.is_whitespace()))
+        .take(MAX_NEIGHBORING_WORDS)
+    {
+        for &candidate_end in ends.iter().rev() {
+            if candidate_start == start && candidate_end == end {
+                continue;
+            }
+            if let Some(TerminalOpenTarget::Path(path)) =
+                terminal_target_in_span(line, clicked_byte, cwd, candidate_start, candidate_end)
+                && path.exists()
+            {
+                return Some(TerminalOpenTarget::Path(path));
+            }
+        }
+    }
+    single
+}
+
+fn terminal_target_in_span(
+    line: &str,
+    clicked_byte: usize,
+    cwd: &Path,
+    start: usize,
+    end: usize,
+) -> Option<TerminalOpenTarget> {
     let token = &line[start..end];
     let trimmed = token.trim_start_matches(|character: char| {
-        matches!(character, '"' | '\'' | '<' | '(' | '[' | '{')
+        matches!(character, '"' | '\'' | '`' | '<' | '(' | '[' | '{')
     });
     let prefix_len = token.len() - trimmed.len();
-    let closing_parenthesis = if token[..prefix_len].ends_with('(') {
+    let closing_parenthesis = if token[..prefix_len].trim_end_matches('`').ends_with('(') {
         let mut depth = 0;
         trimmed
             .char_indices()
@@ -15137,11 +15186,11 @@ fn terminal_target_in_line(
         None
     };
     let trimmed = match closing_parenthesis {
-        Some(index) => &trimmed[..index],
+        Some(index) => trimmed[..index].trim_end_matches('`'),
         None => trimmed.trim_end_matches(|character: char| {
             matches!(
                 character,
-                '"' | '\'' | '>' | ')' | ']' | '}' | '.' | ',' | ';' | '!' | '?'
+                '"' | '\'' | '`' | '>' | ')' | ']' | '}' | '.' | ',' | ';' | '!' | '?'
             )
         }),
     };
@@ -15957,6 +16006,30 @@ mod tests {
             Some(TerminalOpenTarget::Path(PathBuf::from("/tmp/report.txt")))
         );
         assert_eq!(terminal_target_in_line("ordinary", 3, cwd), None);
+    }
+
+    #[test]
+    fn terminal_path_detection_matches_existing_paths_with_spaces() {
+        let cwd = env::temp_dir().join(format!("wmcterm-link-{}", uuid::Uuid::new_v4()));
+        let path = "release-3.2.1/doc/KCSP 3.2.1 安装部署与运维监控 HTML 演示需求.md";
+        let target = cwd.join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "").unwrap();
+
+        for line in [
+            format!("see {path} for details"),
+            format!("查看文档 (`{path}`)。"),
+        ] {
+            let start = line.find(path).unwrap();
+            for (offset, _) in path.char_indices() {
+                assert_eq!(
+                    terminal_target_in_line(&line, start + offset, &cwd),
+                    Some(TerminalOpenTarget::Path(target.clone()))
+                );
+            }
+            assert_eq!(terminal_target_in_line(&line, 0, &cwd), None);
+        }
+        std::fs::remove_dir_all(cwd).unwrap();
     }
 
     #[test]
