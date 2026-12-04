@@ -418,3 +418,14 @@ A Codex session ID alone is not sufficient for automatic resume. On save/load,
 wmcterm checks for a nonempty matching rollout in the current Codex home; absent
 records restore a shell and clear stale Agent metadata while preserving terminal
 history and layout. Explicit launch commands are preserved.
+
+### Project and worktree service (Linux)
+
+The optional `wmctermd` service provides project and managed worktree commands.
+`wmcterm service status` probes the service, and `wmcterm project list` and
+`wmcterm worktree list PROJECT_UUID` query its state. For a managed Git worktree,
+use `wmcterm worktree create PROJECT_UUID PROJECT_REVISION` and inspect the
+resulting operation. An uncertain operation requires inspection before further
+changes. Worktree removal uses an explicit Worktree UUID and revision and
+requires the user's authorization. These operations are separate from
+interactive workspace, pane, and surface control.

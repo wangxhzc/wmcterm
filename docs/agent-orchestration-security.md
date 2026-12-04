@@ -1,0 +1,223 @@
+# wmctermd 平台、安全、观测与验证
+
+本文件区分已有应用行为、拟建控制与隔离探针结果。当前 wmcterm 的交互模式由 GUI/PTY 和现有 Codex/Claude 桥管理。现有 `wmcterm-agent` 的 Linux PID 身份校验使用 `/proc`、启动身份及 terminal/surface 路由变量，不能直接授权新的后台 scope。daemon 使用独立身份与进程控制。
+
+## 1. 信任边界
+
+| 对象 | 授权原则 | 实现与证据要求 |
+| --- | --- | --- |
+| 人类控制端 | 当前 OS 用户的受信 GUI/CLI，或经其明确启动的同用户控制程序 | Unix 0700 私有目录 + socket 0600 + peer UID；Windows 同用户 ACL、拒绝远程客户端并查询 peer token。ID 是对象定位，权限从连接和服务策略派生 |
+| daemon | 信任配置和持久对象，单实例拥有任务与 runner | 实例锁、旧端点身份检查、受控数据目录、发布签名/版本检查方案；失败阻塞新派发 |
+| Provider host | 受信固定安装的 Codex CLI，在选定 profile 中管理线程及模型连接 | 钉定二进制与兼容证据、专用 `CODEX_HOME`、受控配置。provider 自报字段不能证明 OS 隔离 |
+| 工具、模型输出与仓库文件 | 作为不受信输入，工具执行遵循明确策略 | tool 沙箱、目录及凭据最小可见性、输出校验、时间/资源限制；仓库中的定义不能授权网络、工具或额外根 |
+| 外部操作者与终端 | 普通终端是用户自身执行面；受管写 shell 使用同一个锁 | daemon/GUI 同 user 下的任意程序拥有 OS 用户权限，平台能规范自己启动的进程与 Agent 工具。对外部文件变更通过对账检测 |
+
+用户授予任务执行，与允许 Git 上传、外部资源调用或操作系统越界是独立动作。仓库注册和工作流发布不修改真实 Codex trust 配置。服务不公开通用 exec、arbitrary Git 或 arbitrary provider RPC。
+
+## 2. 启动、停止与进程树
+
+1. 持久创建 Run/claim/launch intent，记录准备分配的 run scope、策略 revision 和 epoch。worker 发送前复核任务和目录。
+2. 为 Run 分配 containment 并记录可靠定位符，再创建 provider 或 check 进程。Linux 原型优先让受控 launcher 在 cgroup v2 子树内启动，或在任何工具可执行前以父子握手完成加入检测。验证 cgroup 归属后才开放 stdio 控制与派发 Turn。Windows 用受管 Job Object，在启动时挂接后恢复进程。spawn 失败关闭 pipe、收尾并持久原因。
+3. 进程启动显式 argv、cwd、pipe、环境 allowlist，拒绝同 UID 工具侧读写 daemon 控制凭据。外部 listener 只有管理 socket；stdio per-run 连接无网络控制面。输入、输出、退出通知和取消各用有限通道。
+4. Graceful cancel/drain 先持久化 intent、关闭审批入口并按协议中断，等待 grace（首发 10 s）。Linux 用确认归属的 run 子 cgroup 回收并确认无活动成员；Windows 用对应 Job terminate/wait。进程组用于开发/普通信号通知，不能代替强清场能力。旧 PID、boot id 或 containment 标签不匹配时禁止发信号并保持隔离。
+5. daemon 重启重新读 run scope、boot 标识、进程创建身份以及 kernel 证据。进程组、PPID 或心跳过期均不足以单独证明无子活动。无可靠退出证据则该 worktree 保持 claim 或进入 needs_attention；资源统计和 UI 标记原因。已证实的旧写者清理后再分类重试。
+
+Linux 生产候选为 systemd 用户级服务和受委托的 cgroup v2 子树，使用 cgroup 控制 CPU、内存与 pids，验证 `cgroup.events` / `cgroup.kill` 能力。可另加用户命名空间、PID namespace 和 mount namespace 用于证据验证。先做最小能力探针，再选绑定与退出保护路径。后台执行及受管写 shell 使用同级清场证明，不完整支持时 GUI 仍可看目录和启动已有普通终端。容器或主机缺少控制器时保持后台派发关闭，错误包含具体能力缺口。
+
+## 3. 沙箱、凭据和 Git 保护
+
+- **环境与文件系统**　为 provider host 加载最小环境。专用且私有的 `CODEX_HOME` 内仅批准配置、必要登录和线程存储。工具层必须排除 daemon socket/数据库、其他任务目录、真实 HOME、SSH agent、用户 hook/config、凭据文件和处理器元数据。用户 PATH、代理、Git trace、`GIT_*` 注入变量不直接传递。工具子进程平台沙箱拒绝外部网络；provider 访问批准的模型服务使用分离权限。工具网络强制关闭的真实 profile 无法建立时，后台功能门保持关闭。
+- **最小工作目录**　有效工作根为已登记 worktree 或快照目录和专属 scratch，校验符号链接/挂载重定向、Windows junction/reparse point、挂载可见性及 cwd。选定 Codex 的 provider response 必须符合 sandbox、reviewer、cwd 与所有额外根策略。不得基于单个权限枚举判定实际工具访问；部署验收直接核对文件、socket、网络与跨任务访问。
+- **权限风险事件**　后台使用明确的 operator/deny 策略，无隐式 full access。命令/文件批准限当前 scope，额外根与网络授权受平台上限。工具请求必须持当前连接/epoch/ID 及 allowlist，过期、unknown、secret form 按策略拒绝或结束。可确认的普通答案处于有界内存，在日志审计记录决定摘要。
+- **Git 元数据**　linked worktree 的 `<worktree>/.git` 通常为指针，指向 common-dir 下的 worktree 元数据。工具看到的指针、worktree 专属 index 元数据、共享对象/refs/config/hooks 需要实际保持只读或不可见，默认不允许并发 Agent 直接写 Git 元数据。平台 Git worker 单独受控修改，使用 argv、路径/OID/ref validation、固定 config、隔离环境，禁用钩子、外部 diff/textconv 和非授权 filters、FSMonitor、子模块初始化、网络 helper。Git 创建可能调用属性相关外部工具，执行前检查配置，执行在受限环境。部分成功用意图对账；Git 移除不用强制或递归兜底。
+- **审查隔离**　在只读快照 checkout 上做 review，测试可用专属 scratch。快照生成检查内容、index、HEAD、ignore 策略和排除项；沿 Git OID 或快照 digest 读取证据。发现异步编辑时冻结审查版本与重新核验。工件读取验证路径、size 和 digest，外部传输遵守显式策略。
+- **资源预算**　墙钟与审批超时分别计时，OS 控制器约束 CPU/RSS/进程数，IO 字节、队列、产物数量、日志轮转另从应用侧约束。非硬限制的 token/IO 指标显示为软预算。重启前后按持久预算处理，不把崩溃当作清空用量。
+
+## 4. 平台抽象和阶段
+
+```rust
+trait HostPlatform {
+    fn probe(&self) -> HostCapabilities;
+    fn prepare_run(&self, spec: &RunContainmentSpec) -> Result<RunScope, HostError>;
+    fn spawn_in_scope(&self, scope: &RunScope, spec: SpawnSpec) -> Result<ContainedIo, HostError>;
+    fn sample(&self, scope: &RunScope) -> ResourceSample;
+    fn stop_and_verify(&self, scope: &RunScope, grace: Duration) -> SweepOutcome;
+}
+```
+
+runner 在专属线程或异步 worker 调平台实现；IPC peer 与路径编码为同 crate 的平台子模块，单实例与当前数据目录互斥。返回值包含 `VerifiedEmpty/Active/Unknown`，只在验证空状态时自动释放危险作用域。
+
+| 平台 | 现有边界 | 拟建上线路径 |
+| --- | --- | --- |
+| Linux | 现有 Unix socket，PTY 与 GPU；`/proc` 辅助 terminal identity | P1 本地服务基本读写，P2 先在支持 cgroup/namespace/Provider 沙箱的宿主验收单 Agent，P5 发布用户服务。进程组可作低权限探针 |
+| Windows | 现有 ConPTY、GPU 与 loopback discovery TCP；源码内已有 Windows 分支 | 保持现有终端 IPC，P5 另验 named pipe/ACL、File ID、Job Object、受管 sandbox/目录约束。目标 Windows GNU 编译不能替代 Win 主机运行 |
+| macOS | 共享若干 Unix 抽象；平台端到端编排待验证 | P5 先验证原生终端及 LaunchAgent、本机 socket/peer identity、APFS 路径/文件身份、headless build。后台执行需独立通过 provider/工具沙箱与全树清理验证，不能直接套用 Linux cgroup。缺证明时只开放相应已验证能力 |
+
+[Linux cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html) · [Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) · [Apple launchd 服务说明](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)
+
+## 5. 观测模型
+
+| 数据 | 采集与持久 | 诊断与用户展示 |
+| --- | --- | --- |
+| 结构化日志 | tracing 本机滚动文件。字段 `timestamp,level,component,project_id,run_id,session_id,turn_id,operation_id,reason_code`，另存有界 stderr tail | 按 ID 查链路，报错装载上下文摘要。默认 8 MiB/run，日志不存凭据、控制 token、秘密答案 |
+| 业务事件 | SQLite 与状态同事务，seq 对外。请求、状态和人工审查事件持久，可丢弃的文本增量做合并投影 | 提供 timeline、恢复链、人工处理与理由。采样和裁剪不会移除仍在执行的关键记录 |
+| 调度指标 | 内存有界指标和少量聚合快照。queue depth、claim latency、active/blocked/retry count、SQLite/IPC latency、日志丢弃/裁剪量 | `diagnostics.summary` 展示阶段与分位。指标维度为 provider、平台、结果等有限枚举，ID 留给日志 |
+| Token | 按协议使用 `thread/tokenUsage/updated` 的当前 turn 值替换同一 Turn 的采样，保持累计与增量语义，连接重放不叠加。未知度单列，cached/reasoning 子项不重复计入 total | P2 用 fixture 验证 last/total 的实际含义，再映射到 turn_usage。子线程分列，只有证实集合互斥时合计。费用没有证据时显示未知 |
+| OS 资源 | 取进程范围的 wall time、CPU 累计、memory peak/pids。采样可丢弃中间点，保存最后和 peak。采集版本与 quality 一并落库 | 比较限额和时间点，展示未知或推测与实测依据。无外部监控依赖 |
+| 事故证据 | 预定义本机探针输出可见状态、版本、排队阶段、异常操作引用、Git 和进程 scope 核验结果 | CLI/GUI 直接消费。有外发诊断需求时由用户明确导出脱敏数据 |
+
+## 6. 已执行的技术验证与剩余门槛
+
+验证环境为 Linux 6.8.0-151-generic、Git 2.34.1、Codex CLI 0.174.0、bubblewrap 0.6.1、Python sqlite3 3.37.2。所有 fixture 使用临时 Git 仓库、数据目录、虚拟凭据或本机回环 SSE。源码基线见[总设计](agent-orchestration-design.md#1-源码基线与复用结论)。
+
+| 验证项 | 结果 | 结论与待验证边界 |
+| --- | --- | --- |
+| 真实 Codex stdio、线程与冷恢复 | `initialize/initialized`、只读 `thread/start` 成功。未命名且无 Turn 的线程冷恢复返回 no rollout；`thread/name/set` 后跨进程恢复同一 ID | 线程启动与 rollout 物化是两个可观察事实。后台权限隔离不由它证明 |
+| 真实 Codex 与回环 Responses fixture | `turn/start` → 对应 `turn/completed: completed` → `thread/read` 可读此 turn；相同 thread 再起一轮，fixture 挂起后 `turn/interrupt` 得到同 ID 的 `interrupted` | 验证上游线协议与继续/中断。真实外部模型授权仍待验证 |
+| Codex 命令审批 | 回环模型 fixture 在第三轮触发 `item/commandExecution/requestApproval`，请求带正确 thread/turn；通过原 stdio 连接发送同 ID 的 `decline`，收到 `serverRequest/resolved` | 验证拒绝与原连接确认；未批准或执行合成工具命令。文件/权限审批、问答、连接失效与其它决定另验 |
+| Git worktree 与对账输入 | 临时 linked worktree common-dir 与主仓库身份一致，源 checkout clean，移除保留分支。含空格/中文/引号/换行的路径在 Git 2.34.1 普通 porcelain 中保留原始换行；该版不支持 `-z` | 旧版列表歧义须 fail closed。新版 NUL fixture 和 Windows 路径待实际覆盖 |
+| 进程组与 PID namespace | 新建进程组向父/孙进程传递 SIGTERM；合成 PID namespace 中 kill bubblewrap 后后台子进程未执行延后写入 | 已验证有限进程树行为。daemon 双重崩溃、脱离会话及真实 cgroup cleanup 待授予可写 cgroup 的宿主验证 |
+| 文件系统隔离探针 | 合成 workspace 可写，挂载只读的 synthetic Git config 写失败，未挂载的凭据文件不可见 | 验证 mount 策略可行。真实 Codex 工具访问、daemon socket、共享 refs、配置重定向及网络隔离未验证 |
+| 宿主能力阻塞 | 命令环境 cgroup2 挂载只读，systemd 用户 bus 访问受限；`bwrap --unshare-net` 在该环境无法初始化 loopback | 不能据此判断实际可部署宿主不支持。发布门需要真实委托控制器和工具隔离 |
+| DDL 与异常恢复 | SQLite 3.37.2 在临时库执行完整 DDL、完整性及外键检查；5 类冲突被拒绝。SIGKILL 前后验证未提交回滚、已提交意图和事件保留。Git 已创建的目录经 path/ref/OID 查证后由探针补记成功 | SQL 设计和人工对账模型的边界；daemon 的自动恢复、数据版本回退与崩溃故障注入随 P1/P2 实施 |
+
+### 最小隔离复现
+
+以下使用合成权限与临时目录。在具有 Debian 系统路径布局的测试机执行，禁止把真实私有目录绑定入探针。
+
+```sh
+d=$(mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+mkdir "$d/work" "$d/git-common" "$d/private"
+printf fixture > "$d/git-common/config"
+printf fixture > "$d/private/credential"
+bwrap --unshare-user --unshare-pid --die-with-parent \
+  --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib --ro-bind-try /lib64 /lib64 \
+  --bind "$d/work" /work --ro-bind "$d/git-common" /git-common --clearenv \
+  /bin/sh -ec 'echo ok > /work/out; if echo x > /git-common/config; then exit 40; fi; test ! -e /private/credential'
+test "$(cat "$d/work/out")" = ok
+test "$(cat "$d/git-common/config")" = fixture
+```
+
+将同一 bwrap 参数的 shell payload 换为 `(sleep 1; printf late > /work/late) & printf 'ready\n'; wait`，用 Python `Popen` 读取 ready 后只终止探针 bwrap 进程，等待 1.3 秒，验收 `work/late` 不存在。验证 Git 时在另一个临时目录初始化有首个提交的仓库，创建含中文/空格/引号/实际换行的 worktree，比较两处 `git rev-parse --path-format=absolute --git-common-dir`，检查 `git worktree list --porcelain` 的原始 bytes 后用普通 remove 清理。Git 2.34.1 对 `--porcelain -z` 返回 unknown switch。工作流与 DDL 另有语法及 SQLite fixture。
+
+### Codex 回环复现
+
+把以下代码块复制到临时文件，以固定的 Codex CLI 0.174.0 和 Python 3 运行。仅需宿主允许本机回环 bind。所有模型响应由该进程生成。第三轮专门触发一次合成命令审批并拒绝，不执行工具命令。冷恢复用同样启动参数，第一进程在 `thread/start` 后调用 `thread/name/set`，第二进程完成握手后以原 ID `thread/resume`，并用未命名线程作为对照。发布版 JSON Schema 可用 `CODEX_HOME=<临时目录> codex app-server generate-json-schema --out <临时输出目录>` 生成。
+
+```python
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json, os, pathlib, select, subprocess, tempfile, threading, time
+
+class Fixture(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path.split('?')[0] != '/v1/responses':
+            self.send_error(404)
+            return
+        request=self.rfile.read(int(self.headers['Content-Length']))
+        if b'Wait for cancellation' in request and b'Test permission with fixture' not in request:
+            self.server.waiting.set()
+            self.server.release.wait(10)
+            return
+        body=json.loads(request)
+        trigger=any(m.get('role')=='user' and any(isinstance(c,dict) and 'Test permission with fixture' in c.get('text','') for c in m.get('content',[])) for m in body.get('input',[]) if isinstance(m,dict))
+        has_result=any(m.get('type')=='function_call_output' and m.get('call_id')=='fixture-approval' for m in body.get('input',[]) if isinstance(m,dict))
+        if trigger and not has_result:
+            tools={t.get('name') for t in body.get('tools',[]) if isinstance(t,dict)}
+            name='exec_command' if 'exec_command' in tools else 'shell_command'
+            arg='cmd' if name=='exec_command' else 'command'
+            args={arg:'printf harmless-fixture', 'sandbox_permissions':'require_escalated','justification':'isolated probe. Deny this request.'}
+            item={'type':'function_call','call_id':'fixture-approval','name':name,'arguments':json.dumps(args)}
+        else:
+            item={'type':'message','role':'assistant','id':'fixture-message','content':[{'type':'output_text','text':'Fixture completed.'}]}
+        response = [
+            {'type':'response.created','response':{'id':'fixture'}},
+            {'type':'response.output_item.done','item':item},
+            {'type':'response.completed','response':{'id':'fixture','usage':{'input_tokens':3,'output_tokens':2,'total_tokens':5}}}
+        ]
+        payload=''.join('event: '+e['type']+'\ndata: '+json.dumps(e)+'\n\n' for e in response).encode()
+        self.send_response(200)
+        self.send_header('Content-Type','text/event-stream')
+        self.send_header('Content-Length',str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+    def log_message(self,*_):
+        pass
+
+with tempfile.TemporaryDirectory(prefix='wmcterm-detail-codex-') as name, ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server:
+    home=pathlib.Path(name)
+    repo=home/'work'; repo.mkdir()
+    subprocess.run(['git','init','-q',str(repo)],check=True)
+    app=home/'codex'; app.mkdir()
+    (app/'config.toml').write_text(f'''model = "mock-model"
+model_provider = "local"
+check_for_update_on_startup = false
+[features]
+code_mode = false
+[model_providers.local]
+name = "Isolated loopback fixture"
+base_url = "http://127.0.0.1:{server.server_port}/v1"
+wire_api = "responses"
+requires_openai_auth = false
+request_max_retries = 0
+stream_max_retries = 0
+''')
+    env={key:os.environ[key] for key in ('PATH','LANG') if key in os.environ}
+    env.update(HOME=str(home),CODEX_HOME=str(app),OTEL_SDK_DISABLED='true')
+    server.waiting, server.release=threading.Event(), threading.Event()
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    with (home/'probe.stderr').open('wb') as stderr:
+        child=subprocess.Popen(['codex','app-server','--listen','stdio://'],cwd=repo,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=stderr)
+        try:
+            buffer=b''
+            def send(message):
+                child.stdin.write((json.dumps(message)+'\n').encode()); child.stdin.flush()
+            def read_until(predicate, timeout=15):
+                global buffer
+                end=time.monotonic()+timeout
+                while time.monotonic()<end:
+                    if b'\n' not in buffer:
+                        if not select.select([child.stdout],[],[],max(0,end-time.monotonic()))[0]: break
+                        data=os.read(child.stdout.fileno(),65536)
+                        if not data: raise RuntimeError('app-server EOF')
+                        buffer+=data
+                        continue
+                    first, buffer=buffer.split(b'\n',1)
+                    msg=json.loads(first)
+                    if predicate(msg): return msg
+                raise TimeoutError('Missing expected RPC')
+            def call(i,method,params):
+                send(dict(id=i,method=method,params=params))
+                frame=read_until(lambda m:m.get('id')==i)
+                if 'error' in frame: raise RuntimeError(frame['error'].get('message','provider error'))
+                return frame['result']
+            call(1,'initialize',{'clientInfo':{'name':'wmcterm-design-probe','version':'1.0'}})
+            send({'method':'initialized'})
+            reply=call(2,'thread/start',{'cwd':str(repo),'sandbox':'read-only','approvalPolicy':'on-request','approvalsReviewer':'user'})
+            tid=reply['thread']['id']
+            started=call(3,'turn/start',{'threadId':tid,'input':[{'type':'text','text':'Reply with a short status.'}]})
+            turn=started['turn']['id']
+            completed=read_until(lambda m:m.get('method')=='turn/completed' and m['params']['turn']['id']==turn)
+            assert completed['params']['turn']['status']=='completed',completed['params']['turn']['status']
+            thread=call(4,'thread/read',{'threadId':tid,'includeTurns':True})
+            assert any(t['id']==turn for t in thread['thread']['turns'])
+            second=call(5,'turn/start',{'threadId':tid,'input':[{'type':'text','text':'Wait for cancellation.'}]})['turn']['id']
+            assert server.waiting.wait(10),'second turn did not reach fixture'
+            call(6,'turn/interrupt',{'threadId':tid,'turnId':second})
+            ended=read_until(lambda m:m.get('method')=='turn/completed' and m['params']['turn']['id']==second)
+            assert ended['params']['turn']['status']=='interrupted',ended['params']['turn']['status']
+            third=call(7,'turn/start',{'threadId':tid,'input':[{'type':'text','text':'Test permission with fixture.'}]})['turn']['id']
+            ask=read_until(lambda m:m.get('method')=='item/commandExecution/requestApproval')
+            assert ask['params']['threadId']==tid and ask['params']['turnId']==third
+            assert 'harmless-fixture' in ask['params']['command']
+            send({'id':ask['id'],'result':{'decision':'decline'}})
+            resolve=read_until(lambda m:m.get('method') in ('serverRequest/resolved','turn/completed'))
+            assert resolve['method']=='serverRequest/resolved' and resolve['params']['requestId']==ask['id'],resolve['method']
+            print('Codex stdio: command approval request and original connection decline/resolved verified')
+        finally:
+            child.stdin.close()
+            try: child.wait(timeout=3)
+            except subprocess.TimeoutExpired: child.kill(); child.wait()
+            server.release.set()
+            server.shutdown()
+```

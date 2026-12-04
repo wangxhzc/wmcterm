@@ -592,6 +592,8 @@ impl Language {
             return fallback;
         }
         match id {
+            "project.navigate" => "打开已注册项目",
+            "project.register_directory" => "注册当前工作区为项目",
             "workspace.new" => "新建工作区",
             "workspace.close" => "关闭工作区",
             "workspace.rename" => "重命名工作区",

@@ -1,0 +1,114 @@
+# wmctermd IPC、业务 RPC 与 Codex 协议
+
+本文件为拟建 wire contract。现有 GUI RPC 在原端点维持其当前帧、token/路由、作用域和方法语义。源代码 `wmcterm-ipc` 采用有界一问一答和平台特定 transport，`wmcterm-app/src/rpc.rs` 由 winit 分派。编排复用帧读取与 DTO 思路，服务端独立启动、认证和发现，并处理向客户端的事件流。
+
+## 1. 帧、端点和兼容性
+
+Unix 使用每用户私有 runtime 目录的 domain socket；Windows 目标为本机同用户 ACL 命名管道。客户端读取私有 discovery 或通过固定目录定位。服务在握手前验证 peer。Frame 为 UTF-8 JSON 对象加 LF，单帧 1 MiB，默认并发连接上限 16、每连接未完成调用 32，最大等待分别由握手、调用和订阅期限控制。帧过长时停止解码并断连。支持 JSON-RPC 2.0 对象子集，不接受 batch 或客户端通知。请求 ID 采用长度不超过 64 的 opaque string，仅在连接中关联；服务事件无 ID。服务层字段采用 snake_case。ISO 路径与 raw 平台路径分层，非 UTF-8 路径使用展示标签，危险操作按 UUID，注册先由可信 UI/CLI 发送经检查的 native path（UTF-8 字符串或 `{encoding,base64}`，编码枚举见数据库）。
+
+首个方法 `service.hello` 传 `protocol:{major,minor}`、`client:{name,version,namespace}`，返回选定版本、`instance_id`、`stream_id`、`capabilities`、`limits` 与 `phase`。major 不兼容则保留只读诊断并提示升级，普通调用拒绝。minor 只能新增可忽略返回字段、可选参数、事件或能力。客户端通过 capabilities 发现方法及订阅，读模型遇到未知枚举显示未知，写参数使用严格 schema。namespace 供当前可信主体区分客户端默认范围，不能提升身份。instance_id 每次启动变，stream_id 随数据库创建/备份恢复变。业务请求成功响应和事件至少有一个明确的版本字段或对象 revision。
+
+```json
+{"jsonrpc":"2.0","id":"r42","method":"task.enqueue","params":{"task_id":"01970000-0000-4000-8000-000000000001","expected_revision":3,"idempotency_key":"enqueue-demo-0001","workflow_revision_id":"01970000-0000-4000-8000-000000000002","inputs":{"spec":"更新单元测试"},"not_before_ms":0}}
+{"jsonrpc":"2.0","id":"r42","result":{"task_id":"01970000-0000-4000-8000-000000000001","execution_id":"01970000-0000-4000-8000-000000000003","revision":4,"state":"queued","event_seq":82}}
+```
+
+所有持久化变更要求 `idempotency_key`。对已有对象要求 `expected_revision`，表中列出的多个对象版本分别指定。键限定 16–128 字节可见 ASCII，按 `(principal,namespace,key)` 保存 canonical method+params SHA-256 与初始输出。校验使用原始调用的默认值规范化，排除 JSON-RPC id、幂等键；同键异义冲突。查询结果可被复读；网络超时按同键重试，不推断操作失败。TTL 与备份恢复见[数据库](agent-orchestration-database.md)。已经超出当前流的写重试必须先以对象及意图对账。耗时 Git 变更返回 `operation_id,state=planned`，后续调用 `operation.get` 或监听终态事件。管理员生命周期 RPC 的 stop 使用当前 instance_id 及内存去重；重启后不重发 stop。
+
+## 2. 方法和对象
+
+列表公共参数 `limit=50`（1–200）及 opaque `page_token`。稳定按方法定义的 sort key 与 ID 分页，token 绑定过滤条件与 stream，结果含 `items,next_page_token`。任务列表为 `updated_ms,id` 的实时视图，客户端按 ID/revision 合并变动。快照与稳定历史分页适用于一致性检查。
+
+| 方法 | 主要输入（另加公共键/版本） | 结果 |
+| --- | --- | --- |
+| `service.hello/status/stop` | hello 握手字段；stop `instance_id,mode=drain\|cancel,request_nonce` | 能力与限制，phase/queue depth/isolation，或停止受理结果 |
+| `operation.get` | `operation_id` | 状态、诊断、对象引用与可核实结果 |
+| `project.register/list/get/update/archive` | 注册 native path、name、base_ref；读/写 project_id；更新 allowlisted patch | Project DTO（repo/path label/base/state/revision） |
+| `worktree.create/list/get/remove` | project_id 和 base_ref 或显式 base_oid；get/remove worktree_id | Worktree DTO 或创建/删除意图；外部目录仅展示，不走管理删除 |
+| `worktree.claim_shell/release_shell` | worktree_id、明确 GUI 请求；release 绑定 claim_id，内部受管 shell 生命周期校验 | 写认领/会话引用；公开接口不能用 PID 声明已退出 |
+| `agent_definition.validate/publish/list/get/revoke` | project_id、TOML；发布引用对应逻辑 key 与当前目录 revision（首次可发 create-only）；读取精确 revision_id | 结构化诊断、版本及精简有效定义；不返回 credential 值 |
+| `workflow.validate/publish/list/get/revoke` | project_id、TOML 或内置模板键；读精确 revision_id | 诊断、版本、图/节点/能力摘要 |
+| `task.create/update/get/list` | project_id、title、spec、priority、依赖；update 限 draft 或任务显示字段 | Task 定义、state、desired_state、revision、当前 execution |
+| `task.enqueue/cancel/retry` | enqueue 或 retry 传精确 workflow revision、inputs、基准、not-before；retry 附 parent_execution_id、可选 selected_node_keys；cancel 传当前 execution_id | 同一任务新的冻结批次或取消意图。retry 校验上一批次终态与隔离 |
+| `execution.get/list`、`node.get` | task_id / execution_id / node_id | 冻结定义、节点状态、引用 run 和产物，分页 |
+| `run.get/list/continue/finish/interrupt` | run_id、明确 session_id；continue 带运行 revision、输入；finish 要求无活动 Turn 且符合结束策略；interrupt 带 active_turn_id 或明确 scope=run | 当前 run、turn 引用或受理意图。interrupt 停止本次尝试，task.cancel 取消批次 |
+| `session.get`、`turn.get/list` | platform session_id/turn_id | 结构化 transcript 条目和时间统计，原始请求帧不上送 |
+| `request.list/reply/cancel` | request_id、request revision；reply 带选项 key 或结构化答案，不接受 provider wire ID | `decided/etc.`、最终确认异步；答复载荷不回显 |
+| `artifact.get/page` | artifact_id、页大小和 token | 哈希、media_type、大小和限定内容；绝对存储路径不返回 |
+| `diff.snapshot/get/page` | worktree_id 或 snapshot_id、明确比较模式、file ID 与页 token | 快照意图、版本及结构化 hunk/截断信息 |
+| `review.start/get/list/comment/resolve` | 明确 snapshot_id、execution_id；resolve 带 review 与 Task revision、decision | Review、评论、过时或需刷新诊断。代码审查 gate 从同一决定事务写结果 |
+| `gate.get/resolve` | gate node_id、revision、decision；代码人审通过 review.resolve | 工作流人工 gate 与事件 |
+| `schedule.create/update/list/disable` | project_id、workflow revision、UTC interval、first_due_ms、inputs、revision | P4 调度定义与状态 |
+| `state.snapshot/events.list/events.subscribe` | 项目/对象范围，快照分页参数或 stream_id+after_seq | 见下节；面向 GUI 读投影 |
+| `diagnostics.summary/run` | 可选 project_id/run_id、预定义 probe key | 结构化诊断、步骤、耗时与建议动作 ID；没有通用执行命令接口 |
+
+命令回复 DTO 共有 `revision` 与 `state` 时表示对象提交后的值，`event_seq` 为事务中最后一个公开事件。Run 对外 `revision` 为运行控制版本，应随可变 Session/Turn 归属与状态变更递增，数据库保存在 runs。业务读 DTO 字段和时间单位沿用[领域模型](agent-orchestration-domain.md)与[数据库](agent-orchestration-database.md)，持久化内部路径和 provider 凭据不得投影。
+
+### Scheduler 控制
+
+P2 预留 `scheduler.status/pause/resume`，写操作传 `expected_revision` 与幂等键，返回 `paused,revision,event_seq`。项目级暂停和恢复使用 `project.update` 的 `state=paused/enabled`，P1 已保存此状态并阻止新的该项目 Worktree 创建。全局暂停与项目暂停彼此独立，控制值只影响新的调度或未发送的 turn。P1 不发布 scheduler 能力或后台 Run 接口。 `task.retry` 对存在未核查 uncertain 祖先的任务返回 `ambiguous_external_effect` 并带待处理的操作 ID。
+
+### 错误
+
+| code | name | 处理 |
+| --- | --- | --- |
+| -32700/-32600/-32601/-32602/-32603 | parse/invalid_request/method/params/internal | JSON-RPC 标准错误 |
+| -32010 | incompatible_protocol | 提示客户端或服务升级，保留 hello 诊断 |
+| -32011 | forbidden | peer、scope、策略或权限拒绝，无自动重试 |
+| -32012 | not_found | 资源缺失或对该授权范围不可见 |
+| -32013 | revision_conflict | 提供可见 current_revision，刷新后重新决定 |
+| -32014 | idempotency_conflict | 同一键已用于其它参数，先对账已接受操作 |
+| -32015 | invalid_state | 非法转换、正在取消、快照 stale、旧审批等，`reason_code` 细分 |
+| -32016 | capability_unavailable | 提供缺失 capability、有效版本及安全阻断原因 |
+| -32017 | busy | 资源有界背压，可附 retry_after_ms |
+| -32018 | cursor_expired | stream mismatch 或低于事件 floor，必须重取快照 |
+| -32019 | ambiguous_external_effect | 提供可见 operation_id 与待核验原因 |
+| -32020 | dependency_or_policy_invalid | 返回受控的字段诊断，用于发布或入队 |
+| -32021 | storage_unavailable | 暂停派发或只读，CLI 提示备份/磁盘诊断 |
+| -32022 | phase_unavailable | 初始化、迁移、恢复或停止中，提供 phase |
+
+`error.data` 为 `{name,retryable,reason_code?,current_revision?,operation_id?,retry_after_ms?,fields?}`。不返回凭据、绝对内部路径或未经脱敏的 provider 原文。
+
+```json
+{"jsonrpc":"2.0","id":"r43","error":{"code":-32013,"message":"Object revision changed","data":{"name":"revision_conflict","retryable":false,"current_revision":4}}}
+```
+
+## 3. 事件续读与订阅
+
+P1/P2 基线采用快照加短轮询。快照一次读取受限范围并返回 `stream_id,high_watermark,event_floor_seq,objects`，对象超限时客户端先分页列举，再按 revision 合并自起始快照 watermark 的事件；同对象删除/归档通过事件处理。批量列表跨页期间不持 SQLite 读事务。初始加载完成后从 `after_seq` 续读。返回 `events,next_after_seq,has_more`，seq 是全库顺序，筛选后的空洞正常。过滤无命中时 next_after_seq 仍推进至此次扫描至的全局位置。每事件 `{seq,time_ms,kind,object_type,object_id,revision,project_id,payload}`，内容按订阅范围脱敏。客户端以 seq 幂等，未知类型可跳过并推进。
+
+可选 `events.subscribe` 在独立连接使用同一游标，请求成功后送 JSON-RPC notification `event.batch`，params 与列表结构一致并多一个 stream_id。默认 200/批、每订阅有界待发送 2 批。无新数据时可发送 `event.heartbeat`；写超时或消费者落后则关闭连接，最后成功处理的 seq 由客户端本地保留，续读仍走同库事件。P2 的 GUI 轮询闭环通过后按容量需要开放 push，二者共享事件契约。Token/文本热增量可通过 snapshot 合并显示，持久状态/请求/审查事件始终可重查。
+
+```json
+{"jsonrpc":"2.0","method":"event.batch","params":{"stream_id":"db-1","events":[{"seq":82,"time_ms":1796275000000,"kind":"task.enqueued","object_type":"task","object_id":"01970000-0000-4000-8000-000000000001","revision":4,"project_id":"01970000-0000-4000-8000-000000000004","payload":{"state":"queued"}}],"next_after_seq":82,"has_more":false}}
+```
+
+## 4. Codex App Server 适配
+
+编排协议与 Codex wire 独立版本化。Codex 0.174.0 从 `codex app-server generate-json-schema --out <tmp>` 生成稳定与可选实验 schema，试验使用固定二进制和隔离 `CODEX_HOME`。握手实际返回 `codexHome/platformFamily/platformOs/userAgent`，版本结合二进制探针。发送 `initialize` 以及 `initialized`；同一根 Run 长期保持同一连接。启动命令通过 stdio 管道，stderr 单独收集，wire ID 保留 JSON 字符串/整数区别，方法和 ID 独立关联。Codex v2 示例帧遵循生成 schema 的序列化形状，客户端不依赖 `jsonrpc` 字段。
+
+| 阶段 | 校验、结果与异常 |
+| --- | --- |
+| Session 创建 | `thread/start` 传已验证 `cwd/sandbox/approvalPolicy/approvalsReviewer`，检查生效字段、profile/roots。0.174.0 的冷恢复探针在 `thread/name/set` 后跨进程成功。记录 provider ID、恢复证据和唯一的 connection epoch |
+| Turn 提交 | 先写持久 send intent。发 `turn/start`，`input` 为显式输入项，`clientUserMessageId` 可追踪但不作为去重承诺。接受响应与 `turn/started` 的乱序并及时绑定 IDs，非活动旧回调只投影审计 |
+| Turn 终态 | 按匹配 `turn/completed` 的状态归并 completed/failed/interrupted。item 日志与使用量数据不改变 Run 结果。资源耗尽或协议断开只在确定证据下判为失败，否则 uncertain |
+| 继续 | 当前 Run 与 Session 活跃、线程已核验且无未终结 Turn，由 GUI/CLI 显式提交新的输入。跨进程恢复先读历史和验证策略，再继续。终结 Run 新执行通过 task.retry |
+| 取消 | 记取消/中断意图并使挂起响应不可重复；`turn/interrupt` 发送 `threadId/turnId`。ACK 与终结分离，按 grace 等待后由 containment 清场。write claim 到进程退出可核实后才释放 |
+| 恢复 | `thread/read` 用于已知线程查证，历史过大优先用有测试的 `thread/turns/list` 游标。已证明没有发送过首 Turn 且无 rollout 时可创建新线程；发送结果未知时不能自动重试。重新 `thread/resume` 以新 epoch 绑定，再验证 effective 策略。断连接不续用审批 key |
+| 审查 | 用冻结快照的只读 review 环境，创建新线程，`review/start` 的 `delivery` 省略或为 inline，target 采用确定 commit；校验 `reviewThreadId` 和 turn 的当前归属。复审新快照 |
+| 版本范围 | 0.174.0 首个候选，固定字段和闭环 fixture 全通过后进入支持列表。可读取但语义未证实的字段保持禁用；未知通知可限量忽略，未知反向请求走错误和安全终止 |
+
+| 反向请求 | 拟建响应策略 |
+| --- | --- |
+| `item/commandExecution/requestApproval`、`item/fileChange/requestApproval` | 从 schema 对应决策枚举中选本地允许映射，首发仅一次批准、拒绝或取消。展示审阅的命令/范围、工作目录与来源 |
+| `item/permissions/requestApproval` | 精确请求范围再与平台策略求交，遵守有效沙箱。返回型按 schema 的 permissions/scope，首发拒绝持久授权扩大 |
+| `item/tool/requestUserInput`、`mcpServer/elicitation/request` | 按当前支持的原始字段 ID、类型与选项验证。秘密、URL/device、未支持 schema 走可诊断阻塞或拒绝，避免持久化原文 |
+| `serverRequest/resolved` | 精确匹配原连接、线程和 typed ID 后归并；工具完成或 turn 终态只有在兼容性测试证明对应语义时可替代确认 |
+
+反向请求在已绑定 scope 下进入 SQLite，极早到达的反向帧可有界等待匹配 Turn，无法关联则拒绝。首发需通过 pipe 断开、重连、id collision、重排和超时的接入 fixture。由 daemon 主动校验所有敏感操作的方法白名单；provider 任意 RPC 不对 GUI 或仓库暴露。
+
+[固定 Codex 协议](https://github.com/openai/codex/blob/592e0c28f25ad311d957f64cfcbec4a6ee73d44f/codex-rs/app-server-protocol/src/protocol/common.rs) · [App Server](https://developers.openai.com/codex/app-server)
+
+## P1 已实现的协议子集
+
+Linux 的 `wmctermd` 在私有数据目录下使用 `daemon.sock` 和 `SO_PEERCRED`。一个连接先握手，再执行一个请求。客户端按需发起新连接，事件使用 `events.list` 分批续读。P1 项目/Worktree 列表使用 ID 作为继续读取的游标，保留全量事件。项目更新使用顶层的 `name`、`base_ref`、`state`、`path` 可选字段。路径输入目前接受 UTF-8 字符串；项目 `checkout_path` 可为空，非 UTF-8 路径仍可按 ID 查询显示标签。备份、事件裁剪、push 和全局 Scheduler RPC 按后续阶段启用。GUI 的原有控制 socket 与协议维持各自的路由。

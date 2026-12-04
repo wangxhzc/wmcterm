@@ -706,3 +706,29 @@ WMCTERM_TEST_BASH=/path/to/bash-4.2.46/bash xvfb-run -a python3 scripts/ssh-smok
 生成的截图写入 `target/ui-smoke-en.png` 和 `target/ui-smoke-zh-CN.png`。运行时控制
 smoke test 会通过 winit 向 shell 发送真实的键盘空格事件，通过本地 IPC socket 创建
 窗格，并验证子终端是否收到 wmcterm 控制环境变量。
+
+## Orchestration P1 (Linux)
+
+Build the terminal and the independent service with
+`cargo build -p wmcterm -p wmcterm-daemon`. With both binaries installed in the
+same directory or on PATH, start the service with `wmcterm service start`, or
+run `wmctermd run` in the foreground. `wmcterm service status` reports
+availability. `wmcterm service stop` requests a graceful stop. The service
+stores its SQLite database and managed worktrees in the local application data
+directory. An absolute `WMCTERMD_DATA_DIR` selects a separate private directory.
+
+```sh
+wmcterm project register /absolute/path/to/checkout
+wmcterm project list
+wmcterm worktree create PROJECT_UUID PROJECT_REVISION
+wmcterm worktree list PROJECT_UUID
+wmcterm worktree remove WORKTREE_UUID WORKTREE_REVISION
+```
+
+The command palette offers **Register Current Workspace as Project** and
+**Open Registered Project**. Opening a project creates a terminal Workspace at
+its checkout. Use `project pause|resume|archive PROJECT_UUID REVISION` for
+project state changes. Managed worktree removal preserves its branch and
+refuses dirty, locked, or unrecognized directories. Uncertain results remain
+available through `wmcterm operation get OPERATION_UUID`. Background Agent
+execution requires the later execution safety gate.

@@ -1,3 +1,4 @@
+mod orchestration_cli;
 use std::{
     env, fs,
     io::{Read, Write},
@@ -33,6 +34,9 @@ fn main() -> Result<()> {
     }
     if mode.is_none() || mode.as_deref() == Some("gui") {
         return wmcterm_app::run();
+    }
+    if let Some(scope @ ("service" | "project" | "worktree" | "operation")) = mode.as_deref() {
+        return orchestration_cli::run(scope, env::args().skip(2).collect());
     }
     if let Some(project_dir) = mode.as_deref().filter(|value| Path::new(value).is_dir()) {
         env::set_current_dir(project_dir)
@@ -136,6 +140,9 @@ fn ensure_supported_windows() -> Result<()> {
 }
 
 fn print_help() {
+    println!(
+        "Orchestration: service start|status|stop, project register|list|get|pause|resume|archive, worktree create|list|get|remove, operation get"
+    );
     println!(
         "wmcterm - GPU terminal workspace\n\
          \nUSAGE:\n\

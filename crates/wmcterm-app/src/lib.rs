@@ -295,6 +295,7 @@ enum UserEvent {
     TerminalWake,
     Rpc(Request, SyncSender<Response>),
     WorkspaceMetadata(Vec<WorkspaceMetadata>),
+    ProjectCatalog(Result<Vec<wmcterm_orchestration::Project>, String>),
 }
 
 const UNMODIFIED_TAB_FOCUS_GRACE: std::time::Duration = std::time::Duration::from_millis(120);
@@ -1071,6 +1072,8 @@ struct WmctermApplication {
     palette_index: usize,
     palette_scroll: usize,
     palette_query: TextEditor,
+    project_catalog: Option<Result<Vec<wmcterm_orchestration::Project>, String>>,
+    project_catalog_loading: bool,
     notifications_visible: bool,
     notification_scroll: usize,
     notification_selection: usize,
@@ -1302,6 +1305,8 @@ impl WmctermApplication {
             palette_index: 0,
             palette_scroll: 0,
             palette_query: TextEditor::default(),
+            project_catalog: None,
+            project_catalog_loading: false,
             notifications_visible: false,
             notification_scroll: 0,
             notification_selection: 0,
@@ -2717,6 +2722,7 @@ impl WmctermApplication {
                         return;
                     }
                     Some('p') => {
+                        self.project_catalog = None;
                         self.palette_visible = !self.palette_visible;
                         self.palette_query.clear();
                         self.palette_index = 0;
@@ -3060,31 +3066,93 @@ impl WmctermApplication {
         let Some(action) = actions.get(index) else {
             return;
         };
-        let action_id = action.id().to_owned();
+        let action_id = action.0.clone();
         self.palette_visible = false;
         self.palette_hover = None;
         self.execute_action(&action_id);
     }
 
-    fn palette_actions<'a>(
-        &self,
-        registry: &'a ActionRegistry,
-    ) -> Vec<&'a wmcterm_core::BuiltinAction> {
+    fn palette_actions(&self, registry: &ActionRegistry) -> Vec<(String, String)> {
         let query = self.palette_query.text().to_lowercase();
+        if let Some(catalog) = &self.project_catalog {
+            return match catalog {
+                Ok(projects) if projects.is_empty() => vec![(
+                    String::new(),
+                    if self.language == Language::SimplifiedChinese {
+                        "暂无已注册项目"
+                    } else {
+                        "No registered projects"
+                    }
+                    .into(),
+                )],
+                Ok(projects) => projects
+                    .iter()
+                    .filter_map(|item| {
+                        let title = format!("{} — {}", item.name, item.checkout_label);
+                        title
+                            .to_lowercase()
+                            .contains(&query)
+                            .then(|| (format!("project.open:{}", item.id.0), title))
+                    })
+                    .collect(),
+                Err(error) => vec![(String::new(), error.clone())],
+            };
+        }
         registry
             .actions()
             .iter()
-            .filter(|action| {
-                query.is_empty()
-                    || action.id().to_lowercase().contains(&query)
+            .filter_map(|action| {
+                let title = self.language.action_title(action.id(), action.title());
+                (action.id().contains(&query)
                     || action.title().to_lowercase().contains(&query)
-                    || self
-                        .language
-                        .action_title(action.id(), action.title())
-                        .to_lowercase()
-                        .contains(&query)
+                    || title.to_lowercase().contains(&query))
+                .then(|| (action.id().into(), title.into()))
             })
             .collect()
+    }
+
+    fn request_project_catalog(&mut self, register: bool) {
+        if self.project_catalog_loading {
+            return;
+        }
+        let registration = if register {
+            let Some(workspace) = self.state.active_workspace() else {
+                return;
+            };
+            Some(
+                serde_json::json!({"path":workspace.cwd.to_str(),"name":workspace.name,
+                "idempotency_key":uuid::Uuid::new_v4()}),
+            )
+        } else {
+            None
+        };
+        self.project_catalog_loading = true;
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let result = (|| {
+                if let Some(params) = registration {
+                    wmcterm_orchestration::call("project.register", params)?;
+                }
+                let mut projects = Vec::new();
+                let mut token = serde_json::Value::Null;
+                loop {
+                    let page = wmcterm_orchestration::call(
+                        "project.list",
+                        serde_json::json!({"page_token":token}),
+                    )?;
+                    let mut items: Vec<wmcterm_orchestration::Project> =
+                        serde_json::from_value(page["items"].clone())
+                            .map_err(|error| error.to_string())?;
+                    projects.append(&mut items);
+                    token = page["next_page_token"].clone();
+                    if token.is_null() || projects.len() >= 1000 {
+                        break;
+                    }
+                }
+                Ok(projects)
+            })();
+            let _ = proxy.send_event(UserEvent::ProjectCatalog(result));
+        });
     }
 
     fn shortcut_for_action(&self, action_id: &str) -> Option<String> {
@@ -3122,8 +3190,23 @@ impl WmctermApplication {
     }
 
     fn execute_action(&mut self, action_id: &str) {
+        if let Some(id) = action_id.strip_prefix("project.open:") {
+            if let Some(Ok(projects)) = self.project_catalog.take()
+                && let Some(project) = projects.into_iter().find(|p| p.id.0.to_string() == id)
+                && let Some(path) = project.checkout_path
+                && let Ok(cwd) = std::fs::canonicalize(path)
+                && cwd.is_dir()
+            {
+                self.create_workspace_at(project.name, cwd);
+            }
+            self.rebuild_scene();
+            return;
+        }
         match action_id {
+            "project.navigate" => self.request_project_catalog(false),
+            "project.register_directory" => self.request_project_catalog(true),
             "command.palette" => {
+                self.project_catalog = None;
                 self.palette_visible = !self.palette_visible;
                 self.palette_query.clear();
                 self.palette_index = 0;
@@ -4338,6 +4421,10 @@ impl WmctermApplication {
             self.config.workspace.default_cwd.as_deref(),
             &process_cwd,
         );
+        self.create_workspace_at(name, cwd);
+    }
+
+    fn create_workspace_at(&mut self, name: String, cwd: PathBuf) {
         if self
             .state
             .execute(AppCommand::Workspace(WorkspaceCommand::Create {
@@ -9788,7 +9875,7 @@ impl WmctermApplication {
             for (index, action) in actions[visible.clone()].iter().enumerate() {
                 let absolute = visible.start + index;
                 let selected = absolute == highlighted;
-                let shortcut = self.shortcut_for_action(action.id());
+                let shortcut = self.shortcut_for_action(&action.0);
                 let shortcut_width = shortcut
                     .as_deref()
                     .map_or(0.0, |label| ui::display_width(label) as f32 * 13.0 * 0.6);
@@ -9801,10 +9888,7 @@ impl WmctermApplication {
                             italic: false,
                         },
                         TextSpan {
-                            text: self
-                                .language
-                                .action_title(action.id(), action.title())
-                                .into(),
+                            text: action.1.clone(),
                             color: theme_text,
                             bold: true,
                             italic: false,
@@ -9812,10 +9896,7 @@ impl WmctermApplication {
                     ]
                 } else {
                     vec![TextSpan {
-                        text: format!(
-                            "  {}",
-                            self.language.action_title(action.id(), action.title())
-                        ),
+                        text: format!("  {}", action.1),
                         color: theme_text,
                         bold: false,
                         italic: false,
@@ -11490,6 +11571,16 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
             UserEvent::TerminalWake => self.drain_terminal_events(event_loop),
             UserEvent::Rpc(request, response) => {
                 let _ = response.send(self.handle_rpc(request));
+            }
+            UserEvent::ProjectCatalog(result) => {
+                self.project_catalog_loading = false;
+                self.project_catalog = Some(result);
+                self.palette_visible = true;
+                self.palette_query.clear();
+                self.palette_index = 0;
+                self.palette_scroll = 0;
+                self.palette_hover = None;
+                self.rebuild_scene();
             }
             UserEvent::WorkspaceMetadata(metadata) => {
                 self.metadata_refresh_in_flight = false;
@@ -13675,8 +13766,8 @@ fn snapshot_selection_text(
         return None;
     }
     let mut lines = Vec::with_capacity(last_row - first_row + 1);
-    for row_index in first_row..=last_row {
-        let row = &snapshot.cells[row_index];
+    for (offset, row) in snapshot.cells[first_row..=last_row].iter().enumerate() {
+        let row_index = first_row + offset;
         let first_column = if row_index == first_row { start.0 } else { 0 };
         let last_column = if row_index == last_row {
             end.0

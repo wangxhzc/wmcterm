@@ -1,0 +1,229 @@
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+const SCHEMA: &str = include_str!("0001.sql");
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub fn open(path: &Path, epoch: &str) -> Result<Connection> {
+    let mut db = Connection::open(path)?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2500; PRAGMA synchronous=FULL;")?;
+    let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    ensure!(mode == "wal", "database does not support WAL");
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(
+        matches!(version, 0 | 1),
+        "unsupported database version {version}"
+    );
+    let checksum = digest(SCHEMA.as_bytes());
+    if version == 0 {
+        tx.execute_batch(SCHEMA)?;
+        tx.execute(
+            "INSERT INTO schema_migrations VALUES (1,?1,?2)",
+            params![checksum, now()],
+        )?;
+        tx.execute(
+            "INSERT INTO service_meta VALUES (1,?1,?2,0)",
+            params![Uuid::new_v4().to_string(), epoch],
+        )?;
+        tx.pragma_update(None, "user_version", 1)?;
+    } else {
+        let recorded: String = tx.query_row(
+            "SELECT checksum FROM schema_migrations WHERE version=1",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(recorded == checksum, "database migration checksum mismatch");
+        tx.execute(
+            "UPDATE service_meta SET daemon_epoch=?1 WHERE singleton=1",
+            [epoch],
+        )?;
+    }
+    tx.commit()?;
+    Ok(db)
+}
+
+pub fn stream(db: &Connection) -> rusqlite::Result<String> {
+    db.query_row(
+        "SELECT database_id FROM service_meta WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )
+}
+
+pub fn watermark(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))
+}
+
+pub fn event(
+    tx: &Transaction<'_>,
+    kind: &str,
+    object_type: &str,
+    id: &str,
+    revision: i64,
+    project: &str,
+    payload: &Value,
+) -> Result<i64> {
+    tx.execute("INSERT INTO events(time_ms,kind,object_type,object_id,object_revision,project_id,event_json) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![now(), kind, object_type, id, revision, project, payload.to_string()])?;
+    Ok(tx.last_insert_rowid())
+}
+
+pub fn mutate(
+    db: &mut Connection,
+    namespace: &str,
+    method: &str,
+    payload: &Value,
+    apply: impl FnOnce(&Transaction<'_>) -> Result<Value>,
+) -> Result<Value> {
+    let key = payload["idempotency_key"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("idempotency_key is required"))?;
+    ensure!(
+        (16..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid idempotency_key"
+    );
+    let mut canonical = payload.clone();
+    canonical.as_object_mut().unwrap().remove("idempotency_key");
+    let hash = digest(&serde_json::to_vec(&(method, canonical))?);
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let saved: Option<(String, String)> = tx.query_row(
+        "SELECT request_hash,result_json FROM command_dedup WHERE principal='local' AND client_namespace=?1 AND idempotency_key=?2",
+        params![namespace, key], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+    if let Some((previous, result)) = saved {
+        ensure!(previous == hash, "idempotency_conflict");
+        return Ok(serde_json::from_str(&result)?);
+    }
+    let result = apply(&tx)?;
+    tx.execute(
+        "INSERT INTO command_dedup VALUES ('local',?1,?2,?3,?4,?5,?6)",
+        params![
+            namespace,
+            key,
+            hash,
+            result.to_string(),
+            now(),
+            now() + 30 * 86400 * 1000
+        ],
+    )?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub fn events(db: &Connection, after: i64, limit: i64) -> Result<Value> {
+    let mut statement = db.prepare("SELECT seq,time_ms,kind,object_type,object_id,object_revision,project_id,event_json FROM events WHERE seq>?1 ORDER BY seq LIMIT ?2")?;
+    let mut rows = statement.query(params![after, limit + 1])?;
+    let mut result = Vec::new();
+    let mut cursor = after;
+    while let Some(row) = rows.next()? {
+        if result.len() == limit as usize {
+            return Ok(json!({"events":result, "next_after_seq":cursor, "has_more":true}));
+        }
+        cursor = row.get::<_, i64>(0)?;
+        result.push(
+            json!({"seq":cursor,"time_ms":row.get::<_,i64>(1)?,"kind":row.get::<_,String>(2)?,
+            "object_type":row.get::<_,String>(3)?,"object_id":row.get::<_,String>(4)?,
+            "revision":row.get::<_,i64>(5)?,"project_id":row.get::<_,String>(6)?,
+            "payload":serde_json::from_str::<Value>(&row.get::<_,String>(7)?)?}),
+        );
+    }
+    Ok(json!({"events":result, "next_after_seq":cursor, "has_more":false}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_reopen_and_rollback() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("wmcterm-store-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(dir);
+        let file = scratch.0.join("test.db");
+        let mut db = open(&file, "first")?;
+        let database_id = stream(&db)?;
+        let params = json!({"idempotency_key":"test-command-key"});
+        assert!(
+            mutate(&mut db, "test", "project.register", &params, |tx| {
+                event(tx, "test", "test", "id", 1, "id", &json!({}))?;
+                anyhow::bail!("injected transaction failure")
+            })
+            .is_err()
+        );
+        assert_eq!(watermark(&db)?, 0);
+        let first = mutate(&mut db, "test", "project.register", &params, |tx| {
+            let seq = event(tx, "test", "test", "id", 1, "id", &json!({}))?;
+            Ok(json!({"event_seq":seq}))
+        })?;
+        drop(db);
+        let mut db = open(&file, "second")?;
+        assert_eq!(stream(&db)?, database_id);
+        assert_eq!(
+            mutate(&mut db, "test", "project.register", &params, |_| panic!(
+                "replayed command"
+            ))?,
+            first
+        );
+        assert_eq!(watermark(&db)?, 1);
+
+        let backup = scratch.0.join("backup.db");
+        db.backup(rusqlite::DatabaseName::Main, &backup, None)?;
+        let snapshot = open(&backup, "backup-test")?;
+        assert_eq!(stream(&snapshot)?, database_id);
+        assert_eq!(watermark(&snapshot)?, 1);
+        drop(snapshot);
+
+        let pages: i64 = db.pragma_query_value(None, "page_count", |r| r.get(0))?;
+        db.pragma_update(None, "max_page_count", pages)?;
+        let full = mutate(
+            &mut db,
+            "test",
+            "project.register",
+            &json!({"idempotency_key":"test-disk-full-key"}),
+            |tx| {
+                event(
+                    tx,
+                    "test",
+                    "test",
+                    "id",
+                    1,
+                    "id",
+                    &json!({"payload":"x".repeat(1024 * 1024)}),
+                )?;
+                Ok(json!({}))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            full.downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DiskFull)
+        );
+        assert_eq!(watermark(&db)?, 1);
+        db.pragma_update(None, "user_version", 100)?;
+        drop(db);
+        assert!(open(&file, "third").is_err());
+        Ok(())
+    }
+}

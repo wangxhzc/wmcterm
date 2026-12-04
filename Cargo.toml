@@ -13,6 +13,9 @@ members = [
     "crates/wmcterm-ipc",
     "crates/wmcterm-session",
     "crates/wmcterm-surface",
+    "crates/wmcterm-orchestration",
+    "crates/wmcterm-git",
+    "crates/wmcterm-daemon",
 ]
 exclude = ["vendor/libghostty-vt-sys", "vendor/portable-pty"]
 resolver = "2"
@@ -64,6 +67,7 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+wmcterm-orchestration = { path = "crates/wmcterm-orchestration" }
 directories.workspace = true
 flume.workspace = true
 wmcterm-core = { path = "crates/wmcterm-core" }
@@ -77,6 +81,7 @@ wmcterm-pty = { path = "crates/wmcterm-pty" }
 wmcterm-terminal = { path = "crates/wmcterm-terminal" }
 serde_json.workspace = true
 toml.workspace = true
+uuid.workspace = true
 
 [build-dependencies]
 winresource = "0.1"

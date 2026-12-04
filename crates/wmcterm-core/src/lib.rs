@@ -1122,6 +1122,16 @@ impl Default for ActionRegistry {
         Self {
             actions: vec![
                 BuiltinAction {
+                    id: "project.navigate",
+                    title: "Open Registered Project",
+                    command: || AppCommand::App(AppAction::CommandPalette),
+                },
+                BuiltinAction {
+                    id: "project.register_directory",
+                    title: "Register Current Workspace as Project",
+                    command: || AppCommand::App(AppAction::CommandPalette),
+                },
+                BuiltinAction {
                     id: "workspace.new",
                     title: "New Workspace",
                     command: || {

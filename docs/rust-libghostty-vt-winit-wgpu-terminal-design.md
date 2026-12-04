@@ -484,3 +484,16 @@ validation run.
   check initial managed launch, three restart modes, `/resume`, labels and save.
 - Standard fmt, workspace Clippy/tests, release builds, UI/runtime/window smoke,
   Windows cross-check and packaging remain required for release validation.
+
+## Orchestration P1
+
+The Linux `wmctermd` binary is built by the independent
+`wmcterm-daemon` package. It manages project registration, SQLite state, and
+Git worktree operations, with a private Unix socket and an independent process
+lifetime. The GUI uses the same service client as CLI via a background worker.
+Its project palette opens a regular terminal workspace through the existing
+native layout and rendering path. The terminal session file and daemon state
+have independent ownership.
+
+[Orchestration design](agent-orchestration-design.md) ·
+[P1 validation record](agent-orchestration-tasks.md#p1-实施与验收记录)
