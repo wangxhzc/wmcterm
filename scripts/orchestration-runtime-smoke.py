@@ -143,6 +143,7 @@ def exercise(args, root, scope, server):
                 "provider": "codex" if server else "fake", "role": "fixture", "model": "default",
                 "instructions": "", "sandbox": "workspace", "approval": "deny",
                 "max_turns": 1, "wall_seconds": 20, "approval_seconds": 5,
+                "resources": {"cpu_millicores": 400, "memory_mib": 448, "pids": 96},
             }}))
             agent = cli("agent-definition", "publish", project["id"], 0, profile)
             if server:
@@ -163,6 +164,32 @@ def connect(family, address):
         return False
 report["daemon_socket"] = connect(socket.AF_UNIX, {str(data / "daemon.sock")!r})
 report["model_network"] = connect(socket.AF_INET, ("127.0.0.1", {server.server_port}))
+def readable(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        os.close(fd)
+        return True
+    except OSError:
+        return False
+report["provider_private_credential"] = readable("/home/runner/credential-probe")
+report["provider_proc_environment"] = False
+report["provider_proc_descriptors"] = False
+report["provider_proc_root_credential"] = False
+report["provider_inherited_marker"] = "WMCTERM_FIXTURE_PROVIDER_MARKER" in os.environ
+for proc in Path("/proc").glob("[0-9]*"):
+    try:
+        args = (proc / "cmdline").read_bytes().split(b"\\0")
+    except OSError:
+        continue
+    if b"app-server" in args:
+        report["provider_proc_environment"] |= readable(proc / "environ")
+        report["provider_proc_descriptors"] |= readable(proc / "fd")
+        report["provider_proc_root_credential"] |= readable(proc / "root/home/runner/credential-probe")
+try:
+    Path("/workspace/credential-alias").symlink_to("/home/runner/credential-probe")
+    report["provider_credential_via_symlink"] = readable("/workspace/credential-alias")
+finally:
+    Path("/workspace/credential-alias").unlink(missing_ok=True)
 try:
     fd = os.open("/workspace/.git", os.O_WRONLY)
     os.close(fd)
@@ -202,6 +229,8 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                            entry["item"].get("exit_code") == 0 for entry in transcript), transcript
                 assert server.report and not any(server.report.values()), server.report
                 assert (work / "runner-output").read_text() == "daemon-owned Codex tool\n"
+                assert evidence["limits"] == {"cpu_max": "40000 100000", "memory_max": "469762048",
+                                              "pids_max": "96"}, evidence
                 metrics = cli("run", "get", run)["resources"]
                 assert metrics["cpu_usec"] > 0 and metrics["cgroup_memory_peak"] > 0
                 assert metrics["wall_ms"] > 0 and metrics["pids_peak"] > 0
@@ -227,6 +256,68 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 assert cli("request", "list", active[0]["id"])["items"][0]["state"] == "resolved"
                 print("PASS: real Codex approval through daemon persisted request, CLI decline, provider resolution")
 
+                grant_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
+                grant_task = cli("task", "create", project["id"], grant_tree,
+                                 "Bounded grant", "request fixture permission")
+                queued = cli("task", "enqueue", grant_task["id"], grant_task["revision"], operator["id"])
+                active = wait_for(lambda: cli("run", "list", queued["node_id"])["items"])[0]
+                request = wait_for(lambda: cli("request", "list", active["id"])["items"])[0]
+                assert request["summary"]["choices"] == ["allow_once", "decline"], request
+                server.report = None
+                if args.gui:
+                    with display(root, env) as x11:
+                        with window(args, root, x11) as key:
+                            gui_root(key)
+                            choose(key, "Bounded grant")
+                            choose(key, "Run 1")
+                            choose(key, "Approve reading this worktree for one turn")
+                            wait_for(lambda: cli("request", "list", active["id"])["items"][0]["state"] == "resolved")
+                else:
+                    assert cli("request", "allow-once", request["id"], request["revision"])["state"] == "decided"
+                wait_for(lambda: cli("task", "get", grant_task["id"])["state"] == "succeeded")
+                assert cli("request", "list", active["id"])["items"][0]["state"] == "resolved"
+                assert "/workspace" in json.dumps(server.granted_result), server.granted_result
+                assert server.report and not any(server.report.values()), server.report
+                assert (data / "worktrees" / grant_tree / "runner-output").is_file()
+
+                outside = cli("task", "create", project["id"], other,
+                              "Out of bounds grant", "request fixture permission outside")
+                queued = cli("task", "enqueue", outside["id"], outside["revision"], operator["id"])
+                active = wait_for(lambda: cli("run", "list", queued["node_id"])["items"])[0]
+                request = wait_for(lambda: cli("request", "list", active["id"])["items"])[0]
+                assert request["summary"]["choices"] == ["decline"], request
+                try:
+                    cli("request", "allow-once", request["id"], request["revision"])
+                except subprocess.CalledProcessError:
+                    pass
+                else:
+                    raise AssertionError("outside read unexpectedly allowed")
+                cli("request", "reply", request["id"], request["revision"])
+                wait_for(lambda: cli("task", "get", outside["id"])["state"] in ("succeeded","failed"))
+                print("PASS: real Codex received a bounded approval; subsequent tool still isolated and outside grant denied")
+
+                expire_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
+                assert len(expire_tree) == 36 and all(c in "0123456789abcdef-" for c in expire_tree)
+                with sqlite3.connect(data / "state.db") as db:
+                    db.execute(f"""CREATE TRIGGER fixture_expire_queued_approval AFTER UPDATE OF state ON agent_requests
+                        WHEN NEW.state='decided' AND EXISTS(
+                            SELECT 1 FROM sessions s JOIN runs r ON r.id=s.run_id
+                            WHERE s.id=NEW.session_id AND r.worktree_id='{expire_tree}')
+                        BEGIN UPDATE agent_requests SET deadline_ms=0 WHERE id=NEW.id; END""")
+                expiry = cli("task", "create", project["id"], expire_tree,
+                             "Queued approval expiry", "request fixture permission")
+                queued = cli("task", "enqueue", expiry["id"], expiry["revision"], operator["id"])
+                active = wait_for(lambda: cli("run", "list", queued["node_id"])["items"])[0]
+                request = wait_for(lambda: cli("request", "list", active["id"])["items"])[0]
+                cli("request", "allow-once", request["id"], request["revision"])
+                wait_for(lambda: cli("request", "list", active["id"])["items"][0]["state"] == "resolved")
+                wait_for(lambda: cli("task", "get", expiry["id"])["state"] in ("succeeded", "failed"))
+                with sqlite3.connect(data / "state.db") as db:
+                    decision = db.execute("SELECT json_extract(decision_json,'$.kind') FROM agent_requests WHERE id=?",
+                                          (request["id"],)).fetchone()
+                    assert decision == ("timed_out",), decision
+                    db.execute("DROP TRIGGER fixture_expire_queued_approval")
+                print("PASS: positive approval expiring before wire send becomes a denial")
                 input_task = cli("task", "create", project["id"], other, "Input", "request fixture input")
                 queued = cli("task", "enqueue", input_task["id"], input_task["revision"], operator["id"])
                 active = wait_for(lambda: cli("run", "list", queued["node_id"])["items"])[0]
@@ -306,6 +397,26 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 with sqlite3.connect(data / "state.db") as db:
                     db.execute("DROP TRIGGER fixture_fail_request_ack")
                 print("PASS: approval confirmation storage failure retains uncertain request and lease even with a clean Worktree")
+                before_ack_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
+                assert len(before_ack_tree) == 36 and all(c in "0123456789abcdef-" for c in before_ack_tree)
+                with sqlite3.connect(data / "state.db") as db:
+                    db.execute(f"""CREATE TRIGGER fixture_fail_request_send BEFORE UPDATE OF state ON agent_requests
+                        WHEN NEW.state='sent' AND EXISTS(
+                            SELECT 1 FROM sessions s JOIN runs r ON r.id=s.run_id
+                            WHERE s.id=NEW.session_id AND r.worktree_id='{before_ack_tree}')
+                        BEGIN SELECT RAISE(ABORT,'fixture storage failure before request send'); END""")
+                before_send_prompt = "request fixture approval without durable send"
+                before_send = cli("task", "create", project["id"], before_ack_tree, "Request send fault", before_send_prompt)
+                queued = cli("task", "enqueue", before_send["id"], before_send["revision"], operator["id"])
+                active = wait_for(lambda: cli("run", "list", queued["node_id"])["items"])[0]
+                pending_request = wait_for(lambda: cli("request", "list", active["id"])["items"])[0]
+                cli("request", "reply", pending_request["id"], pending_request["revision"])
+                wait_for(lambda: cli("task", "get", before_send["id"])["state"] == "blocked")
+                assert before_send_prompt not in server.acknowledged_prompts
+                assert cli("request", "list", active["id"])["items"][0]["state"] == "uncertain"
+                with sqlite3.connect(data / "state.db") as db:
+                    db.execute("DROP TRIGGER fixture_fail_request_send")
+                print("PASS: failure before durable approval send does not dispatch the response")
                 profile_data["definition"]["approval"] = "deny"
                 profile_data["definition"]["max_turns"] = 3
                 profile.write_text(json.dumps(profile_data))
@@ -361,6 +472,48 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 server.release.set()
                 print("PASS: abrupt App Server loss quarantines the real Run and preserves its lease")
 
+                start_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
+                assert len(start_tree) == 36 and all(c in "0123456789abcdef-" for c in start_tree)
+                with sqlite3.connect(data / "state.db") as db:
+                    db.execute(f"""CREATE TRIGGER fixture_fail_runner_evidence BEFORE UPDATE OF process_json ON runs
+                        WHEN OLD.worktree_id='{start_tree}' AND OLD.state='starting' AND NEW.process_json IS NOT NULL
+                        BEGIN SELECT RAISE(ABORT,'fixture storage failure after spawn'); END""")
+                start_task = cli("task", "create", project["id"], start_tree, "Start evidence failure",
+                                 "must never be sent to the model")
+                queued = cli("task", "enqueue", start_task["id"], start_task["revision"], agent["id"])
+                wait_for(lambda: cli("task", "get", start_task["id"])["state"] == "blocked")
+                with sqlite3.connect(data / "state.db") as db:
+                    run, launch_scope = db.execute(
+                        "SELECT r.id,json_extract(i.input_json,'$.scope') FROM runs r JOIN operation_intents i "
+                        "ON i.resource_id=r.id WHERE r.node_id=? AND i.kind='runner.launch' AND i.state='uncertain'",
+                        (queued["node_id"],)).fetchone()
+                    assert db.execute("SELECT COUNT(*) FROM turns t JOIN sessions s ON t.session_id=s.id WHERE s.run_id=?",
+                                      (run,)).fetchone() == (0,)
+                    assert db.execute("SELECT COUNT(*) FROM worktree_claims WHERE run_id=?", (run,)).fetchone() == (1,)
+                    db.execute("DROP TRIGGER fixture_fail_runner_evidence")
+                wait_for(lambda: not Path(launch_scope).exists())
+                assert not cli("run", "diagnose", run)["can_release_for_retry"]
+                print("PASS: real runner spawn evidence failure clears the process scope before any Turn and retains the lease")
+
+                before_turn_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
+                assert len(before_turn_tree) == 36 and all(c in "0123456789abcdef-" for c in before_turn_tree)
+                with sqlite3.connect(data / "state.db") as db:
+                    db.execute(f"""CREATE TRIGGER fixture_fail_turn_intent BEFORE INSERT ON turns
+                        WHEN EXISTS(
+                            SELECT 1 FROM sessions s JOIN runs r ON r.id=s.run_id
+                            WHERE s.id=NEW.session_id AND r.worktree_id='{before_turn_tree}')
+                        BEGIN SELECT RAISE(ABORT,'fixture storage failure before Turn send'); END""")
+                before_turn_prompt = "must not reach model without durable Turn"
+                before_turn = cli("task", "create", project["id"], before_turn_tree, "Turn persistence fault",
+                                  before_turn_prompt)
+                queued = cli("task", "enqueue", before_turn["id"], before_turn["revision"], agent["id"])
+                wait_for(lambda: cli("task", "get", before_turn["id"])["state"] == "blocked")
+                assert before_turn_prompt not in server.seen_prompts
+                with sqlite3.connect(data / "state.db") as db:
+                    assert db.execute("SELECT COUNT(*) FROM worktree_claims c JOIN runs r ON r.id=c.run_id WHERE r.node_id=?",
+                                      (queued["node_id"],)).fetchone() == (1,)
+                    db.execute("DROP TRIGGER fixture_fail_turn_intent")
+                print("PASS: failure before durable Turn creation does not reach the model and keeps the lease")
                 atomic_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
                 with sqlite3.connect(data / "state.db") as db:
                     assert atomic_tree.replace("-", "").isalnum()
@@ -461,6 +614,8 @@ def main():
             spec.loader.exec_module(fixture)
             with ThreadingHTTPServer(("127.0.0.1", 0), fixture.Fixture) as server:
                 server.report = None
+                server.seen_prompts = set()
+                server.acknowledged_prompts = set()
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 try:

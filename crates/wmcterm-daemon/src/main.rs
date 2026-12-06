@@ -7,7 +7,11 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Some("check-host") => wmcterm_daemon::check_host(),
+        Some("check-host") => match std::env::args().nth(2).as_deref() {
+            None => wmcterm_daemon::check_host(),
+            Some("--exercise") => wmcterm_daemon::exercise_host(),
+            _ => anyhow::bail!("usage: wmctermd check-host [--exercise]"),
+        },
         Some("run") | None => wmcterm_daemon::run(),
         _ => anyhow::bail!("usage: wmctermd run"),
     }

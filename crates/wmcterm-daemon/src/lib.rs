@@ -49,3 +49,10 @@ pub fn check_host() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+pub fn exercise_host() -> anyhow::Result<()> {
+    let result = containment::exercise_delegated_service()?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}

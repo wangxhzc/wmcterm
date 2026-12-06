@@ -135,3 +135,7 @@ Linux 的 `wmctermd` 在私有数据目录下使用 `daemon.sock` 和 `SO_PEERCR
 `run.reconcile` 接受 `run_id`、`expected_revision`、`decision=release_for_retry`、1–1024 字节的 `operator_note` 及幂等键。服务在释放事务中重查原始写租约、进程退出证据、原仓库及 Worktree 绑定、原提交和干净状态、旧连接和请求以及可验证的离线副作用范围。已发布的离线证据只来自隔离 fixture launcher。通过后新增人工处置操作及事件，保留 Run 的 `uncertain` 历史，将上层任务设为可用 `task.retry` 显式启动新批次的状态。未满足条件时返回 `ambiguous_external_effect`。
 
 `wmcterm request reply REQUEST_UUID REVISION ANSWERS_JSON_FILE` 提交结构化输入。JSON 对象的键为上游问题 ID，值为答案字符串。无文件参数的 `request reply` 提交拒绝。守护进程按原连接和当前 revision 关联，重复提交不会再次发送已确认决定。
+
+Agent Definition 可指定 `resources = {cpu_millicores, memory_mib, pids}` 对应 JSON 对象。旧定义缺省为 500 mCPU、512 MiB 和 128 个进程。发布时校验范围为 50–1000 mCPU、128–1024 MiB、16–128 个进程。认领事务将不可变配额写入 Run，有真实进程的 Runtime 在 exec 前设置对应 cgroup 文件，并保存内核读回值。常规 `check-host` 为只读，`check-host --exercise` 在单进程、当前 UID 拥有的专用瞬时服务中实际建立父/子 cgroup、核对配额及回收受管进程。
+
+后台权限请求可由客户端通过 `request.list` 读取可用动作。固定 Codex 0.174.0 的受信 launcher profile 支持 `request.reply` 的 `decision=allow_once`，并仅对原连接中请求读取已绑定 `/workspace` 的单轮通知开放。CLI 入口为 `wmcterm request allow-once REQUEST_UUID REVISION`。客户端提交 UUID、修订号和幂等键，适配器回复时重新校验 provider 请求。命令、写入、联网、会话持久授权以及其它路径均保留拒绝动作。

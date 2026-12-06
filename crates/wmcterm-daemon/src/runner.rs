@@ -155,7 +155,7 @@ impl Supervisor<'_> {
             Ok((launch,session))
         })?;
         let mut endpoint = Endpoint::launch(dispatch, self.claim)?;
-        let evidence = endpoint.evidence();
+        let evidence = endpoint.evidence()?;
         self.transaction(|tx| {
             tx.execute("UPDATE runs SET process_json=?1,revision=revision+1 WHERE id=?2",
                 params![evidence.to_string(),self.claim.run])?;
@@ -439,9 +439,13 @@ impl Supervisor<'_> {
                         Ok(())
                     })?;
                 }
-                Some(Event::Request { id, method, params })
-                    if params["threadId"] == thread
-                        && params["turnId"].as_str() == upstream.as_deref() =>
+                Some(Event::Request {
+                    id,
+                    method,
+                    params,
+                    allow_once,
+                }) if params["threadId"] == thread
+                    && params["turnId"].as_str() == upstream.as_deref() =>
                 {
                     self.transaction(|tx| {
                         crate::requests::open(
@@ -449,7 +453,7 @@ impl Supervisor<'_> {
                             (session, &turn, &self.claim.epoch),
                             &id,
                             &method,
-                            &params,
+                            (&params, allow_once),
                             self.claim.definition.approval_seconds,
                         )
                     })?;
@@ -643,14 +647,19 @@ impl Endpoint {
         }
     }
 
-    fn evidence(&mut self) -> Value {
+    fn evidence(&mut self) -> Result<Value> {
         #[cfg(not(feature = "runtime-fixture"))]
         let _ = self;
         #[cfg(feature = "runtime-fixture")]
         if let Some(process) = &mut self.process {
-            return json!({"pid":process.child_mut().id(),"scope":process.scope_path()});
+            let pid = process.child_mut().id();
+            let scope = process.scope_path();
+            let (cpu, memory, pids) = crate::containment::read_limits(scope)?;
+            return Ok(
+                json!({"pid":pid,"scope":scope,"limits":{"cpu_max":cpu,"memory_max":memory,"pids_max":pids}}),
+            );
         }
-        json!({"provider":"fake"})
+        Ok(json!({"provider":"fake"}))
     }
 
     fn stop(self) -> Result<Value> {

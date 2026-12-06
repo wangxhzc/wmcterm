@@ -89,3 +89,7 @@ P1–P2 以显式入口开放服务。GUI 的 `state.json` 继续恢复现有布
 Linux 临时隔离单元已证明共享 daemon 服务、Scheduler、Runner、Codex stdio 和持久状态可完成 CLI 单 Agent 流程。真实模型端由本机 SSE fixture 模拟，Codex 工具实际修改受管 Worktree。生产派发仍受安全门控制。下一验收边界是部署级模型网络与凭据、受限批准语义、生产异常协调、完整原生任务视图及在线最小任务。现有生产入口仍承载 P1 与任务目录功能。[任务与验证记录](agent-orchestration-tasks.md) · [Runtime 安全边界](agent-orchestration-security.md#8-daemon-管理的真实-codex-验收边界)
 
 P2 收口已固定本地基线 `fba22f74f0e59e0bf633ab92a047c702a082d2a4`。当前补齐结构化输入、异常证据查询和可证明离线条件下的人工协调。正式上线门仍要求用户级 CPU 委托的活体验证、可验证的在线凭据与工具网络隔离、允许范围内的正向批准，以及独立原生 Task/Run 操作视图验收。派发能力维持关闭。[最新任务记录](agent-orchestration-tasks.md)
+
+单用户方案保持当前 Linux UID 与现有 ChatGPT 账户。Agent Revision 已增加不可变资源上限，宿主检查支持对专用委托单元实际建立 cgroup。真实离线验收覆盖合成 provider 凭据和进程边界。现有用户管理器的活跃 CPU 委托、同账户专用登录、在线模型传输及正向批准仍是生产验收门。
+
+2026-12-06 收口增加当前 Worktree 既有读权限的一次性正向审批，并将 Task/Run 投影移入独立 GPU 操作视图。离线发布证据继续与在线产品验收分开。前置条件为专用账户授权、有界模型通信路径和当前用户服务的持久 CPU 委托。

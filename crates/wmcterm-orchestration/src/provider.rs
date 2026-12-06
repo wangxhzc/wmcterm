@@ -78,6 +78,32 @@ pub enum Approval {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ResourceLimits {
+    pub cpu_millicores: u32,
+    pub memory_mib: u32,
+    pub pids: u32,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            cpu_millicores: 500,
+            memory_mib: 512,
+            pids: 128,
+        }
+    }
+}
+
+impl ResourceLimits {
+    pub fn valid(&self) -> bool {
+        (50..=1000).contains(&self.cpu_millicores)
+            && (128..=1024).contains(&self.memory_mib)
+            && (16..=128).contains(&self.pids)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentDefinition {
     pub provider: String,
     pub role: String,
@@ -88,6 +114,8 @@ pub struct AgentDefinition {
     pub max_turns: u16,
     pub wall_seconds: u32,
     pub approval_seconds: u32,
+    #[serde(default)]
+    pub resources: ResourceLimits,
     #[serde(default)]
     pub required: BTreeSet<Capability>,
 }
@@ -129,6 +157,7 @@ impl AgentRevision {
             || !(1..=1800).contains(&definition.wall_seconds)
             || !(1..=300).contains(&definition.approval_seconds)
             || definition.approval_seconds > definition.wall_seconds
+            || !definition.resources.valid()
         {
             return Err(ProviderError::InvalidPolicy);
         }
@@ -148,6 +177,8 @@ impl AgentRevision {
 pub struct LaunchPlan {
     /// A profile provisioned by the trusted launcher, never a project override.
     pub expected_permission_profile: Option<String>,
+    /// The trusted launcher proved the bound workspace and outer isolation for this connection.
+    pub allow_worktree_read_approval: bool,
     pub version: String,
     pub cwd: String,
     pub sandbox: Sandbox,
@@ -213,6 +244,7 @@ pub enum Event {
     Request {
         id: WireId,
         method: String,
+        allow_once: bool,
         params: Value,
     },
     RequestResolved {
@@ -381,6 +413,7 @@ mod tests {
             max_turns: 2,
             wall_seconds: 60,
             approval_seconds: 30,
+            resources: ResourceLimits::default(),
             required: BTreeSet::new(),
         };
         let published = AgentRevision::publish(
@@ -391,6 +424,11 @@ mod tests {
             "fixture-v1",
         )
         .unwrap();
+        let mut invalid = definition.clone();
+        invalid.resources.cpu_millicores = 0;
+        assert!(
+            AgentRevision::publish(Uuid::new_v4(), 1, invalid, &registry, "fixture-v1").is_err()
+        );
         definition.required.insert(Capability::Usage);
         assert!(
             AgentRevision::publish(Uuid::new_v4(), 2, definition, &registry, "fixture-v1").is_err()

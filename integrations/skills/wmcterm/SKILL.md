@@ -443,3 +443,8 @@ reports the current backend execution gate.
 Keep the write lease while any required evidence remains unavailable. A
 structured input request accepts a JSON answer file through
 `wmcterm request reply REQUEST_UUID REVISION ANSWERS_JSON_FILE`.
+
+For an orchestration request whose `request.list` choices include `allow_once`,
+`wmcterm request allow-once REQUEST_UUID REVISION` applies the exact Worktree
+read approval for the active turn. Use the current request revision from the
+daemon.

@@ -254,3 +254,17 @@ Linux launcher 从临时单元专用委托树为 Run UUID 建立 cgroup，设置
 经授权新增 `/etc/systemd/system/user@1000.service.d/60-wmcterm-cpu-delegate.conf`，内容为 `[Service]` 与 `Delegate=cpu memory pids`，随后执行 `systemctl daemon-reload`。生效的单元配置及用户管理器根 cgroup 报告三个控制器。当前活动用户管理器的子树只启用了 Memory 与 PIDs，临时用户子单元即使申明 CPUQuota 也没有 `cpu.max`。本次保留登录会话及应用进程，尚待用户管理器下次激活后的验证。回退范围是移除上述专属文件并执行 `sudo -n systemctl daemon-reload`。宿主集成验证仍由瞬时系统单元授予 CPU、Memory、PIDs，daemon 及其子进程使用普通用户身份。
 
 本轮 launcher 启动前校验 CPU、Memory、PIDs 委托，并验证离线测试命名空间只有 loopback 网络设备。外部副作用协调要求受信启动证据、作用域已核实退出、已关闭连接、未决审批清理及当前 Git 干净基线。旧作用域对账按 Run UUID、父树 inode 和 boot ID 联合验证。未证实在线传输、进程或外部副作用时保留租约。结构化用户输入按原 Turn 回复；扩大权限的批准保持拒绝。当前账户可独立授权登录专用 `CODEX_HOME`，生产凭据隔离与在线访问边界仍待验证，本轮未接触现有登录文件。
+
+### 当前账户的认证边界
+
+宿主 `codex login status` 确认当前账户使用 ChatGPT 登录。固定版本源码的实验性 `account/login/start.chatgptAuthTokens` 允许上游客户端传 access token 和账户标识，App Server 通过 `account/chatgptAuthTokens/refresh` 请求刷新。wmcterm 尚无符合生产要求的令牌生命周期和凭据托管，直接绑定当前用户的 Codex home 不具备同等边界。线上路径宜由同一账户授权专用 `CODEX_HOME`，与用户现有登录目录各自维护。
+
+真实离线 Runner 已使用合成凭据验证 App Server 私有 home、Worktree 符号链接、App Server 的进程文件描述符、环境和根目录，以及工具环境继承与模型端口隔离。工具自己的 PID 命名空间仍可看到它自己的 procfs 视图，验收按实际 App Server 身份检测。该结果支持继续开发专用凭据和模型通信路径，生产开放仍需分别实测在线通信和安全批准。未读取或复制用户现有登录文件。
+
+### 已登录用户的临时 CPU 委托实测
+
+经授权在当前 UID 的 `user@1000.service/cgroup.subtree_control` 暂时加入 CPU，现有进程的配额保持原值。通过自建普通 slice 启动的临时服务仍缺 CPU。使用 `systemd-run --user --slice=-.slice --property='Delegate=cpu memory pids'` 直接挂在用户管理器根下，`wmctermd check-host --exercise` 以 UID 1000 成功建立子树，读回 CPU `20000 100000`、内存 `33554432`、PIDs `8`，随后清理子进程。测试后恢复原始 `memory pids`。整个过程保留当前登录会话。持久单用户 drop-in 在用户管理器下次激活后的实际委托仍需复测。
+
+### 受限正向审批
+
+固定版本的 App Server 发出 `item/permissions/requestApproval` 时，受信 launcher 的命名 profile、cwd 与挂载契约已确认。许可只重申当前 Worktree 根已具备的读取范围，按 Turn 生效。适配器生成固定许可结构，校验请求中读取和 entries 镜像，拒绝网络、写入、路径扩展、未知选项及命令审批。外层继续使用 bubblewrap 的 Worktree 单独挂载及只读 Git 指针，并通过 systemd 独立网络命名空间限制 egress。真实工具在准许后仍执行凭据、SQLite、Socket、其他 Worktree、Git 写入和模型端口的访问检查。生产在线模型的传输预算、专用账户授权及工具网络边界仍需实测。

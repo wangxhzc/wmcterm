@@ -227,3 +227,26 @@ P1 收口已提交为 `f641edeb0dc608648c3c95843dd5a51de466c9db`（本地），�
 宿主回归通过 `cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、`cargo clippy --offline -p wmcterm-daemon --all-targets --features runtime-fixture -- -D warnings`、`cargo test --offline --workspace`（482 通过、0 失败、3 个宿主用例默认忽略）、`cargo build --offline --release --bin wmcterm`、`cargo build --offline --release -p wmcterm-daemon`。Fake 及真实 Codex 集成复用 `scripts/orchestration-runtime-smoke.py --gui`，真实分支在瞬时单元加 `--unit` 和 `--codex`。 `xvfb-run -a python3 -B scripts/orchestration-p1-smoke.py --gui --p2-catalog`、`scripts/runtime-control-smoke.sh target/debug/wmcterm`、`scripts/ui-smoke.sh`、`scripts/window-state-smoke.sh` 均通过。 `wmctermd check-host` 在当前用户临时单元实测以非零退出并报告缺少 CPU 控制器，符合 fail-closed 设计。
 
 最终宿主瞬时单元 `wmcterm-verify-runtime-1796381639.service` 返回成功。真实 Codex 审批确认写入故障保留 uncertain 请求和写租约，Git 干净也无法解封；工具写入后的失败在保留产物并核实基线后可以显式协调，原 Run 历史保留。
+
+### 当前用户与现有 Codex 账户复核
+
+基线为 `6042a69`。宿主 Codex 0.174.0 的 `codex login status` 确认使用 ChatGPT 登录。验证未创建新 Linux 或 Codex 账户，未读取或复制现有认证文件。固定源码审查确认实验性外部 token 方式要求调用方拥有刷新职责。常规 Runner 继续保持生产派发关闭。
+
+- P2-00、P2-03。Agent Revision 支持有界 CPU、Memory、PIDs 配额。已有定义以此前固定值为默认。真实 Runtime 在 scope 设置并读回配额，运行启动证据保存结果。
+- P2-03。新增 `wmctermd check-host --exercise`，验证真实 cgroup 的进程自迁移、CPU/内存/PIDs、退出与清理，要求当前普通用户和专用瞬时服务。使用瞬时系统单元实测 UID 1000、CPU `20000 100000`、内存 `33554432`、PIDs `8`。已加载单用户 drop-in 的当前用户服务仍报告 CPU 不可用。
+- P2-04、P2-09。真实 Codex + 本机 SSE 新增同一 provider home 中的合成凭据、符号链接、App Server 的 procfs 及工具环境继承检查。待验证同账户专用授权和在线模型流量，正向批准仍保持关闭。
+
+本轮真实 Codex 瞬时单元 `wmcterm-verify-runtime-1796382628.service` 通过全部离线和 GUI 场景，包括新增凭据边界及 `40000 100000`、`469762048`、`96` 的内核配额读回。Cargo fmt、离线 workspace Clippy、带 `runtime-fixture` 的 Clippy、离线 workspace 测试（482 通过、0 失败、3 个宿主用例默认忽略）、wmcterm 与 daemon 的 Release 构建、Fake/GUI、P1、Runtime、UI、Window State 回归全部通过。临时服务和测试目录已回收。
+
+已登录用户无需重启即可完成临时委托验收。获授权后临时启用用户管理器根下的 CPU 控制器。通过 `systemd-run --user --slice=-.slice` 直属启动的 `wmcterm-verify-user-root-1796384201.service` 以普通 UID 1000 验证了 CPU、内存与 PIDs 配额。普通子 slice 路径仍缺 CPU，未用作验收路径。随后在 `wmcterm-verify-user-runtime-1796384222.service` 启用 `PrivateUsers=yes`、`PrivateNetwork=yes` 与三个控制器，真实 Codex、本机 SSE、GPU GUI、审批及异常恢复全链路通过。两次临时启用均恢复为原始 `memory pids`。专用测试 slice、服务、进程和目录已清理。持久 drop-in 在用户管理器下次激活后的委托未实测。
+
+### 2026-12-06 P2 收口
+
+工作基线 `6042a69`，保留此前已验证的未提交资源配额与账号边界修改。新增 `wmcterm-codex/src/headless.rs` 的精确单轮 Worktree 读取许可、`wmcterm-daemon/src/{requests,runner,runner_fixture}.rs` 的持久权限批准与重校验、CLI/GUI 对应动作，以及任务界面与故障测试。
+
+- P2-04。真实 Codex 0.174.0、本机 SSE 模拟权限请求并收到单轮许可，之后的正常工具仍在配置的权限边界内。扩大到 provider home 的读取请求经 RPC 拒绝。命令提权请求继续拒绝。
+- P2-08。Task/Run 独立视图在原有 GPU 窗口呈现，带项目、任务、Execution、会话及运行操作。Transcript 支持翻页，首页刷新与用户操作通过请求代次隔离。保留原生命令面板和终端入口。
+- 当前活动用户管理器的启动时间仍为 2026-12-04，直属临时用户服务在原始配置下复核仍缺 CPU。真实验收可临时启用 CPU 并采用已验证的直属用户服务。
+- 生产账户和模型转发尚未达到启用条件。当前范围包含离线真实 Codex 和 Fake 的正式 Runtime，生产派发保持关闭，未进入 P3。
+
+最终用户级临时单元 `wmcterm-verify-user-runtime-1796566623.service` 返回成功。真实 Codex、本机 SSE 与新 GUI 验证正向审批、批准后隔离、越界拒绝、批准排队后超时转为拒绝、结构化输入和 GUI 重开。新增故障覆盖真实进程启动后写入证据失败、Turn 发送前的数据库失败，以及审批实际发送前的数据库失败。三条均保留写租约，Turn 和审批的发送故障在模型 fixture 上验证无对应外发。临时 CPU 恢复为 `memory pids`。本轮完成 `cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、带 `runtime-fixture` 的 daemon Clippy、`cargo test --offline --workspace`（483 通过、0 失败、3 个宿主专用用例默认忽略）、两个离线 Release 构建及 Fake、P1、UI、Runtime、Window State 回归。

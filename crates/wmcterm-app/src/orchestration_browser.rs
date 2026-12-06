@@ -1,4 +1,4 @@
-//! Native command-palette projections for the independent orchestration service.
+//! Native Task and Run workspace projections for the independent orchestration service.
 
 use crate::i18n::Language;
 use serde_json::{Value, json};
@@ -17,7 +17,21 @@ pub(crate) enum View {
     Run {
         id: String,
         task: String,
+        after_seq: i64,
     },
+}
+
+impl View {
+    pub(crate) fn title(&self, language: Language) -> &'static str {
+        let title = match self {
+            Self::Projects => ("Project tasks", "项目任务"),
+            Self::Tasks(_) => ("Tasks", "任务"),
+            Self::Task(_) => ("Task and execution", "任务与执行批次"),
+            Self::Agents { .. } => ("Select an Agent revision", "选择 Agent 修订版"),
+            Self::Run { .. } => ("Run and transcript", "运行与记录"),
+        };
+        label(language, title.0, title.1)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -279,6 +293,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                             View::Run {
                                 id: text(run, "id"),
                                 task: id.clone(),
+                                after_seq: 0,
                             },
                         ));
                     }
@@ -313,7 +328,11 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 ));
             }
         }
-        View::Run { id, task } => {
+        View::Run {
+            id,
+            task,
+            after_seq,
+        } => {
             let run = rpc("run.get", json!({"run_id":id}))?;
             let session = text(&run, "session_id");
             rows.insert(
@@ -401,6 +420,11 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 if request["state"] != "pending" {
                     continue;
                 }
+                if request["summary"]["scope"] == "workspace_read" {
+                    rows.push(item(t("Approve reading this worktree for one turn","允许本轮读取当前工作目录"),
+                        command("request.reply",json!({"request_id":request["id"],"expected_revision":request["revision"],
+                            "decision":"allow_once"}),view.clone())));
+                }
                 if request["method"] == "item/tool/requestUserInput" {
                     for question in request["summary"]["questions"]
                         .as_array()
@@ -437,6 +461,16 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 ));
             }
             if !session.is_empty() {
+                let attached = rpc("session.get", json!({"session_id":session}))?;
+                rows.push(item(
+                    format!(
+                        "{} · {} · {}",
+                        t("Session", "会话"),
+                        text(&attached, "provider"),
+                        text(&attached, "state")
+                    ),
+                    Action::None,
+                ));
                 let turns = rpc("turn.list", json!({"session_id":session}))?;
                 for turn in items(&turns) {
                     if run["state"] == "running" && turn["state"] == "running" {
@@ -462,7 +496,33 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     ));
                 }
             }
-            let transcript = rpc("run.transcript", json!({"run_id":id,"limit":25}))?;
+            if *after_seq != 0 {
+                rows.push(show(
+                    t("First transcript page", "记录首页"),
+                    View::Run {
+                        id: id.clone(),
+                        task: task.clone(),
+                        after_seq: 0,
+                    },
+                ));
+            }
+            let transcript = rpc(
+                "run.transcript",
+                json!({"run_id":id,"after_seq":after_seq,"limit":25}),
+            )?;
+            if transcript["items"]
+                .as_array()
+                .is_some_and(|list| list.len() == 25)
+            {
+                rows.push(show(
+                    t("Next transcript page", "下一页记录"),
+                    View::Run {
+                        id: id.clone(),
+                        task: task.clone(),
+                        after_seq: number(&transcript, "after_seq"),
+                    },
+                ));
+            }
             for output in items(&transcript) {
                 if let Some(tool) = output["item"]["tool"].as_str() {
                     rows.push(item(

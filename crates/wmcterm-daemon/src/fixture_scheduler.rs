@@ -80,6 +80,7 @@ fn paused_dependencies_priority_and_stale_callbacks_are_transactional() -> Resul
         },
         LaunchPlan {
             expected_permission_profile: None,
+            allow_worktree_read_approval: false,
             version: "fixture-v1".into(),
             cwd: "/fixture".into(),
             sandbox: Sandbox::ReadOnly,

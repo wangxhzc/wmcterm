@@ -175,6 +175,11 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
         ("turn", ["get", id]) => rpc("turn.get", json!({"turn_id":id}))?,
         ("turn", ["list", session]) => rpc("turn.list", json!({"session_id":session}))?,
         ("request", ["list", run]) => rpc("request.list", json!({"run_id":run}))?,
+        ("request", ["allow-once", id, revision]) => rpc(
+            "request.reply",
+            json!({"request_id":id,"expected_revision":revision.parse::<i64>()?,
+                "decision":"allow_once","idempotency_key":key}),
+        )?,
         ("request", ["reply", id, revision, file]) => {
             let meta = std::fs::metadata(file)?;
             anyhow::ensure!(

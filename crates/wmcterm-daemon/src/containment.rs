@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -34,7 +35,6 @@ pub(crate) fn controller_status(path: &Path) -> Result<serde_json::Value> {
     )
 }
 
-#[cfg(feature = "runtime-fixture")]
 pub(crate) fn validate_delegation(path: &Path) -> Result<()> {
     let status = controller_status(path)?;
     ensure!(
@@ -45,19 +45,80 @@ pub(crate) fn validate_delegation(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn current_scope() -> Result<PathBuf> {
+    let membership = fs::read_to_string("/proc/self/cgroup")?;
+    let path = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .context("cgroup v2 membership absent")?;
+    Ok(Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
+}
+
 pub(crate) fn current_capabilities() -> serde_json::Value {
-    let probe = || -> Result<_> {
-        let membership = fs::read_to_string("/proc/self/cgroup")?;
-        let path = membership
-            .lines()
-            .find_map(|line| line.strip_prefix("0::"))
-            .context("cgroup v2 membership absent")?;
-        let directory = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
-        controller_status(&directory)
-    };
-    probe().unwrap_or_else(
-        |error| serde_json::json!({"cgroup_v2":false,"probe_error":error.to_string()}),
-    )
+    current_scope()
+        .and_then(|path| controller_status(&path))
+        .unwrap_or_else(
+            |error| serde_json::json!({"cgroup_v2":false,"probe_error":error.to_string()}),
+        )
+}
+
+pub(crate) fn read_limits(scope: &Path) -> Result<(String, String, String)> {
+    let read =
+        |file| Ok::<_, std::io::Error>(fs::read_to_string(scope.join(file))?.trim().to_owned());
+    Ok((read("cpu.max")?, read("memory.max")?, read("pids.max")?))
+}
+
+/// Exercise the same cgroup setup and process ownership used by the Runner, in
+/// a disposable user unit owned by this process. No other cgroup is written.
+pub(crate) fn exercise_delegated_service() -> Result<serde_json::Value> {
+    let group = current_scope()?.canonicalize()?;
+    let uid = unsafe { libc::geteuid() };
+    let parent = group
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("missing service cgroup name")?;
+    ensure!(
+        uid != 0
+            && parent.starts_with("wmcterm-verify-")
+            && parent.ends_with(".service")
+            && fs::metadata(&group)?.uid() == uid
+            && fs::metadata(group.join("cgroup.subtree_control"))?.uid() == uid,
+        "run inside a disposable wmcterm-verify-*.service delegated to the current ordinary user"
+    );
+    let members = fs::read_to_string(group.join("cgroup.procs"))?;
+    ensure!(
+        members.trim() == std::process::id().to_string(),
+        "verification service contains other processes"
+    );
+    let initial = controller_status(&group)?;
+    ensure!(
+        initial["unavailable"] == serde_json::json!([]),
+        "missing delegated controller: {initial}"
+    );
+    let supervisor = group.join("supervisor");
+    fs::create_dir(&supervisor).context("create supervisor leaf cgroup")?;
+    fs::write(supervisor.join("cgroup.procs"), b"0").context("place supervisor in leaf cgroup")?;
+    fs::write(group.join("cgroup.subtree_control"), b"+cpu +memory +pids")
+        .context("enable delegated CPU, Memory and PIDs")?;
+    validate_delegation(&group)?;
+    let mut process = ContainedProcess::spawn(
+        &group,
+        Command::new("/usr/bin/true"),
+        &Limits {
+            memory_bytes: 32 * 1024 * 1024,
+            max_processes: 8,
+            cpu_millicores: Some(200),
+        },
+    )?;
+    let (cpu, memory, pids) = read_limits(process.scope_path())?;
+    let limits = serde_json::json!({"uid":uid,"cpu_max":cpu,"memory_max":memory,"pids_max":pids});
+    ensure!(
+        process.child_mut().wait()?.success(),
+        "verification child failed"
+    );
+    process.stop(Duration::from_secs(2))?;
+    drop(process);
+    Ok(limits)
 }
 
 struct Scope {

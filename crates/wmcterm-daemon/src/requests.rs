@@ -23,13 +23,15 @@ pub(super) fn open(
     scope: (&str, &str, &str),
     id: &WireId,
     method: &str,
-    p: &Value,
+    (p, allow_once): (&Value, bool),
     seconds: u32,
 ) -> Result<()> {
     let (session, turn, epoch) = scope;
     let (kind, wire_id) = wire(id);
     let summary = if method == "item/tool/requestUserInput" {
         json!({"questions":p["questions"]})
+    } else if allow_once {
+        json!({"choices":["allow_once","decline"],"scope":"workspace_read","duration":"turn"})
     } else {
         json!({"reason":"permission_expansion_unavailable","choices":["decline"]})
     };
@@ -75,7 +77,7 @@ pub(super) fn pending_send(
     let timestamp = now();
     let mut stmt = tx.prepare(
         "SELECT id,wire_id_type,wire_id,decision_json,
-        CASE WHEN state='pending' THEN 1 ELSE 0 END FROM agent_requests
+        deadline_ms<=?4 FROM agent_requests
         WHERE session_id=?1 AND turn_id=?2 AND connection_epoch=?3
         AND (state='decided' OR (state='pending' AND deadline_ms<=?4))
         ORDER BY updated_ms,id LIMIT 32",
@@ -97,13 +99,21 @@ pub(super) fn pending_send(
             .as_deref()
             .map(serde_json::from_str::<Value>)
             .transpose()?;
-        let response = match reply.as_ref().and_then(|p| p.get("answers")) {
-            Some(answers) => RequestDecision::Answers(serde_json::from_value(answers.clone())?),
-            None => RequestDecision::Decline,
+        let (response, recorded) = if expired {
+            (RequestDecision::Decline, "timed_out")
+        } else if let Some(answers) = reply.as_ref().and_then(|p| p.get("answers")) {
+            (
+                RequestDecision::Answers(serde_json::from_value(answers.clone())?),
+                "answers",
+            )
+        } else if reply.as_ref().is_some_and(|p| p["kind"] == "allow_once") {
+            (RequestDecision::AllowOnce, "allow_once")
+        } else {
+            (RequestDecision::Decline, "decline")
         };
         // Commit send intent before touching the pipe. After a crash, an unconfirmed send is ambiguous.
         tx.execute("UPDATE agent_requests SET state='sent',decision_json=?1,revision=revision+1,updated_ms=?2
-            WHERE id=?3", params![json!({"kind":if expired {"timed_out"} else if matches!(response, RequestDecision::Decline) {"decline"} else {"answers"}}).to_string(),timestamp,id])?;
+            WHERE id=?3", params![json!({"kind":recorded}).to_string(),timestamp,id])?;
         out.push((key, response));
     }
     Ok(out)
@@ -161,6 +171,13 @@ pub(super) fn decide(
         );
         let decision = if method == "request.cancel" || p["decision"] == "decline" {
             json!({"kind":"decline"})
+        } else if p["decision"] == "allow_once" && kind == "item/permissions/requestApproval" {
+            let summary: Value = serde_json::from_str(&summary)?;
+            ensure!(
+                summary["scope"] == "workspace_read",
+                "invalid_state: permission expansion is unavailable"
+            );
+            json!({"kind":"allow_once"})
         } else {
             ensure!(
                 p["decision"] == "answers" && kind == "item/tool/requestUserInput",

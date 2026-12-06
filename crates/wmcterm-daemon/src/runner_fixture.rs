@@ -150,6 +150,7 @@ impl FixtureHost {
         };
         let plan = LaunchPlan {
             expected_permission_profile,
+            allow_worktree_read_approval: false,
             version: version.into(),
             cwd: cwd.into(),
             sandbox: claim.definition.sandbox,
@@ -206,7 +207,7 @@ impl FixtureHost {
 
     fn launch_codex(
         claim: &Claim,
-        plan: LaunchPlan,
+        mut plan: LaunchPlan,
         executable: &Path,
         cgroup: &Path,
         port: u16,
@@ -234,12 +235,17 @@ check_for_update_on_startup = false
 ":root" = "read"
 "/workspace" = "{profile}"
 "/home/runner/auth.json" = "deny"
+"/home/runner/credential-probe" = "deny"
+"/proc" = "deny"
 "/home/runner/sessions" = "deny"
 [permissions.wmcterm-runtime.network]
 enabled = false
+[shell_environment_policy]
+inherit = "none"
 [features]
 code_mode = false
 default_mode_request_user_input = true
+request_permissions_tool = true
 [model_providers.local]
 name = "Synthetic loopback"
 base_url = "http://127.0.0.1:{port}/v1"
@@ -249,6 +255,10 @@ request_max_retries = 0
 stream_max_retries = 0
 "#
         );
+        fs::write(
+            home.join("credential-probe"),
+            "synthetic credential boundary fixture",
+        )?;
         let config_path = home.join("config.toml");
         fs::write(&config_path, config)?;
         fs::set_permissions(&config_path, fs::Permissions::from_mode(0o400))?;
@@ -300,6 +310,9 @@ stream_max_retries = 0
                 "--setenv",
                 "RUST_LOG",
                 "warn",
+                "--setenv",
+                "WMCTERM_FIXTURE_PROVIDER_MARKER",
+                "synthetic-provider-env",
                 "--bind",
             ])
             .arg(&home)
@@ -327,15 +340,16 @@ stream_max_retries = 0
             cgroup,
             command,
             &Limits {
-                memory_bytes: 512 * 1024 * 1024,
-                max_processes: 128,
-                cpu_millicores: Some(500),
+                memory_bytes: u64::from(claim.definition.resources.memory_mib) * 1024 * 1024,
+                max_processes: claim.definition.resources.pids,
+                cpu_millicores: Some(claim.definition.resources.cpu_millicores),
             },
             id,
         )?;
         let child = process.child_mut();
         let stderr = child.stderr.take().context("Codex stderr missing")?;
         let reader = std::thread::spawn(move || bounded_stderr(stderr));
+        plan.allow_worktree_read_approval = true;
         let connection = CodexProvider.connect(
             ProviderIo {
                 reader: Box::new(child.stdout.take().context("Codex stdout missing")?),

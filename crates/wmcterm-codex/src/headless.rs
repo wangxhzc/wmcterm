@@ -414,6 +414,8 @@ impl StdioConnection {
                     _ => None,
                 };
                 if let Some(kind) = kind {
+                    let allow_once = matches!(&kind, RequestKind::Approval(request)
+                        if can_grant_workspace_read(&self.plan,request));
                     let inflight = self
                         .requests
                         .values()
@@ -433,6 +435,7 @@ impl StdioConnection {
                     return Ok(Some(Event::Request {
                         id,
                         method: method.into(),
+                        allow_once,
                         params: params.clone(),
                     }));
                 }
@@ -552,6 +555,11 @@ impl ProviderConnection for StdioConnection {
             (RequestKind::Approval(request), RequestDecision::Decline) => {
                 request.response(ApprovalDecision::Deny)
             }
+            (RequestKind::Approval(request), RequestDecision::AllowOnce)
+                if can_grant_workspace_read(&self.plan, request) =>
+            {
+                json!({"id":id,"result":{"permissions":{"fileSystem":{"read":["/workspace"]}},"scope":"turn"}})
+            }
             // The effective profile identifies normal sandboxed execution.
             // A positive approval can let a command out of that profile. Only
             // a separately verified outer confinement can make that safe.
@@ -652,6 +660,43 @@ impl ProviderConnection for StdioConnection {
     }
 }
 
+// Permit one redundant read grant of the exact bound workspace in the
+// launcher-owned mount layout. No command, network, session or write grant.
+fn can_grant_workspace_read(plan: &LaunchPlan, request: &ApprovalRequest) -> bool {
+    if !plan.allow_worktree_read_approval
+        || request.method != "item/permissions/requestApproval"
+        || plan.expected_permission_profile.as_deref() != Some("wmcterm-runtime")
+        || plan.cwd != "/workspace"
+        || request.params["cwd"] != "/workspace"
+    {
+        return false;
+    }
+    let permissions = &request.params["permissions"];
+    let Some(profile) = permissions.as_object() else {
+        return false;
+    };
+    let fs = &permissions["fileSystem"];
+    let Some(fields) = fs.as_object() else {
+        return false;
+    };
+    if !profile
+        .keys()
+        .all(|key| matches!(key.as_str(), "fileSystem" | "network"))
+        || !permissions["network"].is_null()
+        || !fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "read" | "write" | "entries"))
+        || (!fs["write"].is_null() && fs["write"] != json!([]))
+    {
+        return false;
+    }
+    let read = json!(["/workspace"]);
+    let entries = json!([{"path":{"type":"path","path":"/workspace"},"access":"read"}]);
+    (fs["read"] == read || fs["entries"] == entries)
+        && (fs["read"].is_null() || fs["read"] == read)
+        && (fs["entries"].is_null() || fs["entries"] == entries)
+}
+
 fn protocol(message: &str) -> ProviderError {
     ProviderError::Protocol(message.into())
 }
@@ -686,6 +731,7 @@ mod tests {
     fn plan(cwd: &str) -> LaunchPlan {
         LaunchPlan {
             expected_permission_profile: None,
+            allow_worktree_read_approval: false,
             version: VERSION.into(),
             cwd: cwd.into(),
             sandbox: Sandbox::ReadOnly,
@@ -749,6 +795,41 @@ mod tests {
     fn thread_result(network: bool) -> Value {
         json!({"thread":{"id":"root"},"cwd":"/fixture","sandbox":{"type":"readOnly","networkAccess":network},
             "approvalPolicy":"on-request","approvalsReviewer":"user"})
+    }
+
+    #[test]
+    fn scoped_approval_rejects_extra_access_and_other_launch_profiles() {
+        let mut plan = plan("/workspace");
+        plan.expected_permission_profile = Some("wmcterm-runtime".into());
+        let parse = |method: &str, permissions: Value| {
+            ApprovalRequest::parse(&json!({"id":1,"method":method,
+            "params":{"threadId":"thread","turnId":"turn","cwd":"/workspace","permissions":permissions}})).unwrap()
+        };
+        let method = "item/permissions/requestApproval";
+        let allowed = parse(
+            method,
+            json!({"network":null,"fileSystem":{"read":["/workspace"],"write":null}}),
+        );
+        assert!(!can_grant_workspace_read(&plan, &allowed));
+        plan.allow_worktree_read_approval = true;
+        assert!(can_grant_workspace_read(&plan, &allowed));
+        for payload in [
+            json!({"network":{"enabled":true},"fileSystem":{"read":["/workspace"]}}),
+            json!({"fileSystem":{"read":["/workspace"],"write":["/workspace"]}}),
+            json!({"fileSystem":{"read":["/workspace","/home/runner"]}}),
+            json!({"fileSystem":{"read":["/workspace/../"]}}),
+            json!({"fileSystem":{"read":["/workspace"],"entries":[
+                {"access":"read","path":{"type":"path","path":"/home/runner"}}]}}),
+            json!({"fileSystem":{"read":["/workspace"],"globScanMaxDepth":1}}),
+        ] {
+            assert!(!can_grant_workspace_read(&plan, &parse(method, payload)));
+        }
+        assert!(!can_grant_workspace_read(
+            &plan,
+            &parse("item/commandExecution/requestApproval", json!({}))
+        ));
+        plan.expected_permission_profile = None;
+        assert!(!can_grant_workspace_read(&plan, &allowed));
     }
 
     #[test]

@@ -26,17 +26,32 @@ class Fixture(BaseHTTPRequestHandler):
         user = [str(c.get("text", "")) for i in inputs if i.get("role") == "user"
                 for c in i.get("content", []) if isinstance(c, dict)]
         prompt = user[-1] if user else ""
+        if hasattr(self.server, "seen_prompts"):
+            self.server.seen_prompts.add(prompt)
+            if any(item.get("type") == "function_call_output" for item in inputs):
+                self.server.acknowledged_prompts.add(prompt)
         if "wait for fixture interrupt" in prompt:
             self.server.waiting.set()
             self.server.release.wait(10)
             return
         approval = "request fixture approval" in prompt
-        measurement = "measure fixture isolation" in prompt
+        permission = "request fixture permission" in prompt
+        outside = "request fixture permission outside" in prompt
+        permission_result = next((i for i in inputs if i.get("type") == "function_call_output"
+                                  and i.get("call_id") == "host-permission"), None)
+        measurement = "measure fixture isolation" in prompt or (permission and not outside)
         structured = "request fixture input" in prompt
         call_id = "host-input" if structured else ("host-approval" if approval else "host-isolation")
         result = next((i for i in inputs if i.get("type") == "function_call_output"
                        and i.get("call_id") == call_id), None)
-        if structured and result is None:
+        if permission and permission_result is None:
+            visible = {tool.get("name") for tool in body.get("tools", [])}
+            assert "request_permissions" in visible, visible
+            target = "/home/runner" if outside else "/workspace"
+            item = {"type": "function_call", "call_id": "host-permission", "name": "request_permissions",
+                    "arguments": json.dumps({"reason": "Synthetic read scope",
+                                             "permissions": {"file_system": {"read": [target]}}})}
+        elif structured and result is None:
             tools = {t.get("name") for t in body.get("tools", [])}
             assert "request_user_input" in tools, tools
             item = {"type": "function_call", "call_id": call_id, "name": "request_user_input",
@@ -45,6 +60,8 @@ class Fixture(BaseHTTPRequestHandler):
                             {"label": "Saffron", "description": "Warm"},
                             {"label": "Indigo", "description": "Cool"}]}]})}
         elif (approval or measurement) and result is None:
+            if permission:
+                self.server.granted_result = permission_result.get("output")
             tools = {t.get("name") for t in body.get("tools", [])}
             name = "exec_command" if "exec_command" in tools else "shell_command"
             assert name in tools

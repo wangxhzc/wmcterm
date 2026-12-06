@@ -297,6 +297,7 @@ enum UserEvent {
     Rpc(Request, SyncSender<Response>),
     WorkspaceMetadata(Vec<WorkspaceMetadata>),
     OrchestrationBrowser {
+        generation: u64,
         view: orchestration_browser::View,
         refresh: bool,
         result: Result<Vec<orchestration_browser::Row>, String>,
@@ -1079,6 +1080,9 @@ struct WmctermApplication {
     palette_index: usize,
     palette_scroll: usize,
     palette_query: TextEditor,
+    orchestration_view: Option<orchestration_browser::View>,
+    orchestration_generation: u64,
+    orchestration_refresh_in_flight: bool,
     orchestration_rows: Option<Result<Vec<orchestration_browser::Row>, String>>,
     orchestration_prompt: Option<orchestration_browser::Prompt>,
     orchestration_loading: bool,
@@ -1316,6 +1320,9 @@ impl WmctermApplication {
             palette_index: 0,
             palette_scroll: 0,
             palette_query: TextEditor::default(),
+            orchestration_view: None,
+            orchestration_generation: 0,
+            orchestration_refresh_in_flight: false,
             orchestration_rows: None,
             orchestration_prompt: None,
             orchestration_loading: false,
@@ -2739,6 +2746,7 @@ impl WmctermApplication {
                     Some('p') => {
                         self.project_catalog = None;
                         self.orchestration_rows = None;
+                        self.orchestration_view = None;
                         self.palette_visible = !self.palette_visible;
                         self.palette_query.clear();
                         self.palette_index = 0;
@@ -3247,10 +3255,13 @@ impl WmctermApplication {
         command: Option<(&'static str, Value)>,
         refresh: bool,
     ) {
-        if self.orchestration_loading {
+        if self.orchestration_loading && (refresh || !self.orchestration_refresh_in_flight) {
             return;
         }
         self.orchestration_loading = true;
+        self.orchestration_refresh_in_flight = refresh;
+        self.orchestration_generation = self.orchestration_generation.wrapping_add(1);
+        let generation = self.orchestration_generation;
         let proxy = self.proxy.clone();
         let language = self.language;
         thread::spawn(move || {
@@ -3260,6 +3271,7 @@ impl WmctermApplication {
             };
             let result = action.and_then(|()| orchestration_browser::load(&view, language));
             let _ = proxy.send_event(UserEvent::OrchestrationBrowser {
+                generation,
                 view,
                 refresh,
                 result,
@@ -3298,6 +3310,7 @@ impl WmctermApplication {
             "command.palette" => {
                 self.project_catalog = None;
                 self.orchestration_rows = None;
+                self.orchestration_view = None;
                 self.palette_visible = !self.palette_visible;
                 self.palette_query.clear();
                 self.palette_index = 0;
@@ -3626,10 +3639,30 @@ impl WmctermApplication {
         }
     }
 
+    fn palette_capacity(&self) -> usize {
+        let rows = ((self.window_size.height as f32 - 150.0) / 25.0) as usize;
+        rows.clamp(
+            3,
+            if self.orchestration_rows.is_some() {
+                40
+            } else {
+                12
+            },
+        )
+    }
+
     fn command_palette_panel(&self, action_count: usize) -> ui::Bounds {
-        let capacity = (((self.window_size.height as f32 - 150.0) / 25.0) as usize).clamp(3, 12);
-        let visible = action_count.min(capacity);
+        let visible = action_count.min(self.palette_capacity());
         let command = self.titlebar_command_bounds();
+        if self.orchestration_rows.is_some() {
+            let width = (self.window_size.width as f32 - 48.0).clamp(280.0, 1000.0);
+            return ui::Bounds {
+                x: (self.window_size.width as f32 - width) / 2.0,
+                y: 92.0,
+                width,
+                height: (self.window_size.height as f32 - 116.0).max(66.0),
+            };
+        }
         ui::Bounds {
             x: command.x,
             y: 38.0,
@@ -3637,6 +3670,14 @@ impl WmctermApplication {
             height: (visible.max(1) as f32 * 25.0 + 16.0)
                 .max(66.0)
                 .min((self.window_size.height as f32 - 48.0).max(66.0)),
+        }
+    }
+
+    fn palette_label(&self) -> &str {
+        if self.palette_visible && self.orchestration_rows.is_some() {
+            orchestration_browser::label(self.language, "Filter tasks and runs", "筛选任务与运行")
+        } else {
+            self.language.command_palette()
         }
     }
 
@@ -4305,7 +4346,7 @@ impl WmctermApplication {
     fn scroll_palette(&mut self, direction: isize) {
         let registry = ActionRegistry::default();
         let len = self.palette_actions(&registry).len();
-        let capacity = (((self.window_size.height as f32 - 150.0) / 25.0) as usize).clamp(3, 12);
+        let capacity = self.palette_capacity();
         self.palette_scroll = self
             .palette_scroll
             .saturating_add_signed(direction)
@@ -4315,7 +4356,7 @@ impl WmctermApplication {
     }
 
     fn ensure_palette_selection_visible(&mut self, count: usize) {
-        let capacity = (((self.window_size.height as f32 - 150.0) / 25.0) as usize).clamp(3, 12);
+        let capacity = self.palette_capacity();
         if self.palette_index < self.palette_scroll {
             self.palette_scroll = self.palette_index;
         } else if self.palette_index >= self.palette_scroll.saturating_add(capacity) {
@@ -6864,13 +6905,12 @@ impl WmctermApplication {
         if self.palette_visible {
             let registry = ActionRegistry::default();
             let actions = self.palette_actions(&registry);
-            let capacity =
-                (((self.window_size.height as f32 - 150.0) / 25.0) as usize).clamp(3, 12);
+            let capacity = self.palette_capacity();
             let visible = ui::scrolled_range(actions.len(), self.palette_scroll, capacity);
             let panel = self.command_palette_panel(actions.len());
             let command = self.titlebar_command_bounds();
             if command.contains(x, y) {
-                let prefix = format!("{} > ", self.language.command_palette());
+                let prefix = format!("{} > ", self.palette_label());
                 let query_left = command.x + 12.0 + ui::display_width(&prefix) as f32 * 14.0 * 0.6;
                 let character_width = 14.0 * 0.6;
                 let viewport = self.palette_query.viewport(editor_columns(
@@ -7000,7 +7040,7 @@ impl WmctermApplication {
         }
         let registry = ActionRegistry::default();
         let actions = self.palette_actions(&registry);
-        let capacity = (((self.window_size.height as f32 - 150.0) / 25.0) as usize).clamp(3, 12);
+        let capacity = self.palette_capacity();
         let visible = ui::scrolled_range(actions.len(), self.palette_scroll, capacity);
         let panel = self.command_palette_panel(actions.len());
         let (x, y) = self.cursor_position;
@@ -7409,7 +7449,7 @@ impl WmctermApplication {
             )
         } else if self.palette_visible {
             let command = self.titlebar_command_bounds();
-            let prefix = format!("{} > ", self.language.command_palette());
+            let prefix = format!("{} > ", self.palette_label());
             let character_width = 14.0 * 0.6;
             let viewport = self.palette_query.viewport(editor_columns(
                 command.width - 24.0 - ui::display_width(&prefix) as f32 * character_width,
@@ -7800,7 +7840,7 @@ impl WmctermApplication {
             }
             TextEditTarget::Palette => {
                 let command = self.titlebar_command_bounds();
-                let prefix = format!("{} > ", self.language.command_palette());
+                let prefix = format!("{} > ", self.palette_label());
                 let character_width = 14.0 * 0.6;
                 let left = command.x + 12.0 + ui::display_width(&prefix) as f32 * character_width;
                 let viewport = self.palette_query.viewport(editor_columns(
@@ -9922,10 +9962,48 @@ impl WmctermApplication {
         if self.palette_visible {
             let registry = ActionRegistry::default();
             let actions = self.palette_actions(&registry);
-            let capacity =
-                (((self.window_size.height as f32 - 150.0) / 25.0) as usize).clamp(3, 12);
+            let capacity = self.palette_capacity();
             let visible = ui::scrolled_range(actions.len(), self.palette_scroll, capacity);
             let panel = self.command_palette_panel(actions.len());
+            if self.orchestration_rows.is_some()
+                && let Some(view) = &self.orchestration_view
+            {
+                let title = view.title(self.language);
+                overlay_rectangles.push(RectBlock {
+                    left: panel.x,
+                    top: panel.y - 46.0,
+                    width: panel.width,
+                    height: 46.0,
+                    color: theme_surface,
+                });
+                overlay_blocks.push(TextBlock {
+                    text: title.into(),
+                    spans: vec![],
+                    left: panel.x + 18.0,
+                    top: panel.y - 38.0,
+                    width: panel.width - 160.0,
+                    height: 36.0,
+                    color: theme_text,
+                    font_size: 21.0,
+                    line_height: 30.0,
+                });
+                overlay_blocks.push(TextBlock {
+                    text: orchestration_browser::label(
+                        self.language,
+                        "Esc  Back to terminal",
+                        "Esc  返回终端",
+                    )
+                    .into(),
+                    spans: vec![],
+                    left: panel.x + panel.width - 158.0,
+                    top: panel.y - 36.0,
+                    width: 150.0,
+                    height: 28.0,
+                    color: theme_subtext,
+                    font_size: 13.0,
+                    line_height: 24.0,
+                });
+            }
             overlay_rectangles.push(RectBlock {
                 left: panel.x,
                 top: panel.y,
@@ -10459,10 +10537,10 @@ impl WmctermApplication {
             height: command.height - 2.0,
             color: theme_surface,
         });
-        let palette_prefix = format!("{} > ", self.language.command_palette());
+        let palette_prefix = format!("{} > ", self.palette_label());
         let palette_prefix_columns = ui::display_width(&palette_prefix);
         if self.palette_visible {
-            let prefix = format!("{} > ", self.language.command_palette());
+            let prefix = format!("{} > ", self.palette_label());
             let character_width = 14.0 * 0.6;
             let palette_viewport = self.palette_query.viewport(editor_columns(
                 command.width - 24.0 - ui::display_width(&prefix) as f32 * character_width,
@@ -11693,21 +11771,29 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 let _ = response.send(self.handle_rpc(request));
             }
             UserEvent::OrchestrationBrowser {
+                generation,
                 view,
                 refresh,
                 result,
             } => {
+                if generation != self.orchestration_generation {
+                    return;
+                }
                 self.orchestration_loading = false;
+                self.orchestration_refresh_in_flight = false;
                 if refresh && (!self.palette_visible || self.orchestration_rows.is_none()) {
                     return;
                 }
+                self.orchestration_view = Some(view.clone());
                 self.orchestration_refresh =
-                    matches!(view, orchestration_browser::View::Run { .. }).then(|| {
-                        (
-                            view,
-                            std::time::Instant::now() + std::time::Duration::from_secs(2),
-                        )
-                    });
+                    matches!(view, orchestration_browser::View::Run { after_seq: 0, .. }).then(
+                        || {
+                            (
+                                view,
+                                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                            )
+                        },
+                    );
                 self.project_catalog = None;
                 self.orchestration_rows = Some(result);
                 self.palette_visible = true;
@@ -11722,6 +11808,7 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
             UserEvent::ProjectCatalog(result) => {
                 self.project_catalog_loading = false;
                 self.orchestration_rows = None;
+                self.orchestration_view = None;
                 self.project_catalog = Some(result);
                 self.palette_visible = true;
                 self.palette_query.clear();

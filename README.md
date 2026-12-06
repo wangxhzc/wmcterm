@@ -752,3 +752,8 @@ evidence for an uncertain attempt. A verified offline attempt can be released
 with `wmcterm run reconcile RUN_UUID REVISION OPERATOR_NOTE` and explicitly
 retried as a new Execution. The original attempt and its audit record remain in
 the daemon history.
+
+The native **Open Project Tasks** view presents task, execution, session and
+run history separately from the command palette. Esc returns to the terminal.
+On a verified isolated Runtime, `wmcterm request allow-once REQUEST_UUID REVISION`
+accepts the current Worktree's existing read access for one turn.

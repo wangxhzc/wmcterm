@@ -72,6 +72,10 @@ fn claim(
     let definition: AgentDefinition = serde_json::from_value(
         serde_json::from_str::<serde_json::Value>(&definition)?["definition"].clone(),
     )?;
+    ensure!(
+        definition.resources.valid(),
+        "invalid frozen Agent resources"
+    );
     let frozen: serde_json::Value = serde_json::from_str(&frozen)?;
     let spec = frozen["spec"]
         .as_str()
@@ -84,7 +88,7 @@ fn claim(
     let run = Uuid::new_v4().to_string();
     tx.execute("INSERT INTO runs (id,node_id,worktree_id,attempt_no,generation,daemon_epoch,state,effective_json,created_ms,deadline_ms)
         VALUES (?1,?2,?3,?4,?4,?5,'claimed',?8,?6,?7)",
-        params![run,node,worktree,generation,epoch,time,time+i64::from(definition.wall_seconds)*1000,json!({"provider":provider}).to_string()])?;
+        params![run,node,worktree,generation,epoch,time,time+i64::from(definition.wall_seconds)*1000,json!({"provider":provider,"resources":definition.resources}).to_string()])?;
     tx.execute(
         "INSERT INTO worktree_claims (worktree_id,claim_id,run_id,owner_kind,epoch,acquired_ms)
         VALUES (?1,?2,?3,'run',?4,?5)",
