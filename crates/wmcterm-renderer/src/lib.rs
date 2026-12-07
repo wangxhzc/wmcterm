@@ -1,6 +1,6 @@
 //! GPU presentation boundary for terminal snapshots.
 
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -70,6 +70,33 @@ struct PreparedBlock {
     top: f32,
     bounds: TextBounds,
     color: Color,
+}
+
+/// Optional sampled phase timings for the physical GPU acceptance driver.
+pub struct FramePhase(&'static str, Option<std::time::Instant>);
+
+impl FramePhase {
+    #[inline]
+    pub fn new(name: &'static str) -> Self {
+        static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *PROFILE.get_or_init(|| {
+            std::env::var_os("WMCTERM_FRAME_PROFILE").as_deref() == Some("1".as_ref())
+        });
+        Self(name, enabled.then(std::time::Instant::now))
+    }
+}
+
+impl Drop for FramePhase {
+    fn drop(&mut self) {
+        if let Some(started) = self.1 {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let elapsed = started.elapsed().as_micros();
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            eprintln!("wmcterm_phase {} {} {}", self.0, stamp.as_micros(), elapsed);
+        }
+    }
 }
 
 pub fn preferred_backends() -> wgpu::Backends {
@@ -194,8 +221,11 @@ pub struct GpuRenderer {
     swash_cache: SwashCache,
     viewport: Viewport,
     atlas: TextAtlas,
+    overlay_atlas: TextAtlas,
     text_renderer: TextRenderer,
     overlay_text_renderer: TextRenderer,
+    base_text_dirty: bool,
+    overlay_text_dirty: bool,
     font_family: String,
     blocks: Vec<PreparedBlock>,
     overlay_blocks: Vec<PreparedBlock>,
@@ -203,6 +233,7 @@ pub struct GpuRenderer {
     scene_rectangles: Option<Vec<RectBlock>>,
     scene_overlay_blocks: Option<Vec<TextBlock>>,
     scene_overlay_rectangles: Option<Vec<RectBlock>>,
+    overlay_layouts: VecDeque<(TextBlock, PreparedBlock)>,
     rect_pipeline: wgpu::RenderPipeline,
     rect_buffer: wgpu::Buffer,
     rect_vertex_count: u32,
@@ -299,8 +330,13 @@ impl GpuRenderer {
         let mut atlas = TextAtlas::new(&device, &queue, &cache, format);
         let text_renderer =
             TextRenderer::new(&mut atlas, &device, MultisampleState::default(), None);
-        let overlay_text_renderer =
-            TextRenderer::new(&mut atlas, &device, MultisampleState::default(), None);
+        let mut overlay_atlas = TextAtlas::new(&device, &queue, &cache, format);
+        let overlay_text_renderer = TextRenderer::new(
+            &mut overlay_atlas,
+            &device,
+            MultisampleState::default(),
+            None,
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("wmcterm rect shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("rect.wgsl").into()),
@@ -351,8 +387,11 @@ impl GpuRenderer {
             swash_cache,
             viewport,
             atlas,
+            overlay_atlas,
             text_renderer,
             overlay_text_renderer,
+            base_text_dirty: true,
+            overlay_text_dirty: true,
             font_family,
             blocks: Vec::new(),
             overlay_blocks: Vec::new(),
@@ -360,6 +399,7 @@ impl GpuRenderer {
             scene_rectangles: None,
             scene_overlay_blocks: None,
             scene_overlay_rectangles: None,
+            overlay_layouts: VecDeque::new(),
             rect_pipeline,
             rect_buffer,
             rect_vertex_count: 0,
@@ -385,6 +425,9 @@ impl GpuRenderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        self.base_text_dirty = true;
+        self.overlay_text_dirty = true;
+        self.overlay_layouts.clear();
         self.scene_rectangles = None;
         self.scene_overlay_rectangles = None;
     }
@@ -413,6 +456,9 @@ impl GpuRenderer {
             self.scene_rectangles = None;
             self.scene_overlay_blocks = None;
             self.scene_overlay_rectangles = None;
+            self.overlay_layouts.clear();
+            self.base_text_dirty = true;
+            self.overlay_text_dirty = true;
         }
     }
 
@@ -454,6 +500,8 @@ impl GpuRenderer {
     }
 
     pub fn set_scene_with_rects(&mut self, blocks: Vec<TextBlock>, rectangles: Vec<RectBlock>) {
+        self.overlay_text_dirty |= !self.overlay_blocks.is_empty();
+        self.overlay_layouts.clear();
         self.overlay_blocks.clear();
         self.overlay_rect_vertex_count = 0;
         self.scene_overlay_blocks = None;
@@ -469,15 +517,18 @@ impl GpuRenderer {
         overlay_rectangles: Vec<RectBlock>,
     ) {
         self.update_scene_blocks(blocks, rectangles);
-        update_prepared_text_blocks(
+        self.overlay_text_dirty |= update_prepared_text_blocks(
             &mut self.font_system,
             &self.font_family,
             self.scale_factor,
             &mut self.scene_overlay_blocks,
             &mut self.overlay_blocks,
             overlay_blocks,
-            true,
+            Some(&mut self.overlay_layouts),
         );
+        if self.overlay_blocks.is_empty() {
+            self.overlay_layouts.clear();
+        }
         if self.scene_overlay_rectangles.as_ref() != Some(&overlay_rectangles) {
             let vertices = rect_vertices(
                 &overlay_rectangles,
@@ -499,14 +550,14 @@ impl GpuRenderer {
     }
 
     fn update_scene_blocks(&mut self, blocks: Vec<TextBlock>, rectangles: Vec<RectBlock>) {
-        update_prepared_text_blocks(
+        self.base_text_dirty |= update_prepared_text_blocks(
             &mut self.font_system,
             &self.font_family,
             self.scale_factor,
             &mut self.scene_blocks,
             &mut self.blocks,
             blocks,
-            false,
+            None,
         );
         if self.scene_rectangles.as_ref() != Some(&rectangles) {
             let vertices = rect_vertices(
@@ -536,41 +587,54 @@ impl GpuRenderer {
                 height: self.config.height,
             },
         );
-        self.text_renderer.prepare(
-            &self.device,
-            &self.queue,
-            &mut self.font_system,
-            &mut self.atlas,
-            &self.viewport,
-            self.blocks.iter().map(|block| TextArea {
-                buffer: &block.buffer,
-                left: block.left,
-                top: block.top,
-                scale: 1.0,
-                bounds: block.bounds,
-                default_color: block.color,
-                custom_glyphs: &[],
-            }),
-            &mut self.swash_cache,
-        )?;
-        self.overlay_text_renderer.prepare(
-            &self.device,
-            &self.queue,
-            &mut self.font_system,
-            &mut self.atlas,
-            &self.viewport,
-            self.overlay_blocks.iter().map(|block| TextArea {
-                buffer: &block.buffer,
-                left: block.left,
-                top: block.top,
-                scale: 1.0,
-                bounds: block.bounds,
-                default_color: block.color,
-                custom_glyphs: &[],
-            }),
-            &mut self.swash_cache,
-        )?;
+        // Each lane owns its atlas, so preparing a newer base cannot evict
+        // textures referenced by cached overlay vertices (or vice versa).
+        if self.base_text_dirty {
+            let _base = FramePhase::new("prepare_base");
+            self.atlas.trim();
+            self.text_renderer.prepare(
+                &self.device,
+                &self.queue,
+                &mut self.font_system,
+                &mut self.atlas,
+                &self.viewport,
+                self.blocks.iter().map(|block| TextArea {
+                    buffer: &block.buffer,
+                    left: block.left,
+                    top: block.top,
+                    scale: 1.0,
+                    bounds: block.bounds,
+                    default_color: block.color,
+                    custom_glyphs: &[],
+                }),
+                &mut self.swash_cache,
+            )?;
+            self.base_text_dirty = false;
+        }
+        if self.overlay_text_dirty {
+            let _overlay = FramePhase::new("prepare_overlay");
+            self.overlay_atlas.trim();
+            self.overlay_text_renderer.prepare(
+                &self.device,
+                &self.queue,
+                &mut self.font_system,
+                &mut self.overlay_atlas,
+                &self.viewport,
+                self.overlay_blocks.iter().map(|block| TextArea {
+                    buffer: &block.buffer,
+                    left: block.left,
+                    top: block.top,
+                    scale: 1.0,
+                    bounds: block.bounds,
+                    default_color: block.color,
+                    custom_glyphs: &[],
+                }),
+                &mut self.swash_cache,
+            )?;
 
+            self.overlay_text_dirty = false;
+        }
+        let acquire = FramePhase::new("surface_acquire");
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
@@ -592,6 +656,8 @@ impl GpuRenderer {
             }
             wgpu::CurrentSurfaceTexture::Validation => anyhow::bail!("wgpu validation error"),
         };
+        drop(acquire);
+        let encode = FramePhase::new("encode_draws");
         let view = frame.texture.create_view(&TextureViewDescriptor::default());
         let mut encoder = self
             .device
@@ -633,13 +699,39 @@ impl GpuRenderer {
                 pass.draw(0..self.overlay_rect_vertex_count, 0..1);
             }
             self.overlay_text_renderer
-                .render(&self.atlas, &self.viewport, &mut pass)?;
+                .render(&self.overlay_atlas, &self.viewport, &mut pass)?;
         }
-        self.queue.submit(Some(encoder.finish()));
+        let commands = encoder.finish();
+        drop(encode);
+        let submit = FramePhase::new("queue_submit");
+        self.queue.submit(Some(commands));
+        drop(submit);
+        let present = FramePhase::new("queue_present");
         self.queue.present(frame);
-        self.atlas.trim();
+        drop(present);
         Ok(())
     }
+}
+
+fn span_attrs<'a>(defaults: &Attrs<'a>, span: &TextSpan) -> Attrs<'a> {
+    defaults
+        .clone()
+        .color(Color::rgba(
+            span.color[0],
+            span.color[1],
+            span.color[2],
+            span.color[3],
+        ))
+        .weight(if span.bold {
+            Weight::BOLD
+        } else {
+            Weight::NORMAL
+        })
+        .style(if span.italic {
+            Style::Italic
+        } else {
+            Style::Normal
+        })
 }
 
 fn prepare_text_block(
@@ -656,7 +748,8 @@ fn prepare_text_block(
     let height = block.height * scale_factor;
     let font_size = block.font_size * scale_factor;
     let line_height = block.line_height * scale_factor;
-    let mut buffer = Buffer::new(&mut *font_system, Metrics::new(font_size, line_height));
+    let construct = FramePhase::new("layout_construct");
+    let mut buffer = Buffer::new_empty(Metrics::new(font_size, line_height));
     buffer.set_size(Some(width.max(1.0)), Some(height.max(1.0)));
     buffer.set_monospace_width(Some(font_size * TERMINAL_CELL_WIDTH_FACTOR));
     let family = if font_family.trim().is_empty() {
@@ -669,32 +762,17 @@ fn prepare_text_block(
         buffer.set_text(&block.text, &default_attrs, Shaping::Advanced, None);
     } else {
         buffer.set_rich_text(
-            block.spans.iter().map(|span| {
-                let attrs = default_attrs
-                    .clone()
-                    .color(Color::rgba(
-                        span.color[0],
-                        span.color[1],
-                        span.color[2],
-                        span.color[3],
-                    ))
-                    .weight(if span.bold {
-                        Weight::BOLD
-                    } else {
-                        Weight::NORMAL
-                    })
-                    .style(if span.italic {
-                        Style::Italic
-                    } else {
-                        Style::Normal
-                    });
-                (span.text.as_str(), attrs)
-            }),
+            block
+                .spans
+                .iter()
+                .map(|span| (span.text.as_str(), span_attrs(&default_attrs, span))),
             &default_attrs,
             Shaping::Advanced,
             None,
         );
     }
+    drop(construct);
+    let reuse = FramePhase::new("layout_reuse");
     if let Some(mut prior) = prior
         && buffer.lines.len() > 1
     {
@@ -710,7 +788,10 @@ fn prepare_text_block(
             }
         }
     }
+    drop(reuse);
+    let shape = FramePhase::new("layout_shape");
     buffer.shape_until_scroll(&mut *font_system, false);
+    drop(shape);
     PreparedBlock {
         buffer,
         left,
@@ -730,6 +811,15 @@ fn prepare_text_block(
     }
 }
 
+fn same_layout(old: &TextBlock, next: &TextBlock) -> bool {
+    old.width == next.width
+        && old.height == next.height
+        && old.font_size == next.font_size
+        && old.line_height == next.line_height
+        && old.text == next.text
+        && old.spans == next.spans
+}
+
 fn update_prepared_text_blocks(
     font_system: &mut FontSystem,
     font_family: &str,
@@ -737,10 +827,10 @@ fn update_prepared_text_blocks(
     previous_blocks: &mut Option<Vec<TextBlock>>,
     prepared_blocks: &mut Vec<PreparedBlock>,
     next_blocks: Vec<TextBlock>,
-    reuse_moved: bool,
-) {
+    mut overlay_layouts: Option<&mut VecDeque<(TextBlock, PreparedBlock)>>,
+) -> bool {
     if previous_blocks.as_ref() == Some(&next_blocks) {
-        return;
+        return false;
     }
 
     let mut previous: Vec<_> = previous_blocks
@@ -758,23 +848,24 @@ fn update_prepared_text_blocks(
             .and_then(Option::as_ref)
             .is_some_and(|(old, _)| old == next);
         let prior = if same_position {
-            Some(index)
-        } else if reuse_moved {
-            // Scrolling moves already shaped rows within the visible overlay.
-            previous.iter().position(|entry| {
-                entry.as_ref().is_some_and(|(old, _)| {
-                    old.width == next.width
-                        && old.height == next.height
-                        && old.font_size == next.font_size
-                        && old.line_height == next.line_height
-                        && old.text == next.text
-                        && old.spans == next.spans
+            previous[index].take()
+        } else if let Some(history) = overlay_layouts.as_deref_mut() {
+            let moved = previous
+                .iter()
+                .position(|entry| {
+                    entry
+                        .as_ref()
+                        .is_some_and(|(old, _)| same_layout(old, next))
                 })
+                .and_then(|index| previous[index].take());
+            moved.or_else(|| {
+                let index = history.iter().position(|(old, _)| same_layout(old, next))?;
+                history.remove(index)
             })
         } else {
             None
         };
-        if let Some((_, mut prepared)) = prior.and_then(|index| previous[index].take()) {
+        if let Some((_, mut prepared)) = prior {
             if !same_position {
                 prepared.left = next.left * scale;
                 prepared.top = next.top * scale;
@@ -791,17 +882,20 @@ fn update_prepared_text_blocks(
         } else {
             // Terminal scrolling keeps most visible lines intact. Reuse their
             // cached layouts when the viewport and shaping metrics match.
-            let prior = previous
-                .get_mut(index)
-                .and_then(Option::take)
-                .filter(|(old, _)| {
-                    !reuse_moved
-                        && old.width == next.width
-                        && old.height == next.height
-                        && old.font_size == next.font_size
-                        && old.line_height == next.line_height
-                })
-                .map(|(_, prepared)| prepared.buffer);
+            let prior = if overlay_layouts.is_none() {
+                previous
+                    .get_mut(index)
+                    .and_then(Option::take)
+                    .filter(|(old, _)| {
+                        old.width == next.width
+                            && old.height == next.height
+                            && old.font_size == next.font_size
+                            && old.line_height == next.line_height
+                    })
+                    .map(|(_, prepared)| prepared.buffer)
+            } else {
+                None
+            };
             next_prepared.push(prepare_text_block(
                 font_system,
                 font_family,
@@ -811,8 +905,25 @@ fn update_prepared_text_blocks(
             ));
         }
     }
+    if let Some(history) = overlay_layouts {
+        // Keep prior normal and selected layouts for a bounded visible set.
+        history.extend(previous.into_iter().flatten().filter(|(block, _)| {
+            block.spans.len() <= 32
+                && block.text.len()
+                    + block
+                        .spans
+                        .iter()
+                        .map(|span| span.text.len())
+                        .sum::<usize>()
+                    <= 4096
+        }));
+        while history.len() > 64 {
+            history.pop_front();
+        }
+    }
     *prepared_blocks = next_prepared;
     *previous_blocks = Some(next_blocks);
+    true
 }
 
 fn rect_vertices(
@@ -958,6 +1069,47 @@ mod tests {
         };
         assert_eq!(positioned(&reused), positioned(&cold));
         assert_eq!(positioned(&reused).len(), 3);
+    }
+
+    #[test]
+    fn overlay_reuses_alternating_layouts_at_new_positions() {
+        let normal = TextBlock {
+            text: "unchanged row".into(),
+            spans: Vec::new(),
+            left: 12.0,
+            top: 24.0,
+            width: 250.0,
+            height: 24.0,
+            color: [255; 4],
+            font_size: 14.0,
+            line_height: 18.0,
+        };
+        let mut selected = normal.clone();
+        selected.spans.push(TextSpan {
+            text: normal.text.clone(),
+            color: normal.color,
+            bold: true,
+            italic: false,
+        });
+        let mut moved = normal.clone();
+        moved.top = 48.0;
+        let mut fonts = FontSystem::new();
+        let (mut previous, mut prepared, mut history) = (None, Vec::new(), VecDeque::new());
+        for block in [normal.clone(), selected.clone(), moved] {
+            assert!(update_prepared_text_blocks(
+                &mut fonts,
+                "monospace",
+                1.0,
+                &mut previous,
+                &mut prepared,
+                vec![block],
+                Some(&mut history)
+            ));
+        }
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].0, selected);
+        assert_eq!(prepared[0].top, 48.0);
+        assert_eq!(prepared[0].buffer.lines[0].text(), normal.text);
     }
 
     #[test]

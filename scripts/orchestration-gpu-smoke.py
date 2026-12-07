@@ -127,6 +127,8 @@ def window(binary, root, base_env, label, position):
     folder.mkdir()
     env = dict(base_env, WGPU_BACKEND="vulkan",
                WMCTERM_UI_LANGUAGE="en", WMCTERM_FRAME_METRICS="1", SHELL="/bin/bash")
+    if os.environ.get("WMCTERM_FRAME_PROFILE") == "1":
+        env["WMCTERM_FRAME_PROFILE"] = "1"
     for variable in ("XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
         path = folder / variable
         path.mkdir(mode=0o700)
@@ -171,14 +173,18 @@ def task_view(gui, title):
     key(gui[2], "mousemove", "--window", gui[3], "450", "20")
     key(gui[2], "click", "1")
     time.sleep(0.3)
-    for label in ("orchestration.tasks", "repo", title):
+    for label, view in (("orchestration.tasks", "Project tasks"),
+                        ("repo", "Tasks"), (title, "Task and execution")):
         choose(gui, label)
+        verify_view(gui, view)
 
 
 def file_view(gui, shot, file):
     task_view(gui, "Runtime fixture")
-    for label in ("Diff snapshots", shot[:8], file):
+    for label, view in (("Diff snapshots", "Diff snapshots"),
+                        (shot[:8], "Changed files"), (file, "File diff")):
         choose(gui, label)
+        verify_view(gui, view)
 
 
 def verify_view(gui, *labels):
@@ -224,19 +230,33 @@ def measure(name, primary, windows, stimulus, seconds=5):
     cpu = sum(record[1] - before[pid][1] for pid, record in after.items())
     samples = []
     render = []
+    phases = {}
     for row in primary[1].read_text().splitlines():
         if row.startswith("wmcterm_frame "):
             parts = row.split()
             if len(parts) == 4 and first <= int(parts[1]) <= last:
                 samples.append(float(parts[2]) / 1000)
                 render.append(float(parts[3]) / 1000)
+        elif row.startswith("wmcterm_phase "):
+            _, phase, stamp, duration = row.split()
+            if first <= int(stamp) <= last:
+                phases.setdefault(phase, []).append(int(duration) / 1000)
     assert len(samples) >= (8 if name == "idle_terminal" else 12), (name, len(samples), primary[1].read_text()[-1000:])
     record = {"scenario": name, "seconds": round(elapsed, 3), "frames": len(samples),
               "p50_ms": percentile(samples, 0.5), "p95_ms": percentile(samples, 0.95),
               "p99_ms": percentile(samples, 0.99), "paint_p95_ms": percentile(render, 0.95), "cpu_one_core_pct": round(cpu * 100 / elapsed, 1),
               "gpu_engine_pct": round(gpu / elapsed / 1e7, 2) if gpu_clients else None,
               "peak_rss_mib": round(peak / 1024, 1), "windows": len(windows), "driver_actions": actions}
-    print(json.dumps(record), flush=True)
+    record["frame_work_us"] = [round(value * 1000) for value in samples]
+    record["frame_render_us"] = [round(value * 1000) for value in render]
+    if phases:
+        record["profile"] = {phase: {"count": len(samples_ms),
+                                     "total_ms": round(sum(samples_ms), 3),
+                                     "p95_ms": percentile(samples_ms, 0.95)}
+                             for phase, samples_ms in phases.items()}
+        record["profile"]["frame_work"] = {"total_ms": round(sum(samples), 3)}
+    print(json.dumps({key: value for key, value in record.items() if key not in
+                      ("frame_work_us", "frame_render_us")}), flush=True)
     return record
 
 
@@ -334,7 +354,7 @@ for index in range(21600):
         with sqlite3.connect(f"file:{root / 'data' / 'state.db'}?mode=ro", uri=True) as db:
             persisted = db.execute("SELECT count(*) FROM events WHERE object_id=? AND kind='run.output'",
                                    (run["id"],)).fetchone()[0]
-        assert final_run["state"] == "completed" and persisted >= 300
+        assert final_run["state"] == "completed" and persisted == server.graphics_deltas == 1500
         initial = cli("run", "transcript", run["id"])["items"]
         latest = rpc(root, "run.transcript", {"run_id": run["id"], "after_seq": 0, "tail": True})["items"]
         assert len(latest) == 25 and initial[-1]["seq"] < latest[0]["seq"]

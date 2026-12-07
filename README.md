@@ -840,7 +840,10 @@ described in the acceptance record. This runs against a local SSE fixture.
 The physical GPU acceptance uses `--gpu-report /tmp/wmcterm-p3-gpu.json`.
 It starts a headless Mutter virtual monitor and a private Xwayland server.
 The Release app must select a physical Vulkan adapter. The report includes
-frame percentiles, resource counters and the original +20% p95 check. The
-current measurement is recorded alongside the acceptance matrix.
+frame percentiles, resource counters and the original +20% p95 check. Run the
+same workload in three independent units for comparisons. Set
+`WMCTERM_FRAME_PROFILE=1` on a separate verification unit to collect phase
+timings. The acceptance record compares normal runs with the fixed 2.496 ms
+limit and keeps diagnostic runs separately.
 The Run panel follows the latest 25 transcript entries and provides a separate
 history view. See the [P3 acceptance record](docs/agent-orchestration-tasks.md#p3-diff-与代码审查).

@@ -63,7 +63,9 @@ use wmcterm_ipc::{
     CompleteOutcome, PendingAgentRequests, Request, Response, UnixServer, default_socket_path,
 };
 use wmcterm_pty::CommandSpec;
-use wmcterm_renderer::{GpuRenderer, RectBlock, TextBlock, TextSpan, default_window_attributes};
+use wmcterm_renderer::{
+    FramePhase, GpuRenderer, RectBlock, TextBlock, TextSpan, default_window_attributes,
+};
 use wmcterm_session::{
     AgentResumeInfo, ManagedCodexResume, SESSION_VERSION, Session, TerminalResume, WindowState,
     load as load_session, save as save_session, state_path,
@@ -1860,6 +1862,7 @@ impl WmctermApplication {
     }
 
     fn drain_terminal_events(&mut self, _event_loop: &ActiveEventLoop) {
+        let _dispatch = FramePhase::new("pty_dispatch");
         self.wake_pending.store(false, Ordering::Release);
         let active_terminal = self.active_terminal_id();
         let visible_terminals: HashSet<_> = self
@@ -3117,7 +3120,9 @@ impl WmctermApplication {
                 Ok(rows) => rows
                     .iter()
                     .enumerate()
-                    .filter(|(_, row)| row.title.to_lowercase().contains(&query))
+                    .filter(|(_, row)| {
+                        query.is_empty() || row.title.to_lowercase().contains(&query)
+                    })
                     .map(|(index, row)| (format!("orchestration.row:{index}"), row.title.clone()))
                     .collect(),
                 Err(error) => vec![(String::new(), error.clone())],
@@ -3279,6 +3284,7 @@ impl WmctermApplication {
         let proxy = self.proxy.clone();
         let language = self.language;
         thread::spawn(move || {
+            let _worker = FramePhase::new("rpc_worker");
             let action = match command {
                 Some((method, params)) => wmcterm_orchestration::call(method, params).map(|_| ()),
                 None => Ok(()),
@@ -8812,6 +8818,7 @@ impl WmctermApplication {
                 line_height: 20.0,
             });
         }
+        let panes = FramePhase::new("scene_panes");
         for (pane_id, rect) in self.pane_rects() {
             let active = workspace.is_some_and(|w| w.active_pane == pane_id);
             let surface = self
@@ -9489,6 +9496,7 @@ impl WmctermApplication {
                 });
             }
         }
+        drop(panes);
         if let Some(workspace) = workspace
             && !self
                 .state
@@ -9983,11 +9991,31 @@ impl WmctermApplication {
             }
         }
         if self.palette_visible {
-            let registry = ActionRegistry::default();
-            let actions = self.palette_actions(&registry);
+            let _palette = FramePhase::new("scene_palette");
             let capacity = self.palette_capacity();
-            let visible = ui::scrolled_range(actions.len(), self.palette_scroll, capacity);
-            let panel = self.command_palette_panel(actions.len());
+            let all_actions;
+            let rows = self
+                .orchestration_rows
+                .as_ref()
+                .and_then(|rows| rows.as_ref().ok())
+                .filter(|_| self.palette_query.text().is_empty());
+            let (count, visible, actions): (_, _, Vec<(&str, &str)>) = if let Some(rows) = rows {
+                let visible = ui::scrolled_range(rows.len(), self.palette_scroll, capacity);
+                let items = rows[visible.clone()]
+                    .iter()
+                    .map(|row| ("", row.title.as_str()))
+                    .collect();
+                (rows.len(), visible, items)
+            } else {
+                all_actions = self.palette_actions(&ActionRegistry::default());
+                let visible = ui::scrolled_range(all_actions.len(), self.palette_scroll, capacity);
+                let items = all_actions[visible.clone()]
+                    .iter()
+                    .map(|(id, title)| (id.as_str(), title.as_str()))
+                    .collect();
+                (all_actions.len(), visible, items)
+            };
+            let panel = self.command_palette_panel(count);
             if self.orchestration_rows.is_some()
                 && let Some(view) = &self.orchestration_view
             {
@@ -10043,7 +10071,7 @@ impl WmctermApplication {
             });
             let palette_rows = ui::palette_rows(panel, visible.len());
             if let Some((track, thumb)) =
-                ui::list_scrollbar(panel, actions.len(), visible.len(), self.palette_scroll)
+                ui::list_scrollbar(panel, count, visible.len(), self.palette_scroll)
             {
                 overlay_rectangles.push(RectBlock {
                     left: track.x,
@@ -10082,10 +10110,12 @@ impl WmctermApplication {
                     color: theme_blue,
                 });
             }
-            for (index, action) in actions[visible.clone()].iter().enumerate() {
+            for (index, action) in actions.iter().enumerate() {
                 let absolute = visible.start + index;
                 let selected = absolute == highlighted;
-                let shortcut = self.shortcut_for_action(&action.0);
+                let shortcut = (!action.0.is_empty())
+                    .then(|| self.shortcut_for_action(action.0))
+                    .flatten();
                 let shortcut_width = shortcut
                     .as_deref()
                     .map_or(0.0, |label| ui::display_width(label) as f32 * 13.0 * 0.6);
@@ -10098,7 +10128,7 @@ impl WmctermApplication {
                             italic: false,
                         },
                         TextSpan {
-                            text: action.1.clone(),
+                            text: action.1.to_owned(),
                             color: theme_text,
                             bold: true,
                             italic: false,
@@ -11042,6 +11072,7 @@ impl WmctermApplication {
         }
         self.update_ime_cursor_area();
         if let Some(renderer) = &mut self.renderer {
+            let _layout = FramePhase::new("scene_layout_upload");
             renderer.set_scene_with_overlays(
                 blocks,
                 rectangles,
