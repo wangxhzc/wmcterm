@@ -277,3 +277,16 @@ P2-06、P2-10 继续补齐本地截止时间与 Token 观测。认领后的启�
 | 真实在线账号和模型 | 专用 `CODEX_HOME` 下的官方 `codex login`，在线 launcher 前置等待 | OAuth 等待超时，专用凭据文件和一次性执行标记均未生成。在线 Task、Turn 和模型请求均为 0 |
 
 P2 在线端到端验收和生产准入待完成。持久 CPU 委托需在用户管理器下一次启动后复验。当次临时委托已回收，生产派发保持关闭。
+
+### 2026-12-07 专用账户单次在线执行
+
+基线 `880df5b`。用户完成官方浏览器授权，正式 Runner 通过专用账户的 ChatGPT 身份检查。使用 `scripts/orchestration-online-trial.py` 在普通用户临时单元 `wmcterm-verify-user-runtime-1796610757.service` 执行。启动前修正了 `systemd-run` 的环境变量传递和临时目录前缀。两个原启动尝试均在创建 Task 前退出。
+
+| 项目 | 实际结果 |
+| --- | --- |
+| Task / Execution / Run / Turn | 各 1 个，未创建第二次执行 |
+| 在线结果 | `failed`，`provider_turn_failed`。Codex 原生历史显示 ChatGPT 账户路径不支持配置的 `gpt-5.5` |
+| 用量、工具和 Worktree | 无 `turn_usage` 记录。预期的文件和工具隔离结果均未生成 |
+| Runner 清理 | 退出证据记录 `scope_empty=true`，cgroup 路径已删除，`worktree_claims` 为 0，CPU 临时委托恢复为 `memory pids` |
+
+本轮通过专用身份认证及在线错误后的进程和租约清理。在线生成、工具写入、在线态隔离和 P2 完整验收仍待通过。生产派发保持关闭。
