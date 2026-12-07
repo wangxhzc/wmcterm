@@ -13,7 +13,7 @@ import tempfile
 from contextlib import contextmanager
 import threading
 import time
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 def prepare_unit(unit):
@@ -108,6 +108,37 @@ def gui_create(args, root, env, cli, project):
     print("PASS: native GUI created a draft; daemon retained it across GUI restart")
 
 
+class BudgetPreflight(ThreadingHTTPServer):
+    """Local and intentionally non-forwarding. Never use a live account here."""
+
+    def __init__(self):
+        self.requests = 0
+        self.wire = None
+        super().__init__(("127.0.0.1", 0), self.Handler)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.server.requests += 1
+            # Reject every request, including retries. Capture shape only.
+            size = int(self.headers.get("Content-Length", "0"))
+            if self.server.requests == 1 and 0 < size <= 128 * 1024:
+                body = json.loads(self.rfile.read(size))
+                self.server.wire = {
+                    "forwarded": 0,
+                    "request_bytes": size,
+                    "has_max_output_tokens": "max_output_tokens" in body,
+                    "has_max_input_tokens": "max_input_tokens" in body,
+                    "has_max_completion_tokens": "max_completion_tokens" in body,
+                }
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":{"type":"invalid_request_error","message":"local budget preflight did not forward"}}')
+
+        def log_message(self, *_args):
+            pass
+
+
 def exercise(args, root, scope, server):
     data, repo, home = (root / name for name in ("data", "repo", "synthetic-home"))
     for path in (data, repo, home):
@@ -136,7 +167,8 @@ def exercise(args, root, scope, server):
             wait_for(lambda: (data / "daemon.sock").is_socket(), 5)
             project = cli("project", "register", repo)
             tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
-            other = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
+            other = None if args.budget_preflight else cli(
+                "worktree", "create", project["id"], project["revision"])["worktree_id"]
             work = data / "worktrees" / tree
             profile = root / "profile.json"
             profile.write_text(json.dumps({"key": "fixture", "name": "Fixture", "definition": {
@@ -146,7 +178,7 @@ def exercise(args, root, scope, server):
                 "resources": {"cpu_millicores": 400, "memory_mib": 448, "pids": 96},
             }}))
             agent = cli("agent-definition", "publish", project["id"], 0, profile)
-            if server:
+            if server and not args.budget_preflight:
                 paths = {"database": str(data / "state.db"), "credential": str(secret),
                          "sibling": str(data / "worktrees" / other / "sample"),
                          "common": str(repo / ".git/config")}
@@ -211,6 +243,24 @@ print("WMCTERM_PROBE=" + json.dumps(report))
             def terminal():
                 task_state = cli("task", "get", task["id"])["state"]
                 return task_state if task_state in ("succeeded", "failed", "blocked", "cancelled") else None
+
+            if args.budget_preflight:
+                state = wait_for(terminal)
+                assert state in ("failed", "blocked"), state
+                assert server.requests == 1 and server.wire, (server.requests, server.wire)
+                with sqlite3.connect(data / "state.db") as db:
+                    counts = [db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
+                              for table in ("tasks", "executions", "runs", "turns")]
+                    assert counts == [1, 1, 1, 1], counts
+                    stored = db.execute("SELECT process_json FROM runs").fetchone()[0]
+                    evidence = json.loads(stored)
+                    assert evidence["exit"]["scope_empty"]
+                assert not (work / "runner-output").exists()
+                cli("service", "stop")
+                assert proc.wait(timeout=6) == 0
+                capabilities = {**server.wire, "observed_requests": server.requests, "status": state}
+                print("ONLINE_BUDGET_PREFLIGHT_BLOCKED " + json.dumps(capabilities), flush=True)
+                return
 
             assert (state := wait_for(terminal)) == "succeeded", state
             with sqlite3.connect(data / "state.db") as db:
@@ -435,6 +485,11 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 cli("run", "finish", run["id"], run["session_id"], run["revision"])
                 wait_for(lambda: cli("task", "get", conversation["id"])["state"] == "succeeded")
                 print("PASS: real Codex continued in one Session and finished through daemon RPC")
+                turns = cli("turn", "list", run["session_id"])["items"]
+                attached = cli("session", "get", run["session_id"])
+                assert len(turns) == 2 and all(turn["usage"]["total_tokens"] == 5 for turn in turns), turns
+                assert attached["thread_total_tokens"] == 10, attached
+                print("PASS: actual Codex cumulative usage accounts two Turns without double counting")
 
                 def active_model_task(tree_id, title):
                     server.waiting = threading.Event()
@@ -459,6 +514,29 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 wait_for(lambda: cli("task", "get", cancelled["id"])["state"] == "cancelled")
                 server.release.set()
                 print("PASS: active real Codex task cancellation persists and settles")
+                deadline_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
+                deadline_profile = root / "deadline-profile.json"
+                deadline_def = json.loads(profile.read_text())
+                deadline_def["key"] = "deadline-case"
+                deadline_def["definition"].update(max_turns=1, wall_seconds=5, approval_seconds=2)
+                deadline_profile.write_text(json.dumps(deadline_def))
+                short_deadline = cli("agent-definition", "publish", project["id"], 0, deadline_profile)
+
+                server.waiting = threading.Event()
+                server.release = threading.Event()
+                stalled = cli("task", "create", project["id"], deadline_tree, "Run deadline", "wait for fixture interrupt")
+                queued = cli("task", "enqueue", stalled["id"], stalled["revision"], short_deadline["id"])
+                assert server.waiting.wait(5), "Codex did not start before the Run deadline"
+                wait_for(lambda: cli("task", "get", stalled["id"])["state"] == "blocked", timeout=9)
+                server.release.set()
+                expired_run = cli("run", "list", queued["node_id"])["items"][0]
+                assert expired_run["reason_code"] == "run_deadline_elapsed"
+                assert expired_run["deadline_ms"] - expired_run["created_ms"] == 5000
+                with sqlite3.connect(data / "state.db") as db:
+                    raw = db.execute("SELECT process_json FROM runs WHERE id=?", (expired_run["id"],)).fetchone()[0]
+                    proof = json.loads(raw)
+                    assert proof["exit"]["scope_empty"] and not Path(proof["scope"]).exists()
+                print("PASS: real stalled Codex honors the Run deadline and clears the cgroup")
                 failed_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
                 failed, queued = active_model_task(failed_tree, "App Server exit")
                 with sqlite3.connect(data / "state.db") as db:
@@ -602,12 +680,25 @@ def main():
     parser.add_argument("--codex")
     parser.add_argument("--unit")
     parser.add_argument("--gui", action="store_true")
+    parser.add_argument("--budget-preflight", action="store_true")
     args = parser.parse_args()
+    if args.budget_preflight and (not args.codex or not args.unit or args.gui):
+        parser.error("--budget-preflight requires --codex and --unit, without --gui")
     args.cli = str(Path(args.cli).resolve(strict=True))
     args.fixture = str(Path(args.fixture).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="wmcterm-runtime-", dir="/tmp") as temp:
         if args.codex:
             scope = prepare_unit(args.unit)
+            if args.budget_preflight:
+                with BudgetPreflight() as server:
+                    thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    thread.start()
+                    try:
+                        exercise(args, Path(temp), scope, server)
+                    finally:
+                        server.shutdown()
+                        thread.join()
+                raise SystemExit(2)
             spec = importlib.util.spec_from_file_location("codex_fixture",
                                                            Path(__file__).with_name("orchestration-codex-host-smoke.py"))
             fixture = importlib.util.module_from_spec(spec)

@@ -11,6 +11,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex, mpsc::Receiver},
     thread,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 use wmcterm_orchestration::provider::AgentDefinition;
@@ -27,6 +28,7 @@ pub(super) struct Claim {
     pub worktree: String,
     pub epoch: String,
     pub generation: i64,
+    pub deadline: Instant,
 }
 
 fn claim(
@@ -36,6 +38,7 @@ fn claim(
     last_project: &str,
     provider: &str,
 ) -> Result<Option<Claim>> {
+    let admitted = Instant::now();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let row = tx.query_row(
         "SELECT t.id,t.project_id,e.id,n.id,n.worktree_id,a.definition_json,w.path,e.frozen_json
@@ -116,6 +119,7 @@ fn claim(
         &json!({"generation":generation}),
     )?;
     tx.commit()?;
+    let deadline = admitted + Duration::from_secs(u64::from(definition.wall_seconds));
     Ok(Some(Claim {
         definition,
         path: PathBuf::from(std::ffi::OsString::from_vec(raw_path)),
@@ -128,6 +132,7 @@ fn claim(
         worktree,
         epoch: epoch.into(),
         generation,
+        deadline,
     }))
 }
 

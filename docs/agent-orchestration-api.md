@@ -139,3 +139,7 @@ Linux 的 `wmctermd` 在私有数据目录下使用 `daemon.sock` 和 `SO_PEERCR
 Agent Definition 可指定 `resources = {cpu_millicores, memory_mib, pids}` 对应 JSON 对象。旧定义缺省为 500 mCPU、512 MiB 和 128 个进程。发布时校验范围为 50–1000 mCPU、128–1024 MiB、16–128 个进程。认领事务将不可变配额写入 Run，有真实进程的 Runtime 在 exec 前设置对应 cgroup 文件，并保存内核读回值。常规 `check-host` 为只读，`check-host --exercise` 在单进程、当前 UID 拥有的专用瞬时服务中实际建立父/子 cgroup、核对配额及回收受管进程。
 
 后台权限请求可由客户端通过 `request.list` 读取可用动作。固定 Codex 0.174.0 的受信 launcher profile 支持 `request.reply` 的 `decision=allow_once`，并仅对原连接中请求读取已绑定 `/workspace` 的单轮通知开放。CLI 入口为 `wmcterm request allow-once REQUEST_UUID REVISION`。客户端提交 UUID、修订号和幂等键，适配器回复时重新校验 provider 请求。命令、写入、联网、会话持久授权以及其它路径均保留拒绝动作。
+
+`run.get/list` 返回 `deadline_ms`。Runner 从认领时开始计算单调时限，启动、握手和多轮执行使用同一时限。Turn 已经发出时到期会停止进程并保留 uncertain 证据和写租约。该时限管理本地进程，与云端请求及 Token 预算分开。
+
+`session.get.thread_total_tokens` 与 `turn.get/list.thread_total_tokens` 返回 Codex 线程累计值。Turn 的 `usage` 返回相邻持久通知的差量，重复或倒退通知不增加用量。缺少前一轮数据时仍显示已报告的线程累计值，该轮差量为未知。统计发生在模型响应后。

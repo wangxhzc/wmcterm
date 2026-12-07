@@ -113,6 +113,9 @@ impl Supervisor<'_> {
         if self.cancelled()? {
             return Ok(Outcome::Cancelled);
         }
+        if Instant::now() >= self.claim.deadline {
+            return Ok(Outcome::Failed("run_deadline_elapsed"));
+        }
         if self.claim.prompt.len() > 64 * 1024 {
             return Ok(Outcome::Failed("prompt_too_large"));
         }
@@ -154,6 +157,9 @@ impl Supervisor<'_> {
                 params![session,self.claim.run,self.claim.definition.provider,self.claim.epoch,now()])?;
             Ok((launch,session))
         })?;
+        if Instant::now() >= self.claim.deadline {
+            return Ok(Outcome::Failed("run_deadline_elapsed"));
+        }
         let mut endpoint = Endpoint::launch(dispatch, self.claim)?;
         let evidence = endpoint.evidence()?;
         self.transaction(|tx| {
@@ -187,6 +193,7 @@ impl Supervisor<'_> {
         operation: Operation,
         deadline: Instant,
     ) -> Result<Option<Value>> {
+        ensure!(Instant::now() < deadline, "provider startup timed out");
         let id = connection.send(operation)?;
         while Instant::now() < deadline {
             if self.cancelled()? {
@@ -219,8 +226,7 @@ impl Supervisor<'_> {
     }
 
     fn drive(&mut self, session: &str, connection: &mut dyn ProviderConnection) -> Result<Outcome> {
-        let deadline =
-            Instant::now() + Duration::from_secs(u64::from(self.claim.definition.wall_seconds));
+        let deadline = self.claim.deadline;
         let startup = deadline.min(Instant::now() + Duration::from_secs(15));
         if self
             .reply(connection, Operation::Initialize, startup)?
@@ -313,6 +319,9 @@ impl Supervisor<'_> {
         deadline: Instant,
         (prompt, followup): (&str, Option<String>),
     ) -> Result<Outcome> {
+        if Instant::now() >= deadline {
+            return Ok(Outcome::Failed("run_deadline_elapsed"));
+        }
         let turn = Uuid::new_v4().to_string();
         let intent = self.transaction(|tx| {
             let digest = store::digest(prompt.as_bytes());
@@ -332,6 +341,9 @@ impl Supervisor<'_> {
             )?;
             Ok(intent)
         })?;
+        if Instant::now() >= deadline {
+            return Ok(Outcome::Failed("run_deadline_elapsed"));
+        }
         self.turn_dispatched = true;
         let id = connection.send(Operation::TurnStart {
             thread: thread.into(),
@@ -345,7 +357,10 @@ impl Supervisor<'_> {
         let mut tool_items = std::collections::HashSet::new();
         loop {
             let time = Instant::now();
-            if cancel_deadline.is_some_and(|end| time >= end) || time >= deadline {
+            if time >= deadline {
+                return Ok(Outcome::Uncertain("run_deadline_elapsed"));
+            }
+            if cancel_deadline.is_some_and(|end| time >= end) {
                 return Ok(Outcome::Uncertain("turn_stop_unconfirmed"));
             }
             if cancel_deadline.is_none() {
@@ -532,6 +547,8 @@ fn prefix_boundary(text: &str, limit: usize) -> usize {
 }
 
 fn usage_update(tx: &Transaction<'_>, turn: &str, usage: &Value) -> Result<()> {
+    // Codex reports thread cumulative counters here. Store that high-water
+    // mark verbatim. The read projection derives a per-turn delta.
     let total = &usage["total"];
     let get = |key: &str| total[key].as_i64().filter(|value| *value >= 0);
     let Some(sum) = get("totalTokens") else {
@@ -725,11 +742,27 @@ pub(super) fn transcript(db: &Connection, p: &Value) -> Result<Value> {
 
 pub(super) fn query(db: &Connection, method: &str, p: &Value) -> Result<Value> {
     let (sql, id, many) = match method {
-        "run.get" => (RUN_QUERY.to_owned() + " WHERE id=?1",uuid(p,"run_id")?,false),
-        "run.list" => (RUN_QUERY.to_owned() + " WHERE node_id=?1 ORDER BY attempt_no DESC LIMIT 50",uuid(p,"node_id")?,true),
-        "session.get" => ("SELECT json_object('id',id,'run_id',run_id,'provider',provider_key,'provider_thread_id',provider_thread_id,'state',state) FROM sessions WHERE id=?1".into(),uuid(p,"session_id")?,false),
-        "turn.get" => (TURN_QUERY.to_owned()+" WHERE id=?1",uuid(p,"turn_id")?,false),
-        "turn.list" => (TURN_QUERY.to_owned()+" WHERE session_id=?1 ORDER BY created_ms DESC LIMIT 50",uuid(p,"session_id")?,true),
+        "run.get" => (
+            RUN_QUERY.to_owned() + " WHERE id=?1",
+            uuid(p, "run_id")?,
+            false,
+        ),
+        "run.list" => (
+            RUN_QUERY.to_owned() + " WHERE node_id=?1 ORDER BY attempt_no DESC LIMIT 50",
+            uuid(p, "node_id")?,
+            true,
+        ),
+        "session.get" => (SESSION_QUERY.to_owned(), uuid(p, "session_id")?, false),
+        "turn.get" => (
+            TURN_QUERY.to_owned() + " WHERE turns.id=?1",
+            uuid(p, "turn_id")?,
+            false,
+        ),
+        "turn.list" => (
+            TURN_QUERY.to_owned() + " WHERE turns.session_id=?1 ORDER BY turns.rowid DESC LIMIT 50",
+            uuid(p, "session_id")?,
+            true,
+        ),
         _ => bail!("method_not_found"),
     };
     if many {
@@ -746,16 +779,81 @@ pub(super) fn query(db: &Connection, method: &str, p: &Value) -> Result<Value> {
 }
 
 const RUN_QUERY: &str = "SELECT json_object('id',id,'node_id',node_id,'worktree_id',worktree_id,'state',state,
-    'reason_code',reason_code,'generation',generation,'revision',revision,'created_ms',created_ms,'finished_ms',finished_ms,
+    'reason_code',reason_code,'generation',generation,'revision',revision,'created_ms',created_ms,'finished_ms',finished_ms,'deadline_ms',deadline_ms,
     'session_id',(SELECT id FROM sessions WHERE run_id=runs.id AND parent_id IS NULL),
     'resources',json((SELECT json_object('cpu_usec',cpu_usec,'cgroup_memory_peak',json_extract(runs.process_json,'$.exit.resources.cgroup_memory_peak'),
         'pids_peak',peak_processes,'wall_ms',wall_ms,'quality',quality) FROM run_usage WHERE run_id=runs.id))) FROM runs";
-const TURN_QUERY: &str =
-    "SELECT json_object('id',id,'session_id',session_id,'provider_turn_id',provider_turn_id,
-    'state',state,'created_ms',created_ms,'finished_ms',finished_ms,
-    'usage',json((SELECT json_object('input_tokens',input_tokens,'output_tokens',output_tokens,
-        'cached_input_tokens',cached_input_tokens,'reasoning_tokens',reasoning_tokens,
-        'total_tokens',total_tokens,'quality',quality) FROM turn_usage WHERE turn_id=turns.id))) FROM turns";
+const SESSION_QUERY: &str = "SELECT json_object('id',id,'run_id',run_id,'provider',provider_key,
+    'provider_thread_id',provider_thread_id,'state',state,'thread_total_tokens',
+    (SELECT MAX(u.total_tokens) FROM turn_usage u JOIN turns t ON t.id=u.turn_id WHERE t.session_id=sessions.id))
+    FROM sessions WHERE id=?1";
+
+const TURN_QUERY: &str = "
+    SELECT json_object('id',turns.id,'session_id',turns.session_id,'provider_turn_id',turns.provider_turn_id,
+      'state',turns.state,'created_ms',turns.created_ms,'finished_ms',turns.finished_ms,
+      'thread_total_tokens',u.total_tokens,
+      'usage',json(CASE WHEN u.turn_id IS NULL OR (prior.id IS NOT NULL AND previous.turn_id IS NULL) OR
+                                 u.total_tokens < previous.total_tokens THEN NULL
+         ELSE json_object(
+         'input_tokens',CASE WHEN prior.id IS NULL THEN u.input_tokens WHEN u.input_tokens>=previous.input_tokens THEN u.input_tokens-previous.input_tokens END,
+         'output_tokens',CASE WHEN prior.id IS NULL THEN u.output_tokens WHEN u.output_tokens>=previous.output_tokens THEN u.output_tokens-previous.output_tokens END,
+         'cached_input_tokens',CASE WHEN prior.id IS NULL THEN u.cached_input_tokens WHEN u.cached_input_tokens>=previous.cached_input_tokens THEN u.cached_input_tokens-previous.cached_input_tokens END,
+         'reasoning_tokens',CASE WHEN prior.id IS NULL THEN u.reasoning_tokens WHEN u.reasoning_tokens>=previous.reasoning_tokens THEN u.reasoning_tokens-previous.reasoning_tokens END,
+         'total_tokens',u.total_tokens-COALESCE(previous.total_tokens,0),
+         'quality',CASE WHEN previous.quality IS NULL OR previous.quality=u.quality THEN u.quality ELSE 'estimated' END) END))
+    FROM turns
+    LEFT JOIN turn_usage u ON u.turn_id=turns.id
+    LEFT JOIN turns prior ON prior.id=(SELECT earlier.id FROM turns earlier
+      WHERE earlier.session_id=turns.session_id AND earlier.rowid<turns.rowid ORDER BY earlier.rowid DESC LIMIT 1)
+    LEFT JOIN turn_usage previous ON previous.turn_id=prior.id";
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn cumulative_usage_projects_each_turn_without_double_counting_or_guessing() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE turns(id TEXT PRIMARY KEY,session_id TEXT,provider_turn_id TEXT,state TEXT,created_ms INT,finished_ms INT);
+            CREATE TABLE turn_usage(turn_id TEXT PRIMARY KEY,input_tokens INT,cached_input_tokens INT,output_tokens INT,reasoning_tokens INT,
+                total_tokens INT,quality TEXT,updated_ms INT);
+            INSERT INTO turns VALUES ('a','thread',NULL,'completed',10,10),('b','thread',NULL,'completed',9,10),
+                ('c','thread',NULL,'completed',10,10),('d','thread',NULL,'completed',10,10);
+        ")?;
+        let tx = db.transaction()?;
+        for (turn, input, output) in [
+            ("a", 12, 8),
+            ("b", 28, 12),
+            ("b", 14, 10),
+            ("b", 28, 12),
+            ("d", 50, 20),
+        ] {
+            usage_update(
+                &tx,
+                turn,
+                &json!({"total":{"inputTokens":input,"outputTokens":output,"totalTokens":input+output}}),
+            )?;
+        }
+        tx.commit()?;
+        let read = |id: &str| -> Result<Value> {
+            let raw: String =
+                db.query_row(&format!("{TURN_QUERY} WHERE turns.id=?1"), [id], |r| {
+                    r.get(0)
+                })?;
+            Ok(serde_json::from_str(&raw)?)
+        };
+        assert_eq!(read("a")?["usage"]["total_tokens"], 20);
+        let b = read("b")?;
+        assert_eq!(b["thread_total_tokens"], 40);
+        assert_eq!(b["usage"]["total_tokens"], 20);
+        assert_eq!(b["usage"]["input_tokens"], 16);
+        assert_eq!(b["usage"]["output_tokens"], 4);
+        let d = read("d")?;
+        assert_eq!(d["thread_total_tokens"], 70);
+        assert!(d["usage"].is_null());
+        Ok(())
+    }
+}
 
 #[cfg(feature = "runtime-fixture")]
 pub use fixture::FixtureHost;

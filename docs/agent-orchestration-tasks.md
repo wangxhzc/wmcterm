@@ -250,3 +250,13 @@ P1 收口已提交为 `f641edeb0dc608648c3c95843dd5a51de466c9db`（本地），�
 - 生产账户和模型转发尚未达到启用条件。当前范围包含离线真实 Codex 和 Fake 的正式 Runtime，生产派发保持关闭，未进入 P3。
 
 最终用户级临时单元 `wmcterm-verify-user-runtime-1796566623.service` 返回成功。真实 Codex、本机 SSE 与新 GUI 验证正向审批、批准后隔离、越界拒绝、批准排队后超时转为拒绝、结构化输入和 GUI 重开。新增故障覆盖真实进程启动后写入证据失败、Turn 发送前的数据库失败，以及审批实际发送前的数据库失败。三条均保留写租约，Turn 和审批的发送故障在模型 fixture 上验证无对应外发。临时 CPU 恢复为 `memory pids`。本轮完成 `cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、带 `runtime-fixture` 的 daemon Clippy、`cargo test --offline --workspace`（483 通过、0 失败、3 个宿主专用用例默认忽略）、两个离线 Release 构建及 Fake、P1、UI、Runtime、Window State 回归。
+
+### 2026-12-07 一次性在线验收的前置检查
+
+基线 `98301f7`。用户授权同一 ChatGPT 账户重新登录到专用 `CODEX_HOME`，批准的线上消耗范围为一个 Task、Execution、Run 和 Turn，且须事先限制模型请求数、Token 数和时间。
+
+`scripts/orchestration-runtime-smoke.py --budget-preflight` 在普通用户临时服务运行。真实 App Server 通过端到端任务进入本机不转发端点。端点仅记录模型请求字段是否存在和请求长度。实际观测 1 个请求、0 个上游转发，输出、输入和 completion Token 硬上限字段均缺失。预检按判定以状态码 2 退出，Runner 清理通过。浏览器授权未发起，线上任务数为 0，未使用用户认证文件。该检查不计为在线验收通过。
+
+P2-06、P2-10 继续补齐本地截止时间与 Token 观测。认领后的启动、握手及 Turn 共享单调时限，满额后清理进程，已发送且终态未知则保留写租约。Turn 按实际线程累计计数计算差量，缺失基线显式为未知，GUI 同时显示 Session 总量。相关文件为 `wmcterm-daemon/src/{runner,scheduler}.rs`、`wmcterm-app/src/orchestration_browser.rs` 与既有验收脚本。
+
+最终预算预检单元 `wmcterm-verify-user-runtime-1796607518.service` 返回预期阻断码 2。真实离线端到端单元 `wmcterm-verify-user-runtime-1796607453.service` 通过。使用挂起模型 fixture 验证 5 秒 Run 截止、cgroup 清空和 uncertain 隔离。真实 Codex 转发的合成用量验证两个 Turn 各 5 Token、Session 累计 10 Token，另以单测覆盖重复、倒退、缺失基线。CPU 临时委托已恢复。最终完成 Cargo fmt、workspace Clippy、fixture Clippy、workspace 测试（484 通过、0 失败、3 个宿主专用用例默认忽略）、两个 Release 构建及 Fake、P1、Runtime、UI、Window State 回归。线上 Token 控制与用户服务持久委托仍待验收，生产派发关闭。

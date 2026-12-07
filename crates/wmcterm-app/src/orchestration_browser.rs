@@ -471,6 +471,12 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     ),
                     Action::None,
                 ));
+                if let Some(tokens) = attached["thread_total_tokens"].as_i64() {
+                    rows.push(item(
+                        format!("{} {tokens}", t("Session tokens", "会话 Token")),
+                        Action::None,
+                    ));
+                }
                 let turns = rpc("turn.list", json!({"session_id":session}))?;
                 for turn in items(&turns) {
                     if run["state"] == "running" && turn["state"] == "running" {

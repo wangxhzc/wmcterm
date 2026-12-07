@@ -268,3 +268,11 @@ Linux launcher 从临时单元专用委托树为 Run UUID 建立 cgroup，设置
 ### 受限正向审批
 
 固定版本的 App Server 发出 `item/permissions/requestApproval` 时，受信 launcher 的命名 profile、cwd 与挂载契约已确认。许可只重申当前 Worktree 根已具备的读取范围，按 Turn 生效。适配器生成固定许可结构，校验请求中读取和 entries 镜像，拒绝网络、写入、路径扩展、未知选项及命令审批。外层继续使用 bubblewrap 的 Worktree 单独挂载及只读 Git 指针，并通过 systemd 独立网络命名空间限制 egress。真实工具在准许后仍执行凭据、SQLite、Socket、其他 Worktree、Git 写入和模型端口的访问检查。生产在线模型的传输预算、专用账户授权及工具网络边界仍需实测。
+
+### 2026-12-07 在线预算预检
+
+授权范围为现有 ChatGPT 账户的专用 `CODEX_HOME`，一次 Task、Execution、Run、Turn，禁止自动重试、继续和子 Agent。浏览器授权的前置条件包含审批与文件隔离、模型出口、请求计数、事前 Token 上限和运行时间控制。
+
+在当前普通用户的临时 systemd 服务中，使用真实 Codex 0.174.0、独立 Git 仓库和非转发本机 HTTP 端点进行预检。服务处于私有网络中。端点收到 1 个模型请求（42,898 字节），请求缺少 `max_output_tokens`、`max_input_tokens` 和 `max_completion_tokens` 字段，向外转发为 0。该预检以状态码 2 结束并验证 Run cgroup 清空。固定版本 `codex-rs/codex-api/src/common.rs` 的生成请求 `ResponsesApiRequest` 也没有可直接配置的输出 Token 限制字段。请求字节数、context window、单个 Turn 和生成后的用量通知都不足以证明在线事前硬上限。
+
+由于事前预算缺少可验证的执行路径，本次未发起浏览器授权，未读取或复制现有凭据，未执行在线任务。生产派发保持关闭。获得批准的 Turn、请求次数仅代表验收额度，合规在线运输仍须先证明额度可以由受信边界拒绝超限请求。
