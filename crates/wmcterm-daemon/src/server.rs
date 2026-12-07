@@ -12,7 +12,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use wmcterm_orchestration::{Request, Response, RpcError, read_frame, write_frame};
 
@@ -21,6 +21,18 @@ pub fn run(dispatch: Dispatch) -> Result<()> {
     let root = wmcterm_orchestration::data_dir()?;
     private_directory(&root, uid)?;
     let root = fs::canonicalize(root)?;
+    let lock = lock_directory(&root, uid)?;
+    // Git inherits the lock. After a daemon crash the next instance waits for
+    // the old Git command to exit before inspecting its operation.
+    ensure!(
+        unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, 0) } == 0,
+        "cannot make daemon lock inheritable"
+    );
+
+    serve(root, uid, dispatch)
+}
+
+pub(super) fn lock_directory(root: &std::path::Path, uid: u32) -> Result<fs::File> {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -35,13 +47,10 @@ pub fn run(dispatch: Dispatch) -> Result<()> {
     );
     lock.try_lock()
         .context("wmctermd data directory is already in use")?;
-    // Git inherits the lock. After a daemon crash the next instance waits for
-    // the old Git command to exit before inspecting its operation.
-    ensure!(
-        unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, 0) } == 0,
-        "cannot make daemon lock inheritable"
-    );
+    Ok(lock)
+}
 
+fn serve(root: std::path::PathBuf, uid: u32, dispatch: Dispatch) -> Result<()> {
     private_directory(&root.join("worktrees"), uid)?;
     let epoch = Uuid::new_v4().to_string();
     for file in ["state.db", "state.db-wal", "state.db-shm"] {
@@ -63,6 +72,7 @@ pub fn run(dispatch: Dispatch) -> Result<()> {
         root: root.clone(),
         stop: false,
         fixture_provider: dispatch.fixture_provider(),
+        production_dispatch: dispatch.production(),
     };
     service.recover()?;
     dispatch.recover_scopes(&service.db, &service.epoch)?;
@@ -82,9 +92,18 @@ pub fn run(dispatch: Dispatch) -> Result<()> {
     let (wakeup, events) = std::sync::mpsc::sync_channel(1);
     let scheduler = Scheduler::start(Arc::clone(&service), dispatch, events);
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    let mut next_prune = Instant::now();
     loop {
         if service.lock().unwrap().stop {
             break;
+        }
+        if Instant::now() >= next_prune {
+            next_prune = Instant::now() + Duration::from_secs(60);
+            if let Err(error) =
+                store::prune_transcript(&mut service.lock().unwrap().db, store::now())
+            {
+                crate::runner::log_runtime_error("prune_transcript", None, &error);
+            }
         }
         workers.retain(|handle| !handle.is_finished());
         match listener.accept() {
@@ -115,7 +134,7 @@ pub fn run(dispatch: Dispatch) -> Result<()> {
     Ok(())
 }
 
-fn private_directory(path: &std::path::Path, uid: u32) -> Result<()> {
+pub(super) fn private_directory(path: &std::path::Path, uid: u32) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

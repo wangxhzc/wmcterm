@@ -1,6 +1,6 @@
 //! Build-time test entry. Only the separate fixture executable can admit these launch plans.
 
-use super::codex_launcher::{CODEX_VERSION, launch_codex};
+use super::codex_launcher::{CODEX_VERSION, ModelTransport, launch_codex};
 use super::{Claim, Endpoint};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
@@ -252,7 +252,12 @@ impl FixtureHost {
                 executable,
                 cgroup,
                 *port,
-                (*host_network_probe, online_home.as_deref()),
+                match online_home.as_deref() {
+                    Some(home) => ModelTransport::OnlineTrial { home },
+                    None => ModelTransport::Synthetic {
+                        host_network: *host_network_probe,
+                    },
+                },
             ),
         }
     }

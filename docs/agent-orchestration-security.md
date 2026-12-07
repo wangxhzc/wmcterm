@@ -299,4 +299,10 @@ Token 硬上限已从通用 Provider 准入移除。可报告累计用量的 Pro
 
 CPU 在委托服务启动时由 systemd 按需激活。验收单元全数回收后，空闲用户管理器的实时子树列表恢复 `memory pids`。
 
+正式账户命令为 `wmctermd codex-account login|status|logout|capabilities CODEX_EXECUTABLE`。账户写入使用与 daemon 相同的实例锁，浏览器登录强制使用专用 `codex-home` 和文件凭据存储，状态只返回认证布尔值。已安装二进制要求固定版本，生产 Runner 启动 Thread 前通过 App Server 验证 ChatGPT 身份。同一专用账户一次由一个 App Server 使用。
+
+生产 Runner 接入与本机共享的 bwrap、cgroup、stdio 和命名权限配置。正式模式接收管理员显式配置的现有环回 HTTPS 路由，待使用专用账户验证；普通 `run` 保持关闭，`run --enable-codex` 当前返回 `authenticated_production_transport_unverified`。后续单次已授权的生产形态验收可使用 `run --verify-production-codex`，要求一次性临时目录与凭据、隔离验收标记、全新数据库及消费回执，并在 SQLite 限制单 Task、Execution、Run 和 Turn。生产上线仍需保留退出证据与未知副作用的租约保护。
+
+应用日志写入 systemd journal，单元速率限定为每 30 秒 1,000 条，保留期限和轮转使用宿主 journal 配置。工具 stderr 在进程内以固定缓冲读取，数据库只留有界字节统计与截断状态。数据库迁移 `0003.sql` 建立 Transcript 查询索引。只有终态且已关闭审批的普通输出参与容量与期限裁剪，工具摘要及恢复审计持续保留。
+
 正式 daemon 二进制与验收入口共用 Codex Launcher。`run --verify-local-codex` 限定普通用户一次性 systemd 单元、私有无外部路由的网络命名空间、独立临时数据库和本机 SSE。只生成合成凭据。跨单元清理以记录的 boot ID、同一用户管理器下的专用单元路径和 cgroup inode 验证旧范围，未知身份保留租约。清空证明和 Worktree 人工协调各自记录。普通 `wmctermd run` 的生产派发保持关闭。

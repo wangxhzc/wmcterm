@@ -105,3 +105,5 @@ P2 收口已固定本地基线 `fba22f74f0e59e0bf633ab92a047c702a082d2a4`。当�
 验收按功能、安全、统计及预算合规分别归档。自然完成与软预算结果现在分别记录，历史失败结论保留。下一发布边界为正式 Runner 启动与恢复、持久 CPU 委托及部署形态下的安全验收。生产后台派发继续关闭。
 
 重启后的普通用户服务已通过 CPU、Memory、PIDs 的内核执行测试。发布版本 daemon 已接入共享 Launcher 的本机 SSE 模式。专用账号的生产在线入口仍受生产准入控制。
+
+正式账户命令、受门禁的生产 Launcher、Release GUI 联合验收和 Transcript 容量及期限管理已就位。当前需在同一 Launcher 下验证专用账户及正式模型 HTTPS 路由，再复核生产准入。既有 24,670 Token 在线证据保留。[统一验收矩阵](agent-orchestration-tasks.md#正式账户发布启动与-transcript-生命周期)

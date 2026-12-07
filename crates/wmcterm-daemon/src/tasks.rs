@@ -26,6 +26,10 @@ pub(super) fn dispatch(
     match method {
         "scheduler.status" => {
             let mut status = scheduler_status(db)?;
+            if service.production_dispatch {
+                status["dispatch_enabled"] = json!(true);
+                status["reason_code"] = Value::Null;
+            }
             if let Some(provider) = fixture_provider {
                 status["fixture_provider"] = json!(provider);
             }

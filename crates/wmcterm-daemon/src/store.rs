@@ -8,6 +8,9 @@ use uuid::Uuid;
 
 const SCHEMA: &str = include_str!("0001.sql");
 const P2_SCHEMA: &str = include_str!("0002.sql");
+const TRANSCRIPT_SCHEMA: &str = include_str!("0003.sql");
+const TRANSCRIPT_MAX_AGE_MS: i64 = 30 * 86_400_000;
+const TRANSCRIPT_MAX_OUTPUT_ROWS: i64 = 32_768;
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -21,7 +24,7 @@ pub fn digest(bytes: &[u8]) -> String {
 }
 
 pub fn open(path: &Path, epoch: &str) -> Result<Connection> {
-    open_at(path, epoch, 2)
+    open_at(path, epoch, 3)
 }
 
 fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
@@ -32,7 +35,7 @@ fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        (0..=target).contains(&version) && target <= 2,
+        (0..=target).contains(&version) && target <= 3,
         "unsupported database version {version}"
     );
     let checksum = digest(SCHEMA.as_bytes());
@@ -80,8 +83,58 @@ fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
             );
         }
     }
+    if target >= 3 {
+        let checksum = digest(TRANSCRIPT_SCHEMA.as_bytes());
+        if version < 3 {
+            tx.execute_batch(TRANSCRIPT_SCHEMA)?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES (3,?1,?2)",
+                params![checksum, now()],
+            )?;
+            tx.pragma_update(None, "user_version", 3)?;
+        } else {
+            let recorded: String = tx.query_row(
+                "SELECT checksum FROM schema_migrations WHERE version=3",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                recorded == checksum,
+                "database migration 3 checksum mismatch"
+            );
+        }
+    }
     tx.commit()?;
     Ok(db)
+}
+
+pub(super) fn prune_transcript(db: &mut Connection, time: i64) -> Result<usize> {
+    let cutoff = time.saturating_sub(TRANSCRIPT_MAX_AGE_MS);
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let candidates = {
+        let mut stmt = tx.prepare("SELECT e.seq,e.object_id FROM events e JOIN runs r ON r.id=e.object_id
+            WHERE e.kind='run.output' AND e.object_type='run' AND r.state IN ('completed','failed','interrupted','cancelled')
+            AND r.finished_ms IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM sessions s WHERE s.run_id=r.id AND (s.state IN ('created','attached','detached')
+              OR EXISTS(SELECT 1 FROM agent_requests q WHERE q.session_id=s.id AND q.state IN ('pending','decided','sent','uncertain'))))
+            AND (e.time_ms<?1 OR e.seq<=COALESCE((SELECT seq FROM events WHERE kind='run.output' AND object_type='run'
+              ORDER BY seq DESC LIMIT 1 OFFSET ?2),0)) ORDER BY e.seq LIMIT 512")?;
+        stmt.query_map(params![cutoff, TRANSCRIPT_MAX_OUTPUT_ROWS], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    {
+        let mut delete = tx.prepare("DELETE FROM events WHERE seq=?1")?;
+        let mut mark = tx.prepare("UPDATE runs SET effective_json=json_set(effective_json,'$.transcript_pruned_through',?2)
+            WHERE id=?1 AND COALESCE(json_extract(effective_json,'$.transcript_pruned_through'),0)<?2")?;
+        for (seq, run) in &candidates {
+            mark.execute(params![run, seq])?;
+            delete.execute([seq])?;
+        }
+    }
+    tx.commit()?;
+    Ok(candidates.len())
 }
 
 pub fn stream(db: &Connection) -> rusqlite::Result<String> {
@@ -213,7 +266,7 @@ mod tests {
         assert_eq!(stream(&db)?, database_id);
         assert_eq!(
             db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))?,
-            2
+            3
         );
         assert_eq!(
             db.query_row(

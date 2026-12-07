@@ -15,6 +15,7 @@ pub struct Service {
     pub root: PathBuf,
     pub stop: bool,
     pub fixture_provider: Option<&'static str>,
+    pub production_dispatch: bool,
 }
 
 pub(super) fn field<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
@@ -115,8 +116,8 @@ impl Service {
                 "limits":{"frame_bytes":wmcterm_orchestration::MAX_FRAME}}),
             ),
             "service.status" => Ok(
-                json!({"instance_id":self.epoch,"phase":"ready","agent_execution_enabled":false,
-                    "execution_block_reason":"production_isolation_unverified","fixture_provider":self.fixture_provider,
+                json!({"instance_id":self.epoch,"phase":"ready","agent_execution_enabled":self.production_dispatch,
+                    "execution_block_reason":(!self.production_dispatch).then_some("production_isolation_unverified"),"fixture_provider":self.fixture_provider,
                     "host_resources":crate::containment::current_capabilities()}),
             ),
             "service.stop" => {

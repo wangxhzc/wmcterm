@@ -241,3 +241,72 @@ fn sqlite_full_during_completion_preserves_the_claim() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn transcript_retention_preserves_uncertain_output_and_audit_events() -> Result<()> {
+    let mut db = seed_scheduler_across_projects(1)?;
+    for id in ["done", "unknown"] {
+        enqueue_fixture(&db, id, "project", "agent-v1", 3)?;
+    }
+    let complete = claim(&mut db, "epoch", 10, "", "fake")?.unwrap();
+    let uncertain = claim(&mut db, "epoch", 10, "", "fake")?.unwrap();
+    for run in [&complete, &uncertain] {
+        for kind in ["run.output", "run.tool", "run.claimed"] {
+            db.execute("INSERT INTO events(time_ms,kind,object_type,object_id,object_revision,project_id,event_json)
+                VALUES (0,?1,'run',?2,0,?3,'{}')", params![kind,run.run,run.project])?;
+        }
+    }
+    finish(
+        &mut db,
+        &complete,
+        complete.generation,
+        Outcome::Completed,
+        12,
+    )?;
+    finish(
+        &mut db,
+        &uncertain,
+        uncertain.generation,
+        Outcome::Uncertain("fixture"),
+        12,
+    )?;
+    let watermark = crate::store::watermark(&db)?;
+    let clock = 31 * 86_400_000;
+    assert_eq!(crate::store::prune_transcript(&mut db, clock)?, 1);
+    assert_eq!(crate::store::prune_transcript(&mut db, clock)?, 0);
+    assert_eq!(crate::store::watermark(&db)?, watermark);
+    let page = crate::runner::transcript(&db, &json!({"run_id":complete.run,"limit":1}))?;
+    assert!(page["output_pruned_through_seq"].as_i64().unwrap() > 0);
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    let tail = crate::runner::transcript(
+        &db,
+        &json!({"run_id":complete.run,"after_seq":page["after_seq"]}),
+    )?;
+    assert!(tail["items"].as_array().unwrap().is_empty());
+    let page = crate::runner::transcript(&db, &json!({"run_id":uncertain.run}))?;
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM worktree_claims WHERE run_id=?1",
+            [&uncertain.run],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    db.execute(
+        "WITH RECURSIVE burst(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM burst WHERE n<32770)
+        INSERT INTO events(time_ms,kind,object_type,object_id,object_revision,project_id,event_json)
+        SELECT ?1,'run.output','run',?2,0,?3,'{}' FROM burst",
+        params![clock, complete.run, complete.project],
+    )?;
+    assert_eq!(crate::store::prune_transcript(&mut db, clock)?, 2);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM events WHERE object_id=?1 AND kind='run.output'",
+            [&complete.run],
+            |r| r.get::<_, i64>(0)
+        )?,
+        32768
+    );
+    Ok(())
+}

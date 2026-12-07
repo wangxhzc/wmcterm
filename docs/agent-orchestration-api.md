@@ -150,4 +150,6 @@ Agent Definition 的可选 `soft_token_budget` 为 1–1,000,000 Token，配置�
 
 Codex Agent Revision 的 `model` 可为 `default` 或精确的 Provider 模型 ID。`default` 在 `thread/start` 省略 `model`，由 Codex 解析。显式 ID 随 Execution 冻结，由 `thread/start` 发送并核对返回值。`session.get.effective_model` 记录 App Server 返回值，旧 Session 可为空。`model/list` 为候选目录，在线任务须以真实推理结果确认账户能力。无法选择模型的运行以 `provider_model_unavailable` 结束，Scheduler 不自动重试或切换模型。
 
+`run.transcript` 保留以事件序号为游标的分页。新增 `output_pruned_through_seq` 表示已裁剪的普通输出序号上界，`0` 表示没有裁剪。客户端仍可能在该序号之前读到保留的工具摘要。每次响应最多 25 项；已结束且没有未决审批的 Run 的普通输出采用 30 天、32,768 条全库目标，由 daemon 分批清理。活动和 uncertain Run 以及审计、审批、用量、Session 元数据保留，可能使实际条数暂时超过目标。
+
 独立在线验收程序以专用临时 SQLite 安装单 Task、Execution、Run、Turn 的插入约束，并独占消费一次性尝试标记。正式 daemon 入口保持关闭。当前 ChatGPT 内置 Provider 使用其官方账户额度及内部有限传输重试，wmcterm 对该验收保持零 Task、Run、Turn 自动重试。

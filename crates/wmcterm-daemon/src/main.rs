@@ -1,6 +1,30 @@
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [group, action, executable] = args.as_slice()
+        && group == "codex-account"
+    {
+        let action = action
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid account action"))?;
+        return wmcterm_daemon::account_command(action, std::path::Path::new(executable));
+    }
+    if let [run, mode, executable] = args.as_slice()
+        && run == "run"
+        && mode == "--enable-codex"
+    {
+        return wmcterm_daemon::run_production(std::path::Path::new(executable));
+    }
+    if let [run, mode, executable, budget] = args.as_slice()
+        && run == "run"
+        && mode == "--verify-production-codex"
+    {
+        let budget = budget
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid soft budget"))?
+            .parse()?;
+        return wmcterm_daemon::run_production_acceptance(std::path::Path::new(executable), budget);
+    }
     if let [run, mode, executable, port] = args.as_slice()
         && run == "run"
         && mode == "--verify-local-codex"
@@ -14,7 +38,7 @@ fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
             println!(
-                "wmctermd run | check-host [--exercise] | check-production\nWMCTERMD_DATA_DIR selects an absolute private data directory."
+                "wmctermd run | check-host [--exercise] | check-production | codex-account ACTION CODEX_EXECUTABLE\nWMCTERMD_DATA_DIR selects an absolute private data directory."
             );
             Ok(())
         }

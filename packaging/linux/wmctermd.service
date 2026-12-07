@@ -4,12 +4,16 @@ Description=wmcterm local orchestration daemon
 [Service]
 Type=exec
 ExecStart=%h/.local/bin/wmctermd run
+Slice=-.slice
 Delegate=cpu memory pids
+PrivateUsers=yes
 KillMode=control-group
 Restart=on-failure
 UMask=0077
 StandardOutput=journal
 StandardError=journal
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
 
 [Install]
 WantedBy=default.target

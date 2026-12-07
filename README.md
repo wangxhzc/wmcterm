@@ -755,6 +755,22 @@ files. `packaging/linux/wmctermd.service` is a user-unit template for an existin
 installation at `$HOME/.local/bin/wmctermd`. Its logs use the systemd journal and
 follow the host's existing retention and rotation settings.
 
+Install both release binaries in `$HOME/.local/bin` and copy the unit template
+to `$HOME/.config/systemd/user/wmctermd.service`. Run `systemctl --user daemon-reload`
+and `systemctl --user enable --now wmctermd.service` to start the directory service.
+Prepare the dedicated account with `wmctermd codex-account login /absolute/path/to/codex`;
+the CLI opens the official browser flow. `codex-account status`, `logout`, and
+`capabilities` take the same executable argument. Stop the daemon before login
+or logout. The executable must resolve under `/usr`; the supported release is
+Codex 0.174.0. Task Agent revisions use `default` or a specific provider model ID.
+
+The explicit background execution entry is `wmctermd run --enable-codex
+/absolute/path/to/codex` in the delegated user service. The current release
+blocks that entry until the authenticated production transport passes acceptance.
+The configured model route uses `WMCTERMD_CODEX_HTTPS_PROXY` pointing to an
+existing trusted `http://127.0.0.1:PORT` CONNECT proxy. `wmctermd check-production`
+reports admission blockers without starting a task.
+
 `wmcterm run diagnose RUN_UUID` reads the
 evidence for an uncertain attempt. A verified offline attempt can be released
 with `wmcterm run reconcile RUN_UUID REVISION OPERATOR_NOTE` and explicitly

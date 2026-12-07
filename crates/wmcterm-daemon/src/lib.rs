@@ -22,13 +22,42 @@ mod server;
 mod scheduler;
 
 #[cfg(target_os = "linux")]
+mod account;
+#[cfg(target_os = "linux")]
 mod requests;
 #[cfg(target_os = "linux")]
 mod runner;
 
 #[cfg(target_os = "linux")]
+pub use account::account_command;
+
+#[cfg(target_os = "linux")]
 pub fn run() -> anyhow::Result<()> {
     server::run(scheduler::Dispatch::Disabled)
+}
+
+#[cfg(target_os = "linux")]
+const PRODUCTION_RELEASE_BLOCKERS: &[&str] = &["authenticated_production_transport_unverified"];
+
+#[cfg(target_os = "linux")]
+pub fn run_production(executable: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        PRODUCTION_RELEASE_BLOCKERS.is_empty(),
+        "production dispatch gated: {}",
+        PRODUCTION_RELEASE_BLOCKERS.join(", ")
+    );
+    let host = runner::codex_launcher::ProductionLauncher::prepare(executable, None)?;
+    server::run(scheduler::Dispatch::Production(std::sync::Arc::new(host)))
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_production_acceptance(executable: &std::path::Path, budget: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        matches!(budget, 20_000 | 50_000),
+        "unsupported one-shot soft budget"
+    );
+    let host = runner::codex_launcher::ProductionLauncher::prepare(executable, Some(budget))?;
+    server::run(scheduler::Dispatch::Production(std::sync::Arc::new(host)))
 }
 
 #[cfg(target_os = "linux")]
@@ -64,7 +93,7 @@ pub fn check_production() -> anyhow::Result<()> {
     let uid = unsafe { libc::geteuid() };
     let host = containment::current_capabilities();
     let home = wmcterm_orchestration::data_dir()?.join("codex-home");
-    let mut blockers = vec!["production_runner_unverified"];
+    let mut blockers = PRODUCTION_RELEASE_BLOCKERS.to_vec();
     if uid == 0 {
         blockers.push("ordinary_user_required");
     }
@@ -79,6 +108,11 @@ pub fn check_production() -> anyhow::Result<()> {
     }
     if !private_codex_home(&home, uid) {
         blockers.push("dedicated_codex_home_unverified");
+    }
+    if !std::env::var("WMCTERMD_CODEX_HTTPS_PROXY")
+        .is_ok_and(|route| runner::codex_launcher::loopback_proxy_port(&route).is_ok())
+    {
+        blockers.push("production_model_route_unconfigured");
     }
     println!(
         "{}",

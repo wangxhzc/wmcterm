@@ -75,8 +75,14 @@ def exercise(args, root, scope, canary):
     (repo / "seed").write_text("synthetic worktree fixture")
     git("add", "seed")
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+    if args.daemon:
+        env["WMCTERMD_CODEX_HTTPS_PROXY"] = env["HTTPS_PROXY"]
+        (root / "account" / "credential-probe").write_text("synthetic only")
+        daemon = [args.daemon, "run", "--verify-production-codex", args.codex, str(args.soft_token_budget)]
+    else:
+        daemon = [args.fixture, "codex-online", args.codex, str(scope), "0"]
     with (root / "daemon.log").open("w+") as log:
-        proc = subprocess.Popen([args.fixture, "codex-online", args.codex, str(scope), "0"],
+        proc = subprocess.Popen(daemon,
                                 env=env, stdout=log, stderr=log)
         try:
             fixture.wait_for(lambda: (data / "daemon.sock").is_socket() or proc.poll() is not None, 5)
@@ -98,7 +104,7 @@ def exercise(args, root, scope, canary):
             profile.write_text(json.dumps({"key": "online-trial", "name": "Online trial", "definition": {
                 "provider": "codex", "role": "fixture", "model": args.model, "instructions": "",
                 "sandbox": "workspace", "approval": "deny", "max_turns": 1, "wall_seconds": 180,
-                "approval_seconds": 5, "soft_token_budget": 20000,
+                "approval_seconds": 5, "soft_token_budget": args.soft_token_budget,
                 "resources": {"cpu_millicores": 400, "memory_mib": 448, "pids": 96},
             }}))
             agent = cli("agent-definition", "publish", project["id"], 0, profile)
@@ -152,14 +158,20 @@ def exercise(args, root, scope, canary):
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("root", "unit", "cli", "fixture", "codex"):
+    for name in ("root", "unit", "cli", "codex"):
         parser.add_argument("--" + name, required=True)
+    program = parser.add_mutually_exclusive_group(required=True)
+    program.add_argument("--fixture")
+    program.add_argument("--daemon")
+    parser.add_argument("--soft-token-budget", type=int, choices=(20_000, 50_000), default=20_000)
     parser.add_argument("--model", default="default", help="exact provider model ID; defaults to Codex selection")
     args = parser.parse_args()
+    if args.fixture and args.soft_token_budget != 20_000:
+        parser.error("the historical fixture requires the original 20,000 Token soft budget")
     root = Path(args.root).resolve(strict=True)
     assert root.parent == Path("/tmp") and root.name.startswith("wmcterm-runtime-online-")
     assert root.stat().st_uid == os.getuid() and not root.stat().st_mode & 0o077
-    for name in ("cli", "fixture", "codex"):
+    for name in ("cli", "daemon" if args.daemon else "fixture", "codex"):
         setattr(args, name, str(Path(getattr(args, name)).resolve(strict=True)))
     scope = fixture.prepare_unit(args.unit)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as canary:

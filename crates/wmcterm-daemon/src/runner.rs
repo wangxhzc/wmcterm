@@ -207,7 +207,11 @@ impl Supervisor<'_> {
                 params![evidence.to_string(),now(),launch])?;
             Ok(())
         })?;
-        let outcome = self.drive(&session, &mut *endpoint.connection, dispatch.single_run());
+        let outcome = self.drive(
+            &session,
+            &mut *endpoint.connection,
+            dispatch.requires_chatgpt(),
+        );
         let exit = endpoint.stop();
         if let Ok(exit) = &exit {
             self.transaction(|tx| {
@@ -751,6 +755,7 @@ impl Endpoint {
         match dispatch {
             Dispatch::Disabled => bail!("production isolation unverified"),
             Dispatch::LocalAcceptance(host) => host.launch(_claim),
+            Dispatch::Production(host) => host.launch(_claim),
             #[cfg(feature = "runtime-fixture")]
             Dispatch::Fixture(host) => host.launch(_claim),
         }
@@ -806,6 +811,12 @@ pub(super) fn transcript(db: &Connection, p: &Value) -> Result<Value> {
     let run = uuid(p, "run_id")?;
     let cursor = p["after_seq"].as_i64().unwrap_or(0).max(0);
     let limit = p["limit"].as_i64().unwrap_or(25).clamp(1, 25);
+    let pruned_through = db.query_row(
+        "SELECT COALESCE(json_extract(effective_json,'$.transcript_pruned_through'),0)
+        FROM runs WHERE id=?1",
+        [&run],
+        |r| r.get::<_, i64>(0),
+    )?;
     let mut stmt = db.prepare("SELECT seq,time_ms,event_json FROM events
         WHERE object_type='run' AND object_id=?1 AND kind IN ('run.output','run.tool') AND seq>?2 ORDER BY seq LIMIT ?3")?;
     let items = stmt
@@ -825,7 +836,7 @@ pub(super) fn transcript(db: &Connection, p: &Value) -> Result<Value> {
         .last()
         .and_then(|last| last["seq"].as_i64())
         .unwrap_or(cursor);
-    Ok(json!({"items":items,"after_seq":cursor}))
+    Ok(json!({"items":items,"after_seq":cursor,"output_pruned_through_seq":pruned_through}))
 }
 
 pub(super) fn query(db: &Connection, method: &str, p: &Value) -> Result<Value> {

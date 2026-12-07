@@ -7,10 +7,11 @@ import json
 import os
 from pathlib import Path
 import shlex
+import socket
 import sqlite3
 import subprocess
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -66,18 +67,29 @@ def display(root, env):
 
 @contextmanager
 def window(args, root, env):
-    gui = subprocess.Popen([args.cli, "gui"], cwd=root, env=env,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    gui_log = (root / "gui-smoke.log").open("w+")
+    launched = time.monotonic()
+    gui = subprocess.Popen([args.cli, "gui"], cwd=root, env=env, stdout=gui_log, stderr=gui_log)
     def key(*command):
         return subprocess.check_output(["xdotool", *command], env=env, text=True).strip()
     try:
-        window = wait_for(lambda: key("search", "--name", "^wmcterm$"), timeout=9).splitlines()[0]
+        def find_window():
+            if gui.poll() is not None:
+                raise RuntimeError(f"wmcterm GUI exited before creating a window ({gui.returncode})")
+            return key("search", "--name", "^wmcterm$")
+        window = wait_for(find_window, timeout=15).splitlines()[0]
+        print(f"GUI window ready in {time.monotonic() - launched:.2f}s", flush=True)
         key("windowfocus", "--sync", window)
         time.sleep(.4)
         yield key
+    except (RuntimeError, TimeoutError):
+        gui_log.seek(0)
+        print(gui_log.read(16 * 1024))
+        raise
     finally:
         gui.terminate()
         gui.wait(timeout=5)
+        gui_log.close()
 
 
 def choose(key, text):
@@ -169,6 +181,14 @@ def exercise(args, root, scope, server):
         proc = subprocess.Popen(daemon, env=env, stdout=log, stderr=log)
         try:
             wait_for(lambda: (data / "daemon.sock").is_socket(), 5)
+            with ExitStack() as slow_clients:
+                for _ in range(8):
+                    client = slow_clients.enter_context(socket.socket(socket.AF_UNIX))
+                    client.settimeout(2)
+                    client.connect(str(data / "daemon.sock"))
+                    client.sendall(b"{")
+                assert cli("service", "status")["phase"] == "ready"
+            print("PASS: partial requests from slow clients do not block a separate IPC connection")
             project = cli("project", "register", repo)
             tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
             other = None if args.budget_preflight else cli(
@@ -400,10 +420,19 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                     with display(root, env) as x11:
                         with window(args, root, x11) as key:
                             gui_root(key)
-                            restored = cli("task", "create", project["id"], other,
-                                           "Approval across GUI restart", "request fixture approval")
-                            queued = cli("task", "enqueue", restored["id"], restored["revision"], operator["id"])
-                            active = wait_for(lambda: cli("run", "list", queued["node_id"])["items"])
+                            choose(key, "Create draft task")
+                            choose(key, "Approval across GUI restart")
+                            choose(key, "request fixture approval")
+                            def approval_task():
+                                return next((task for task in cli("task", "list", project["id"])["items"]
+                                             if task["title"] == "Approval across GUI restart"), None)
+                            restored = wait_for(approval_task)
+                            choose(key, "Approval across GUI restart")
+                            choose(key, "Select Agent and enqueue")
+                            choose(key, "v2")
+                            queued = wait_for(lambda: (task := cli("task", "get", restored["id"])) and task["execution_id"] and task)
+                            execution = cli("execution", "get", queued["execution_id"])
+                            active = wait_for(lambda: cli("run", "list", execution["nodes"][0]["id"])["items"])
                             active_id = active[0]["id"]
                             request = wait_for(lambda: cli("request", "list", active_id)["items"])[0]
                             assert request["state"] == "pending"
@@ -488,12 +517,27 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                     return runs[0] if runs and runs[0]["state"] == "waiting_input" else None
 
                 run = wait_for(idle)
-                cli("run", "continue", run["id"], run["session_id"], run["revision"], "fixture second message")
-                wait_for(lambda: len(cli("turn", "list", run["session_id"])["items"]) == 2)
-                run = wait_for(idle)
-                cli("run", "finish", run["id"], run["session_id"], run["revision"])
+                if args.gui:
+                    with display(root, env) as x11, window(args, root, x11) as key:
+                        gui_root(key)
+                        choose(key, "Conversation")
+                        choose(key, "Run 1")
+                        choose(key, "Continue")
+                        choose(key, "fixture second message")
+                        wait_for(lambda: len(cli("turn", "list", run["session_id"])["items"]) == 2)
+                        run = wait_for(idle)
+                        key("key", "Escape")
+                        gui_root(key)
+                        choose(key, "Conversation")
+                        choose(key, "Run 1")
+                        choose(key, "Finish")
+                else:
+                    cli("run", "continue", run["id"], run["session_id"], run["revision"], "fixture second message")
+                    wait_for(lambda: len(cli("turn", "list", run["session_id"])["items"]) == 2)
+                    run = wait_for(idle)
+                    cli("run", "finish", run["id"], run["session_id"], run["revision"])
                 wait_for(lambda: cli("task", "get", conversation["id"])["state"] == "succeeded")
-                print("PASS: real Codex continued in one Session and finished through daemon RPC")
+                print(f"PASS: real Codex continued in one Session and finished through {'native GUI' if args.gui else 'daemon RPC'}")
                 turns = cli("turn", "list", run["session_id"])["items"]
                 attached = cli("session", "get", run["session_id"])
                 assert len(turns) == 2 and all(turn["usage"]["total_tokens"] == 5 for turn in turns), turns
@@ -511,7 +555,15 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 interrupted, queued = active_model_task(other, "Interrupt")
                 run = cli("run", "list", queued["node_id"])["items"][0]
                 turn = cli("turn", "list", run["session_id"])["items"][0]
-                cli("run", "interrupt", run["id"], run["session_id"], run["revision"], turn["id"])
+                if args.gui:
+                    with display(root, env) as x11, window(args, root, x11) as key:
+                        gui_root(key)
+                        choose(key, "Interrupt")
+                        choose(key, "Run 1")
+                        choose(key, "Interrupt current Turn")
+                        wait_for(lambda: cli("run", "get", run["id"])["state"] == "interrupted")
+                else:
+                    cli("run", "interrupt", run["id"], run["session_id"], run["revision"], turn["id"])
                 wait_for(lambda: cli("run", "get", run["id"])["state"] == "interrupted")
                 server.release.set()
                 assert cli("task", "get", interrupted["id"])["state"] == "failed"
@@ -519,7 +571,14 @@ print("WMCTERM_PROBE=" + json.dumps(report))
 
                 cancelled, queued = active_model_task(other, "Task cancel")
                 active_task = cli("task", "get", cancelled["id"])
-                cli("task", "cancel", cancelled["id"], queued["execution_id"], active_task["revision"])
+                if args.gui:
+                    with display(root, env) as x11, window(args, root, x11) as key:
+                        gui_root(key)
+                        choose(key, "Task cancel")
+                        choose(key, "Cancel task")
+                        wait_for(lambda: cli("task", "get", cancelled["id"])["state"] == "cancelled")
+                else:
+                    cli("task", "cancel", cancelled["id"], queued["execution_id"], active_task["revision"])
                 wait_for(lambda: cli("task", "get", cancelled["id"])["state"] == "cancelled")
                 server.release.set()
                 print("PASS: active real Codex task cancellation persists and settles")
@@ -711,6 +770,8 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 gui_create(args, root, env, cli, project["id"])
             cli("service", "stop")
             assert proc.wait(timeout=6) == 0
+            log.seek(0)
+            assert "fixture storage failure after tool effect" not in log.read(), "raw SQLite error leaked to daemon log"
         except Exception:
             log.seek(0)
             print(log.read())

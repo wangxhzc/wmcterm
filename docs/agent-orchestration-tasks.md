@@ -362,3 +362,27 @@ Codex Provider 支持 Revision 的 `default` 或显式模型 ID。默认模式�
 | Rust 与既有终端 | fmt、workspace 与 `runtime-fixture` Clippy、工作区测试 490 通过、0 失败、3 个宿主用例忽略，两个 Release 构建及 P1、UI、Runtime、Window State 回归通过 |
 
 P2-00～02 延用先前在线证据，补齐发布二进制共享 Launcher 和实际协议回归。P2-03 持久控制器委托与实际资源限制已通过，专用账户 Launcher 的生产接线仍待完成。P2-04～06 在发布版的隔离运行中复验审批、结构化输入、继续、取消及写认领。P2-07 完成跨用户单元的本机隔离恢复与人工协调，在线副作用待人工核查。P2-08～09 的历史原生 GUI 及在线证据继续有效，预算内在线任务保持待验收。P2-10 日志使用原结构化脱敏与宿主 journal 保留规则，正式上线的保留期与 Transcript 生命周期仍待验收。普通生产派发保持关闭，本轮零在线任务。
+
+### 正式账户、发布启动与 Transcript 生命周期
+
+基线 `da57306`。正式账户 CLI、生产 Launcher 及显式启用入口已接线。生产准入保留 `authenticated_production_transport_unverified` 门。先前在线真实推理、工具写入、八项隔离及 24,670 Token 的历史预算失败保留。本轮未启动真实账户登录或在线任务。
+
+| 任务 | 当前验收结果与剩余项 |
+| --- | --- |
+| P2-00 | 固定 Codex 0.174.0 能力查询、专用私有目录、凭据链接拒绝、无账户状态和独立网络中的合成账号退出通过。默认或显式模型沿用已验证机制。新正式账户命令的真实 OAuth 待用户授权 |
+| P2-01 | 正式发布版 daemon 的真实 stdio、本机 SSE、结构化脱敏错误日志、stderr 字节上限与截断证据通过。journal 使用宿主保留和轮转规则 |
+| P2-02 | 发布版真实 Codex 的 Session、Turn、继续、中断以及 daemon 重启后的历史查询通过本机验收。正式账户的生产模型传输待补验 |
+| P2-03 | 沿用持久 CPU、Memory、PIDs 内核实测。正式单次入口在临时私有网络中以合成账户元数据启动，零 Task、Run、Session、Turn，准入门维持关闭。真实专用账户和正式 HTTPS 路由组合待验收 |
+| P2-04 | 本机发布版拒绝扩权并验证限权批准、结构化输入、超时和 GUI 重连。正式账号的单次测试维持拒绝权限扩大策略 |
+| P2-05 | 发布版 Task、Execution 和受管 Worktree 绑定、任务入队及恢复通过。本机执行使用已有可分配 Worktree |
+| P2-06 | 发布版 Scheduler、取消、租约和慢客户端场景通过，沿用 96 个任务容量测试 |
+| P2-07 | 发布版 daemon SIGKILL 后跨单元查证清场，保留 uncertain 与审计证据，已验证的离线边界可人工释放。涉及未知在线副作用的 Run 仍保留写租约 |
+| P2-08 | Release GUI + Release daemon 实测原生入队、审批重连和继续。新测试记录窗口就绪时间，也保留前次无法定位的启动超时历史 |
+| P2-09 | 正式发布组合的本机 SSE 证据和此前在线证据有效。使用正式生产 Launcher 的预算内在线闭环待授权 |
+| P2-10 | 迁移 0003 及分页、30 天和 32,768 普通输出目标通过测试，验证 32,770 条合成输出的容量裁剪、uncertain 输出、工具摘要和写租约保留。验证八条慢 IPC 连接仍可并行服务 |
+
+安装与账户命令见 [README](../README.md#linux-task-catalog-and-runtime-previews)。后续单次生产形态验收使用发布版 daemon 的 `--verify-production-codex`，要求独立临时数据、专用浏览器登录和一次性回执。预检不存在 Task 时只检查启动和状态，同一套 Launcher 执行真实认证检查后才进入 Turn。
+
+最终 Cargo fmt、workspace 及 `runtime-fixture` Clippy、`cargo test --workspace`（491 通过、0 失败、3 个宿主用例忽略）、两个 Release 构建、P1、UI、Runtime、Window State 回归通过。`wmcterm-verify-authenticated-shape-1796615197.service` 用合成目录通过正式 Launcher 的一次性启动、消费回执、零执行和显式停机。`wmcterm-verify-account-logout-1796615316.service` 验证了独立网络中的合成凭据退出。
+
+最终 Release 组合单元 `wmcterm-verify-final-release-1796615246.service` 退出 0。发布 GUI 实际执行项目导航、创建草稿、入队、打开 Run、处理重连后的审批、继续、完成、中断和取消。发布 daemon 跨单元恢复后继续提供历史与协调。窗口就绪样本约 0.10–0.14 秒；早期九秒超时未复现，旧测试压弃的启动输出无法追溯原因。新脚本分别报告显式进程退出、窗口就绪时间和启动错误。

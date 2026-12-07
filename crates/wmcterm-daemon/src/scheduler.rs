@@ -197,6 +197,7 @@ fn finish(
 pub(super) enum Dispatch {
     Disabled,
     LocalAcceptance(Arc<runner::codex_launcher::LocalAcceptance>),
+    Production(Arc<runner::codex_launcher::ProductionLauncher>),
     #[cfg(feature = "runtime-fixture")]
     Fixture(Arc<runner::FixtureHost>),
 }
@@ -206,6 +207,7 @@ impl Dispatch {
         match self {
             Self::Disabled => Ok(json!({})),
             Self::LocalAcceptance(host) => host.launch_evidence(_run),
+            Self::Production(host) => host.launch_evidence(_run),
             #[cfg(feature = "runtime-fixture")]
             Self::Fixture(host) => host.launch_evidence(_run),
         }
@@ -215,6 +217,7 @@ impl Dispatch {
         match self {
             Self::Disabled => Ok(()),
             Self::LocalAcceptance(host) => host.recover_scopes(_db, _epoch),
+            Self::Production(host) => host.recover_scopes(_db, _epoch),
             #[cfg(feature = "runtime-fixture")]
             Self::Fixture(host) => host.recover_scopes(_db, _epoch),
         }
@@ -223,6 +226,7 @@ impl Dispatch {
     pub(super) fn single_run(&self) -> bool {
         match self {
             Self::Disabled | Self::LocalAcceptance(_) => false,
+            Self::Production(host) => host.single_run(),
             #[cfg(feature = "runtime-fixture")]
             Self::Fixture(host) => host.single_run(),
         }
@@ -230,7 +234,7 @@ impl Dispatch {
 
     pub fn fixture_provider(&self) -> Option<&'static str> {
         match self {
-            Self::Disabled | Self::LocalAcceptance(_) => None,
+            Self::Disabled | Self::LocalAcceptance(_) | Self::Production(_) => None,
             #[cfg(feature = "runtime-fixture")]
             Self::Fixture(host) => Some(host.provider()),
         }
@@ -238,9 +242,17 @@ impl Dispatch {
 
     fn scheduler_provider(&self) -> Option<&'static str> {
         match self {
-            Self::LocalAcceptance(_) => Some("codex"),
+            Self::LocalAcceptance(_) | Self::Production(_) => Some("codex"),
             _ => self.fixture_provider(),
         }
+    }
+
+    pub(super) fn production(&self) -> bool {
+        matches!(self, Self::Production(host) if !host.single_run())
+    }
+
+    pub(super) fn requires_chatgpt(&self) -> bool {
+        matches!(self, Self::Production(_)) || self.single_run()
     }
 }
 
@@ -259,6 +271,11 @@ impl Scheduler {
             let mut last_project = String::new();
             loop {
                 workers.retain(|handle| !handle.is_finished());
+                // One App Server owns the dedicated account store at a time.
+                if dispatch.production() && !workers.is_empty() && !service.lock().unwrap().stop {
+                    let _ = wake.recv_timeout(Duration::from_millis(250));
+                    continue;
+                }
                 let result = {
                     let mut service = service.lock().unwrap();
                     if service.stop {
