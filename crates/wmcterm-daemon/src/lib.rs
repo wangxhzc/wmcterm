@@ -14,6 +14,10 @@ mod review;
 mod tasks;
 
 #[cfg(target_os = "linux")]
+mod schedules;
+#[cfg(target_os = "linux")]
+mod workflow_runtime;
+#[cfg(target_os = "linux")]
 mod workflows;
 
 #[cfg(target_os = "linux")]

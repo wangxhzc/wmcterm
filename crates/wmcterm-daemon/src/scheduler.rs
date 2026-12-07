@@ -42,12 +42,14 @@ fn claim(
     let admitted = Instant::now();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let row = tx.query_row(
-        "SELECT t.id,t.project_id,e.id,n.id,n.worktree_id,a.definition_json,w.path,e.frozen_json,n.kind
+        "SELECT t.id,t.project_id,e.id,n.id,n.worktree_id,a.definition_json,w.path,e.frozen_json,n.kind,n.config_json,COALESCE(n.result_json,'null')
          FROM nodes n JOIN executions e ON n.execution_id=e.id JOIN tasks t ON e.task_id=t.id
          JOIN projects p ON t.project_id=p.id JOIN worktrees w ON n.worktree_id=w.id
          JOIN agent_revisions a ON a.id=n.agent_revision_id
+         JOIN workflow_revisions wr ON wr.id=e.workflow_revision_id
          WHERE n.state='ready' AND e.state='queued' AND e.desired_state='run' AND t.desired_state='run'
-          AND n.ready_at_ms<=?1 AND e.not_before_ms<=?1 AND p.state='enabled'
+          AND NOT EXISTS(SELECT 1 FROM workflow_execution_control c WHERE c.execution_id=e.id)
+          AND wr.revoked_ms IS NULL AND n.ready_at_ms<=?1 AND e.not_before_ms<=?1 AND p.state='enabled'
           AND w.state='ready' AND w.project_id=p.id AND w.id=e.primary_worktree_id
           AND json_extract(a.definition_json,'$.definition.provider')=?3 AND a.revoked_ms IS NULL
           AND (SELECT paused FROM scheduler_control WHERE singleton=1)=0
@@ -64,9 +66,21 @@ fn claim(
            WHERE rt.project_id=p.id AND r.state IN ('claimed','starting','running','waiting_input','stopping'))<2
          ORDER BY p.id<=?2,p.id,MIN(5,t.priority+MAX(0,(?1-e.created_ms)/300000)) DESC,e.created_ms,n.id LIMIT 1",
         params![time,last_project,provider],
-        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Vec<u8>>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?)),
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Vec<u8>>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,String>(9)?,r.get::<_,String>(10)?)),
     ).optional()?;
-    let Some((task, project, execution, node, worktree, definition, raw_path, frozen, kind)) = row
+    let Some((
+        task,
+        project,
+        execution,
+        node,
+        worktree,
+        definition,
+        raw_path,
+        frozen,
+        kind,
+        config,
+        binding_result,
+    )) = row
     else {
         return Ok(None);
     };
@@ -75,7 +89,7 @@ fn claim(
         [&node],
         |r| r.get(0),
     )?;
-    let definition: AgentDefinition = serde_json::from_value(
+    let mut definition: AgentDefinition = serde_json::from_value(
         serde_json::from_str::<serde_json::Value>(&definition)?["definition"].clone(),
     )?;
     ensure!(
@@ -83,9 +97,23 @@ fn claim(
         "invalid frozen Agent resources"
     );
     let frozen: serde_json::Value = serde_json::from_str(&frozen)?;
-    let spec = frozen["spec"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing frozen spec"))?;
+    let config: serde_json::Value = serde_json::from_str(&config)?;
+    if let Some(seconds) = config["timeout_seconds"].as_u64() {
+        let seconds = u32::try_from(seconds)?;
+        ensure!(
+            seconds > 0 && seconds <= definition.wall_seconds,
+            "invalid workflow timeout"
+        );
+        definition.wall_seconds = seconds;
+        definition.approval_seconds = definition.approval_seconds.min(seconds);
+    }
+    let binding_result: serde_json::Value = serde_json::from_str(&binding_result)?;
+    let spec = if config["workflow_v1"] == true {
+        binding_result["dispatch_prompt"].as_str()
+    } else {
+        frozen["spec"].as_str()
+    }
+    .ok_or_else(|| anyhow::anyhow!("missing frozen prompt"))?;
     let prompt = if definition.instructions.is_empty() {
         spec.to_owned()
     } else {
@@ -178,6 +206,12 @@ fn finish(
         )?;
         ensure!(released == 1, "missing worktree lease");
     }
+    let workflow: bool = tx.query_row(
+        "SELECT json_extract(frozen_json,'$.workflow_failure') IS NOT NULL
+        FROM executions WHERE id=?1",
+        [&claim.execution],
+        |row| row.get(0),
+    )?;
     let mut aggregate = task_state;
     if let Some(review) = &claim.review {
         tx.execute(
@@ -190,16 +224,22 @@ fn finish(
             aggregate = "awaiting_review";
         }
     }
-    tx.execute(
+    if workflow {
+        crate::workflow_runtime::complete_agent(&tx, &claim.node, &claim.run, task_state, time)?;
+        crate::workflow_runtime::advance(&tx, &claim.execution, time)?;
+    } else {
+        tx.execute(
+            "UPDATE nodes SET state=?1,finished_ms=CASE WHEN ?1='blocked' THEN NULL ELSE ?2 END,
+            revision=revision+1 WHERE id=?3",
+            params![task_state, time, claim.node],
+        )?;
+        tx.execute(
         "UPDATE executions SET state=?1,finished_ms=CASE WHEN ?1='blocked' THEN NULL ELSE ?2 END,revision=revision+1 WHERE id=?3",
         params![aggregate, time, claim.execution],
     )?;
-    tx.execute(
-        "UPDATE nodes SET state=?1,finished_ms=CASE WHEN ?1='blocked' THEN NULL ELSE ?2 END,revision=revision+1 WHERE id=?3",
-        params![task_state, time, claim.node],
-    )?;
-    tx.execute("UPDATE tasks SET state=?1,desired_state=CASE WHEN ?1='cancelled' THEN 'cancel' ELSE 'idle' END,updated_ms=?2,revision=revision+1 WHERE id=?3",
+        tx.execute("UPDATE tasks SET state=?1,desired_state=CASE WHEN ?1='cancelled' THEN 'cancel' ELSE 'idle' END,updated_ms=?2,revision=revision+1 WHERE id=?3",
         params![aggregate,time,claim.task])?;
+    }
     store::event(
         &tx,
         "run.ended",
@@ -324,6 +364,10 @@ impl Scheduler {
                     };
                     can_claim.and_then(|ready| {
                         if ready {
+                            if !dispatch.single_run() {
+                                crate::schedules::tick(&mut service.db, store::now(), provider)?;
+                            }
+                            crate::workflow_runtime::sweep(&mut service.db, store::now())?;
                             claim(
                                 &mut service.db,
                                 &epoch,

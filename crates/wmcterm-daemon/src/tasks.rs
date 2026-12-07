@@ -260,7 +260,7 @@ fn list_tasks(db: &Connection, p: &Value) -> Result<Value> {
     Ok(json!({"items":items,"next_page_token":next}))
 }
 
-fn create(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
+pub(super) fn create(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
     let project = uuid(p, "project_id")?;
     let state: String =
         tx.query_row("SELECT state FROM projects WHERE id=?1", [&project], |r| {
@@ -385,7 +385,7 @@ fn built_in(tx: &Transaction<'_>, project: &str) -> Result<String> {
         [workflow],|r|r.get(0))?)
 }
 
-fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Value> {
+pub(super) fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Value> {
     let task_id = uuid(p, "task_id")?;
     let task = read_task(tx, &task_id)?;
     let rev = task["revision"].as_i64().context("missing task revision")?;
@@ -418,11 +418,39 @@ fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Value> {
         );
         None
     };
-    let agent = uuid(p, "agent_revision_id")?;
-    ensure!(
-        get_revision(tx, &agent)?["project_id"] == project,
-        "invalid agent revision scope"
-    );
+    let workflow = if p["workflow_revision_id"].is_null() {
+        built_in(tx, project)?
+    } else {
+        uuid(p, "workflow_revision_id")?
+    };
+    let plan = crate::workflow_runtime::plan(tx, project, &workflow, &p["inputs"])?;
+    if let Some(parent) = &parent {
+        let was_workflow: bool = tx.query_row(
+            "SELECT json_extract(frozen_json,'$.workflow_failure') IS NOT NULL FROM executions WHERE id=?1",
+            [parent],|row|row.get(0))?;
+        ensure!(
+            !was_workflow || plan.is_some(),
+            "invalid_state: workflow retry requires an explicit workflow revision"
+        );
+    }
+    let agent = if plan.is_some() {
+        ensure!(
+            p["agent_revision_id"].is_null(),
+            "invalid_params: workflow pins its Agent revisions"
+        );
+        None
+    } else {
+        ensure!(
+            p["inputs"].is_null(),
+            "invalid_params: root inputs require a workflow"
+        );
+        let agent = uuid(p, "agent_revision_id")?;
+        ensure!(
+            get_revision(tx, &agent)?["project_id"] == project,
+            "invalid agent revision scope"
+        );
+        Some(agent)
+    };
     let worktree = if !p["worktree_id"].is_null() {
         uuid(p, "worktree_id")?
     } else if let Some(requested) = task["requested_worktree_id"].as_str() {
@@ -458,41 +486,54 @@ fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Value> {
         "worktree binding does not match Git metadata"
     );
     let oid = wmcterm_git::resolve_commit(&dir, "HEAD")?;
-    let workflow = built_in(tx, project)?;
-    if !p["workflow_revision_id"].is_null() {
-        ensure!(
-            uuid(p, "workflow_revision_id")? == workflow,
-            "unsupported workflow revision"
-        );
-    }
     let execution = Uuid::new_v4().to_string();
-    let node = Uuid::new_v4().to_string();
+    let node = plan
+        .as_ref()
+        .and_then(|plan| plan.nodes.first())
+        .map(|node| node.id.clone())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
     let timestamp = now();
     let due = p["not_before_ms"]
         .as_i64()
         .unwrap_or(timestamp)
         .max(timestamp + if retry { 5_000 } else { 0 });
-    let input = json!({"task_revision":rev,"spec":task["spec"],"agent_revision_id":agent,"worktree_id":worktree});
+    let mut input = json!({"task_revision":rev,"spec":task["spec"],"agent_revision_id":agent,"worktree_id":worktree});
+    if let Some(plan) = &plan {
+        input["workflow_failure"] = serde_json::to_value(plan.failure)?;
+        input["workflow_inputs"] = serde_json::to_value(&plan.inputs)?;
+        input["max_parallel"] = json!(plan.max_parallel);
+    }
     tx.execute("INSERT INTO executions (id,task_id,workflow_revision_id,execution_no,primary_worktree_id,parent_execution_id,base_oid,frozen_json,
           state,desired_state,not_before_ms,created_ms)
         VALUES (?1,?2,?3,(SELECT COALESCE(MAX(execution_no),0)+1 FROM executions WHERE task_id=?2),?4,?5,?6,?7,'queued','run',?8,?9)",
         params![execution,task_id,workflow,worktree,parent,oid,input.to_string(),due,timestamp])?;
-    tx.execute("INSERT INTO nodes (id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
+    if let Some(plan) = &plan {
+        plan.insert_nodes(tx, &execution, &worktree, due)?;
+    } else {
+        tx.execute("INSERT INTO nodes (id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
         VALUES (?1,?2,'agent',?3,?4,'agent','ready','{}',?5)",params![node,execution,worktree,agent,due])?;
+    }
     tx.execute("UPDATE tasks SET state='queued',desired_state='run',revision=revision+1,updated_ms=?1 WHERE id=?2",
         params![timestamp,task_id])?;
+    if plan.is_some() {
+        crate::workflow_runtime::advance(tx, &execution, timestamp)?;
+    }
+    let queued = read_task(tx, &task_id)?;
+    let enqueued_revision = queued["revision"]
+        .as_i64()
+        .context("missing task revision")?;
     let event = store::event(
         tx,
         "task.enqueued",
         "task",
         &task_id,
-        rev + 1,
+        enqueued_revision,
         project,
-        &json!({"execution_id":execution,"node_id":node,"state":"queued"}),
+        &json!({"execution_id":execution,"node_id":node,"state":queued["state"]}),
     )?;
     Ok(
-        json!({"task_id":task_id,"execution_id":execution,"node_id":node,"revision":rev+1,
-        "state":"queued","event_seq":event,"dispatch_enabled":false}),
+        json!({"task_id":task_id,"execution_id":execution,"node_id":node,"revision":enqueued_revision,
+        "state":queued["state"],"event_seq":event,"dispatch_enabled":false}),
     )
 }
 
@@ -523,17 +564,24 @@ fn cancel(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
             json!({"task_id":id,"execution_id":execution,"revision":rev+1,"state":"cancelling","event_seq":event}),
         );
     }
+    let is_workflow: bool = tx.query_row(
+        "SELECT json_extract(frozen_json,'$.workflow_failure') IS NOT NULL
+        FROM executions WHERE id=?1",
+        [&execution],
+        |row| row.get(0),
+    )?;
     ensure!(
-        task["state"] == "queued",
-        "invalid_state: expected queued or running execution"
+        task["state"] == "queued"
+            || is_workflow && matches!(task["state"].as_str(), Some("awaiting_review" | "blocked")),
+        "invalid_state: expected cancellable execution"
     );
     let changed=tx.execute("UPDATE executions SET desired_state='cancel',state='cancelled',revision=revision+1,finished_ms=?1
-        WHERE id=?2 AND state='queued' AND NOT EXISTS(SELECT 1 FROM runs r JOIN nodes n ON n.id=r.node_id
+        WHERE id=?2 AND NOT EXISTS(SELECT 1 FROM runs r JOIN nodes n ON n.id=r.node_id
          WHERE n.execution_id=?2 AND r.state IN ('claimed','starting','running','waiting_input','stopping','uncertain'))",
         params![timestamp,execution])?;
     ensure!(
         changed == 1,
-        "invalid_state: cancel must be handled by runner"
+        "invalid_state: cancel requires verified Runner cleanup"
     );
     tx.execute(
         "UPDATE reviews SET state='failed',revision=revision+1,updated_ms=?1 WHERE state='queued'
@@ -541,7 +589,7 @@ fn cancel(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
         params![timestamp, execution],
     )?;
     tx.execute("UPDATE nodes SET state='cancelled',revision=revision+1,finished_ms=?1 WHERE execution_id=?2
-        AND state IN ('pending','ready')", params![timestamp,execution])?;
+        AND state IN ('pending','ready','waiting_input','blocked')", params![timestamp,execution])?;
     tx.execute("UPDATE tasks SET state='cancelled',desired_state='cancel',revision=revision+1,updated_ms=?1 WHERE id=?2",
         params![timestamp,id])?;
     let event = store::event(
@@ -559,14 +607,25 @@ fn cancel(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
 }
 
 fn read_execution(db: &Connection, id: &str) -> Result<Value> {
-    let mut value=db.query_row("SELECT task_id,workflow_revision_id,primary_worktree_id,base_oid,state,revision,not_before_ms
+    let mut value=db.query_row("SELECT task_id,workflow_revision_id,primary_worktree_id,base_oid,state,revision,not_before_ms,
+        json_extract(frozen_json,'$.workflow_failure') IS NOT NULL,
+        EXISTS(SELECT 1 FROM workflow_execution_control c WHERE c.execution_id=executions.id)
         FROM executions WHERE id=?1",[id],|r|Ok(json!({"id":id,"task_id":r.get::<_,String>(0)?,
             "workflow_revision_id":r.get::<_,String>(1)?,"primary_worktree_id":r.get::<_,Option<String>>(2)?,
             "base_oid":r.get::<_,String>(3)?,"state":r.get::<_,String>(4)?,"revision":r.get::<_,i64>(5)?,
-            "not_before_ms":r.get::<_,i64>(6)?})))?;
-    let mut stmt=db.prepare("SELECT id,node_key,worktree_id,agent_revision_id,state FROM nodes WHERE execution_id=?1 ORDER BY node_key")?;
+            "not_before_ms":r.get::<_,i64>(6)?,"workflow":r.get::<_,bool>(7)?,"paused":r.get::<_,bool>(8)?})))?;
+    let mut stmt=db.prepare("SELECT id,node_key,worktree_id,agent_revision_id,state,kind,revision,COALESCE(result_json,'null') FROM nodes WHERE execution_id=?1 ORDER BY node_key")?;
     value["nodes"]=json!(stmt.query_map([id],|r| Ok(json!({"id":r.get::<_,String>(0)?,"key":r.get::<_,String>(1)?,
         "worktree_id":r.get::<_,Option<String>>(2)?,"agent_revision_id":r.get::<_,Option<String>>(3)?,
-        "state":r.get::<_,String>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
+        "state":r.get::<_,String>(4)?,"kind":r.get::<_,String>(5)?,"revision":r.get::<_,i64>(6)?,
+        "result": serde_json::from_str::<Value>(&r.get::<_,String>(7)?).map_err(|error|
+            rusqlite::Error::FromSqlConversionFailure(7,rusqlite::types::Type::Text,Box::new(error)))?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
+    let mut stmt = db.prepare("SELECT parent_id,child_id FROM node_edges WHERE execution_id=?1 ORDER BY parent_id,child_id")?;
+    value["edges"] = json!(
+        stmt.query_map([id], |row| Ok(
+            json!({"parent_id":row.get::<_,String>(0)?,"child_id":row.get::<_,String>(1)?})
+        ))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    );
     Ok(value)
 }

@@ -77,6 +77,16 @@ pub(super) fn dispatch(
         "review.start" => store::mutate(db, namespace, method, p, |tx| {
             let snapshot = uuid(p, "snapshot_id")?;
             let execution = uuid(p, "execution_id")?;
+            let workflow: bool = tx.query_row(
+                "SELECT json_extract(frozen_json,'$.workflow_failure') IS NOT NULL
+                FROM executions WHERE id=?1",
+                [&execution],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                !workflow,
+                "invalid_state: Workflow reviews must be executed by their frozen graph"
+            );
             let agent = uuid(p, "agent_revision_id")?;
             let (task,project,tree,state,expected):(String,String,String,String,i64)=tx.query_row(
                 "SELECT t.id,d.project_id,d.worktree_id,e.state,e.revision FROM diff_snapshots d

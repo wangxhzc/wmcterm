@@ -1,0 +1,696 @@
+//! Transactional execution of the primary-worktree subset of the Workflow DSL.
+
+use crate::{
+    service::{Service, revision, uuid},
+    store::{self, now},
+};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+use wmcterm_orchestration::workflow::{
+    Binding, Failure, Gate, Kind, Output, Scalar, ValueType, Workflow, Workspace, render_template,
+};
+
+pub(super) struct Plan {
+    pub failure: Failure,
+    pub max_parallel: u32,
+    pub inputs: BTreeMap<String, Scalar>,
+    pub nodes: Vec<PlannedNode>,
+}
+
+pub(super) struct PlannedNode {
+    pub id: String,
+    key: String,
+    agent: Option<Uuid>,
+    config: Value,
+    parents: Vec<String>,
+}
+
+struct Inputs<'a> {
+    root: &'a BTreeMap<String, Scalar>,
+    outputs: &'a BTreeMap<String, Value>,
+}
+impl Inputs<'_> {
+    fn resolve(&self, binding: &Binding) -> Result<Scalar> {
+        if let Some(value) = &binding.value {
+            return Ok(value.clone());
+        }
+        let reference = binding
+            .reference
+            .as_deref()
+            .context("missing frozen reference")?;
+        if let Some(key) = reference.strip_prefix("inputs.") {
+            return self
+                .root
+                .get(key)
+                .cloned()
+                .context("missing frozen workflow input");
+        }
+        if let ["nodes", node, "outputs", output] =
+            reference.split('.').collect::<Vec<_>>().as_slice()
+            && let Some(value) = self.outputs.get(*node).and_then(|v| v.get(*output))
+        {
+            return Ok(serde_json::from_value(value.clone())?);
+        }
+        binding
+            .default
+            .clone()
+            .context("missing verified ancestor output")
+    }
+}
+
+fn condition(expression: &Value, inputs: &Inputs<'_>) -> Result<bool> {
+    let (op, operands) = expression
+        .as_object()
+        .and_then(|object| object.iter().next())
+        .context("missing compiled condition")?;
+    if op == "not" {
+        return condition(operands, inputs).map(|value| !value);
+    }
+    let args = operands.as_array().context("missing compiled operands")?;
+    if matches!(op.as_str(), "all" | "any") {
+        // Every operand is evaluated against the frozen graph inputs.
+        let results = args
+            .iter()
+            .map(|arg| condition(arg, inputs))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(if op == "all" {
+            results.into_iter().all(|v| v)
+        } else {
+            results.into_iter().any(|v| v)
+        });
+    }
+    ensure!(args.len() == 2, "invalid frozen comparison");
+    let left = inputs.resolve(&serde_json::from_value(args[0].clone())?)?;
+    let right = inputs.resolve(&serde_json::from_value(args[1].clone())?)?;
+    match (op.as_str(), &left, &right) {
+        ("eq", _, _) => Ok(left == right),
+        ("ne", _, _) => Ok(left != right),
+        ("lt", Scalar::Int(a), Scalar::Int(b)) => Ok(a < b),
+        ("le", Scalar::Int(a), Scalar::Int(b)) => Ok(a <= b),
+        ("gt", Scalar::Int(a), Scalar::Int(b)) => Ok(a > b),
+        ("ge", Scalar::Int(a), Scalar::Int(b)) => Ok(a >= b),
+        _ => bail!("invalid frozen comparison"),
+    }
+}
+
+fn scalar_text(value: &Scalar) -> String {
+    match value {
+        Scalar::Text(value) => value.clone(),
+        Scalar::Bool(value) => value.to_string(),
+        Scalar::Int(value) => value.to_string(),
+    }
+}
+
+pub(super) fn plan(
+    db: &Connection,
+    project: &str,
+    revision: &str,
+    args: &Value,
+) -> Result<Option<Plan>> {
+    let (key, compiled): (String, String) = db.query_row(
+        "SELECT w.key,r.ir_json FROM workflow_revisions r JOIN workflows w ON w.id=r.workflow_id
+         WHERE r.id=?1 AND w.project_id=?2 AND r.published_ms IS NOT NULL AND r.revoked_ms IS NULL AND w.archived_ms IS NULL",
+        params![revision,project], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).context("invalid_state: workflow revision unavailable to project")?;
+    if key == "single_agent" {
+        return Ok(None);
+    }
+    let workflow: Workflow = serde_json::from_str(&compiled)?;
+    ensure!(
+        workflow.compiler_version == 1 && workflow.schema == 1,
+        "invalid_state: unsupported compiled workflow"
+    );
+    let inputs = if args.is_null() {
+        BTreeMap::new()
+    } else {
+        serde_json::from_value(args.clone())?
+    };
+    let inputs = workflow.freeze_inputs(inputs)?;
+    ensure!(
+        serde_json::to_vec(&inputs)?.len() <= 128 * 1024,
+        "workflow inputs are too large"
+    );
+    let mut ids = BTreeMap::new();
+    let mut nodes = Vec::new();
+    let mut active_agent = false;
+    for compiled in workflow.nodes {
+        let node = compiled.node;
+        ensure!(
+            (node.kind == Kind::Agent && node.workspace == Workspace::TaskWrite)
+                || (node.kind == Kind::Gate && node.gate == Some(Gate::OperatorApproval)),
+            "invalid_state: nodes.{} executor is unavailable",
+            node.id
+        );
+        ensure!(
+            node.retry.is_none(),
+            "invalid_state: nodes.{} requires automatic retry support",
+            node.id
+        );
+        ensure!(
+            node.outputs.values().all(|output| {
+                matches!(
+                    (output.source.as_str(), output.kind),
+                    ("result.status", ValueType::String) | ("result.succeeded", ValueType::Bool)
+                )
+            }),
+            "invalid_state: nodes.{} requires an unsupported artifact executor",
+            node.id
+        );
+        let agent = compiled.agent.map(|agent| agent.revision_id);
+        if let Some(agent) = &agent {
+            let valid: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_revisions r JOIN agent_definitions d ON d.id=r.definition_id
+                 WHERE r.id=?1 AND d.project_id=?2 AND r.revoked_ms IS NULL AND d.archived_ms IS NULL AND r.published_ms IS NOT NULL)",
+                params![agent.to_string(),project], |row| row.get(0))?;
+            ensure!(
+                valid,
+                "invalid_state: nodes.{} pins an unavailable Agent",
+                node.id
+            );
+            active_agent = true;
+        }
+        let id = Uuid::new_v4().to_string();
+        let parents = node
+            .needs
+            .iter()
+            .map(|key| ids.get(key).cloned().context("invalid topological order"))
+            .collect::<Result<Vec<_>>>()?;
+        let allowed: Vec<_> = node
+            .allow_skipped
+            .iter()
+            .map(|key| ids.get(key).cloned().context("invalid skip edge"))
+            .collect::<Result<Vec<_>>>()?;
+        ids.insert(node.id.clone(), id.clone());
+        nodes.push(PlannedNode {
+            id, key: node.id, agent, parents,
+            config: json!({"workflow_v1":true,"when":node.when,"prompt_template":node.prompt,
+                           "timeout_seconds":node.timeout_seconds,"allow_skipped":allowed,"bindings":node.inputs,"outputs":node.outputs}),
+        });
+    }
+    ensure!(
+        active_agent,
+        "invalid_state: workflow requires an Agent node"
+    );
+    Ok(Some(Plan {
+        failure: workflow.failure,
+        max_parallel: workflow.max_parallel,
+        inputs,
+        nodes,
+    }))
+}
+
+impl Plan {
+    pub(super) fn insert_nodes(
+        &self,
+        tx: &Transaction<'_>,
+        execution: &str,
+        worktree: &str,
+        due: i64,
+    ) -> Result<()> {
+        for node in &self.nodes {
+            let kind = if node.agent.is_some() {
+                "agent"
+            } else {
+                "gate"
+            };
+            tx.execute("INSERT INTO nodes(id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
+                VALUES (?1,?2,?3,?4,?5,?6,'pending',?7,?8)",
+                params![node.id,execution,node.key,node.agent.as_ref().map(|_| worktree),
+                    node.agent.map(|id|id.to_string()),kind,node.config.to_string(),due])?;
+            for parent in &node.parents {
+                tx.execute(
+                    "INSERT INTO node_edges VALUES (?1,?2,?3)",
+                    params![execution, parent, node.id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct RuntimeNode {
+    id: String,
+    key: String,
+    kind: String,
+    state: String,
+    config: Value,
+    result: Value,
+    prepared_prompt: Option<String>,
+    due: i64,
+}
+
+fn prepare_node(node: &mut RuntimeNode, inputs: &Inputs<'_>) -> Result<bool> {
+    if !node.config["when"].is_null() && !condition(&node.config["when"], inputs)? {
+        return Ok(false);
+    }
+    let bindings: BTreeMap<String, Binding> =
+        serde_json::from_value(node.config["bindings"].clone())?;
+    let arguments = bindings
+        .iter()
+        .map(|(key, binding)| Ok((key.clone(), inputs.resolve(binding)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    if let Some(template) = node.config["prompt_template"].as_str() {
+        node.prepared_prompt = Some(render_template(template, |reference| {
+            let value = if let Some(key) = reference.strip_prefix("inputs.") {
+                inputs.root.get(key)
+            } else if let Some(key) = reference.strip_prefix("node_inputs.") {
+                arguments.get(key)
+            } else {
+                None
+            };
+            Ok(scalar_text(value.context("missing frozen prompt binding")?))
+        })?);
+    }
+    Ok(true)
+}
+
+pub(super) fn complete_agent(
+    tx: &Transaction<'_>,
+    node: &str,
+    run: &str,
+    state: &str,
+    time: i64,
+) -> Result<()> {
+    let config: String =
+        tx.query_row("SELECT config_json FROM nodes WHERE id=?1", [node], |row| {
+            row.get(0)
+        })?;
+    let config: Value = serde_json::from_str(&config)?;
+    let declarations: BTreeMap<String, Output> = serde_json::from_value(config["outputs"].clone())?;
+    let mut outputs = BTreeMap::new();
+    if state == "succeeded" {
+        for (alias, declaration) in declarations {
+            let value = match declaration.source.as_str() {
+                "result.status" => json!(state),
+                "result.succeeded" => json!(true),
+                _ => bail!("unknown verified result projection"),
+            };
+            outputs.insert(alias, value);
+        }
+    }
+    tx.execute(
+        "UPDATE nodes SET state=?1,result_json=?2,
+        finished_ms=CASE WHEN ?1='blocked' THEN NULL ELSE ?3 END,revision=revision+1 WHERE id=?4",
+        params![
+            state,
+            json!({"run_id":run,"outputs":outputs}).to_string(),
+            time,
+            node
+        ],
+    )?;
+    Ok(())
+}
+
+fn set_node(
+    tx: &Transaction<'_>,
+    node: &mut RuntimeNode,
+    state: &str,
+    reason: &str,
+    project: &str,
+    time: i64,
+) -> Result<()> {
+    let terminal = matches!(state, "succeeded" | "failed" | "cancelled" | "skipped");
+    let due = if state == "waiting_input" {
+        time + node.config["timeout_seconds"].as_i64().unwrap_or(300) * 1000
+    } else {
+        node.due
+    };
+    let updated = json!({"state":state,"reason_code":reason});
+    let mut result = updated.clone();
+    if let Some(prompt) = node.prepared_prompt.take() {
+        result["dispatch_prompt"] = json!(prompt);
+    }
+    let revision: i64 = tx.query_row(
+        "UPDATE nodes SET state=?1,revision=revision+1,result_json=?2,finished_ms=?3,ready_at_ms=?4 WHERE id=?5 RETURNING revision",
+        params![state,result.to_string(),terminal.then_some(time),due,node.id], |row| row.get(0),
+    )?;
+    store::event(
+        tx,
+        "workflow.node_transition",
+        "node",
+        &node.id,
+        revision,
+        project,
+        &updated,
+    )?;
+    state.clone_into(&mut node.state);
+    node.result = result;
+    node.due = due;
+    Ok(())
+}
+
+/// Evaluate durable readiness. No provider, Git or filesystem work runs here.
+pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Result<()> {
+    let (project, task, previous, desired, revoked, failure, not_before, control, frozen): (
+        String,
+        String,
+        String,
+        String,
+        bool,
+        String,
+        i64,
+        bool,
+        String,
+    ) = tx.query_row(
+        "SELECT t.project_id,t.id,e.state,e.desired_state,r.revoked_ms IS NOT NULL,
+            json_extract(e.frozen_json,'$.workflow_failure'),e.not_before_ms,
+            p.state='enabled' AND (SELECT paused FROM scheduler_control WHERE singleton=1)=0
+            AND NOT EXISTS(SELECT 1 FROM workflow_execution_control c WHERE c.execution_id=e.id),e.frozen_json
+            FROM executions e JOIN tasks t ON t.id=e.task_id JOIN projects p ON p.id=t.project_id
+            JOIN workflow_revisions r ON r.id=e.workflow_revision_id WHERE e.id=?1",
+        [execution],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+            ))
+        },
+    )?;
+    let frozen: Value = serde_json::from_str(&frozen)?;
+    let root = serde_json::from_value(frozen["workflow_inputs"].clone())?;
+    let mut statement = tx.prepare("SELECT id,kind,state,config_json,ready_at_ms,node_key,COALESCE(result_json,'null') FROM nodes WHERE execution_id=?1 ORDER BY node_key")?;
+    let mut nodes = statement
+        .query_map([execution], |row| {
+            let config: String = row.get(3)?;
+            Ok(RuntimeNode {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                state: row.get(2)?,
+                config: serde_json::from_str(&config).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?,
+                due: row.get(4)?,
+                key: row.get(5)?,
+                result: serde_json::from_str(&row.get::<_, String>(6)?).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        6,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?,
+                prepared_prompt: None,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut edges = BTreeMap::<String, Vec<String>>::new();
+    let mut statement = tx.prepare("SELECT child_id,parent_id FROM node_edges WHERE execution_id=?1 ORDER BY child_id,parent_id")?;
+    for edge in statement.query_map([execution], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (child, parent) = edge?;
+        edges.entry(child).or_default().push(parent);
+    }
+
+    // A locally acknowledged decision can advance the graph while the
+    // Scheduler is paused, but readiness waits for current admission.
+    loop {
+        let states: BTreeMap<_, _> = nodes
+            .iter()
+            .map(|node| (node.id.clone(), node.state.clone()))
+            .collect();
+        let outputs = nodes
+            .iter()
+            .filter(|node| node.state == "succeeded" && node.result["outputs"].is_object())
+            .map(|node| (node.key.clone(), node.result["outputs"].clone()))
+            .collect();
+        let inputs = Inputs {
+            root: &root,
+            outputs: &outputs,
+        };
+        let failed = states.values().any(|state| state == "failed");
+        let uncertain = states.values().any(|state| state == "blocked");
+        let mut changed = false;
+        for node in &mut nodes {
+            let decision = if matches!(node.state.as_str(), "pending" | "ready" | "waiting_input")
+                && (desired == "cancel" || failed && failure == "cancel_remaining")
+            {
+                Some(("cancelled", "dispatch_cancelled"))
+            } else if node.state == "waiting_input" && node.due <= time {
+                Some(("blocked", "gate_timed_out"))
+            } else if matches!(node.state.as_str(), "pending" | "ready" | "waiting_input")
+                && revoked
+            {
+                Some(("blocked", "workflow_revision_revoked"))
+            } else if node.state != "pending" || uncertain {
+                None
+            } else {
+                let empty = Vec::new();
+                let parents = edges.get(&node.id).unwrap_or(&empty);
+                let skipped = node.config["allow_skipped"]
+                    .as_array()
+                    .context("missing skip policy")?;
+                let allowed_skip =
+                    |parent: &String| skipped.iter().any(|id| id.as_str() == Some(parent));
+                if parents.iter().any(|id| {
+                    matches!(states[id].as_str(), "failed" | "cancelled")
+                        || states[id] == "skipped" && !allowed_skip(id)
+                }) {
+                    Some(("cancelled", "dependency_failed"))
+                } else if control
+                    && time >= not_before
+                    && parents.iter().all(|id| {
+                        states[id] == "succeeded" || states[id] == "skipped" && allowed_skip(id)
+                    })
+                {
+                    match prepare_node(node, &inputs) {
+                        Ok(false) => Some(("skipped", "condition_false")),
+                        Ok(true) if node.kind == "gate" => {
+                            Some(("waiting_input", "operator_decision_required"))
+                        }
+                        Ok(true) => Some(("ready", "dependencies_satisfied")),
+                        Err(_) => Some(("blocked", "workflow_input_unavailable")),
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((state, reason)) = decision {
+                set_node(tx, node, state, reason, &project, time)?;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let has = |state: &str| nodes.iter().any(|node| node.state == state);
+    let outcome = if has("running") || has("cancelling") {
+        if desired == "cancel" {
+            "cancelling"
+        } else {
+            "running"
+        }
+    } else if has("blocked") {
+        "blocked"
+    } else if desired == "cancel" {
+        "cancelled"
+    } else if has("ready") {
+        "queued"
+    } else if has("waiting_input") {
+        "awaiting_review"
+    } else if has("pending") {
+        "queued"
+    } else if has("failed")
+        || has("cancelled")
+        || !nodes
+            .iter()
+            .any(|node| node.kind == "agent" && node.state == "succeeded")
+    {
+        "failed"
+    } else {
+        "succeeded"
+    };
+    if outcome != previous {
+        let terminal = matches!(outcome, "succeeded" | "failed" | "cancelled");
+        let revision: i64 = tx.query_row("UPDATE executions SET state=?1,finished_ms=?2,revision=revision+1 WHERE id=?3 RETURNING revision",
+            params![outcome,terminal.then_some(time),execution], |row| row.get(0))?;
+        tx.execute("UPDATE tasks SET state=?1,desired_state=CASE WHEN ?1='cancelled' THEN 'cancel' WHEN ?2 THEN 'idle' ELSE desired_state END,
+                   revision=revision+1,updated_ms=?3 WHERE id=?4",params![outcome,terminal,time,task])?;
+        store::event(
+            tx,
+            "workflow.execution_transition",
+            "execution",
+            execution,
+            revision,
+            &project,
+            &json!({"state":outcome}),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn sweep(db: &mut Connection, time: i64) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut statement = tx.prepare(
+        "SELECT e.id FROM executions e JOIN workflow_revisions r ON r.id=e.workflow_revision_id
+         JOIN tasks t ON t.id=e.task_id JOIN projects p ON p.id=t.project_id
+         WHERE e.state IN ('queued','running','awaiting_review','cancelling')
+          AND json_extract(e.frozen_json,'$.workflow_failure') IS NOT NULL AND (
+              r.revoked_ms IS NOT NULL OR
+              EXISTS(SELECT 1 FROM nodes n WHERE n.execution_id=e.id AND n.state='waiting_input' AND n.ready_at_ms<=?1) OR
+              (e.not_before_ms<=?1 AND p.state='enabled' AND (SELECT paused FROM scheduler_control WHERE singleton=1)=0
+                AND NOT EXISTS(SELECT 1 FROM workflow_execution_control c WHERE c.execution_id=e.id)
+                AND EXISTS(SELECT 1 FROM nodes n WHERE n.execution_id=e.id AND n.state='pending'
+                 AND NOT EXISTS(SELECT 1 FROM node_edges d JOIN nodes a ON a.id=d.parent_id WHERE d.child_id=n.id
+                  AND a.state IN ('pending','ready','running','cancelling','waiting_input','retry_wait')))))
+         ORDER BY e.created_ms,e.id LIMIT 32")?;
+    let ids = statement
+        .query_map([time], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    for id in ids {
+        advance(&tx, &id, time)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn dispatch(service: &mut Service, ns: &str, method: &str, p: &Value) -> Result<Value> {
+    let id = uuid(p, "node_id")?;
+    match method {
+        "gate.get" => gate(&service.db, &id),
+        "gate.resolve" => store::mutate(&mut service.db, ns, method, p, |tx| {
+            let previous = gate(tx, &id)?;
+            ensure!(
+                previous["execution_id"] == uuid(p, "execution_id")?,
+                "invalid_params: gate binding does not match Execution"
+            );
+            revision(
+                p,
+                previous["revision"]
+                    .as_i64()
+                    .context("missing gate revision")?,
+            )?;
+            let time = now();
+            ensure!(
+                previous["state"] == "waiting_input"
+                    && previous["desired_state"] == "run"
+                    && previous["revoked"] == false
+                    && previous["deadline_ms"]
+                        .as_i64()
+                        .is_some_and(|deadline| deadline > time),
+                "invalid_state: gate is not actionable"
+            );
+            let action = p["decision"].as_str().context("invalid gate decision")?;
+            let state = match action {
+                "approve" => "succeeded",
+                "reject" | "changes_requested" => "failed",
+                _ => bail!("invalid_params: unsupported gate decision"),
+            };
+            let project = previous["project_id"]
+                .as_str()
+                .context("gate project missing")?;
+            let execution = previous["execution_id"]
+                .as_str()
+                .context("gate execution missing")?;
+            let decision = json!({"decision":action,"decided_ms":time,"execution_id":execution});
+            let rev: i64 = tx.query_row(
+                "UPDATE nodes SET state=?1,revision=revision+1,result_json=?2,finished_ms=?3 WHERE id=?4 RETURNING revision",
+                params![state,decision.to_string(),time,id],|row| row.get(0),
+            )?;
+            store::event(
+                tx,
+                "workflow.gate_decided",
+                "node",
+                &id,
+                rev,
+                project,
+                &decision,
+            )?;
+            advance(tx, execution, time)?;
+            gate(tx, &id)
+        }),
+        _ => bail!("method_not_found"),
+    }
+}
+
+fn gate(db: &Connection, id: &str) -> Result<Value> {
+    db.query_row(
+        "SELECT e.id,t.project_id,n.state,n.revision,n.ready_at_ms,n.result_json,e.desired_state,r.revoked_ms IS NOT NULL
+         FROM nodes n JOIN executions e ON e.id=n.execution_id JOIN tasks t ON t.id=e.task_id
+         JOIN workflow_revisions r ON r.id=e.workflow_revision_id
+         WHERE n.id=?1 AND n.kind='gate' AND json_extract(n.config_json,'$.workflow_v1')=1",
+        [id], |row| {
+            let result: Option<String> = row.get(5)?;
+            let result = result.map(|value|serde_json::from_str::<Value>(&value).map_err(|error|
+                rusqlite::Error::FromSqlConversionFailure(5,rusqlite::types::Type::Text,Box::new(error)))).transpose()?;
+            Ok(json!({"id":id,"execution_id":row.get::<_,String>(0)?,"project_id":row.get::<_,String>(1)?,
+                      "state":row.get::<_,String>(2)?,"revision":row.get::<_,i64>(3)?,"deadline_ms":row.get::<_,i64>(4)?,
+                      "result":result,"desired_state":row.get::<_,String>(6)?,"revoked":row.get::<_,bool>(7)?}))
+        },
+    ).optional()?.context("invalid_state: operator gate not found")
+}
+
+pub(super) fn control(service: &mut Service, ns: &str, method: &str, p: &Value) -> Result<Value> {
+    let execution = uuid(p, "execution_id")?;
+    let pause = method == "execution.pause";
+    store::mutate(&mut service.db, ns, method, p, |tx| {
+        let (current, project, state): (i64, String, String) = tx.query_row(
+            "SELECT e.revision,t.project_id,e.state FROM executions e JOIN tasks t ON t.id=e.task_id
+             WHERE e.id=?1 AND json_extract(e.frozen_json,'$.workflow_failure') IS NOT NULL",
+            [&execution], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).context("invalid_state: expected a Workflow Execution")?;
+        revision(p, current)?;
+        ensure!(
+            matches!(state.as_str(), "queued" | "running" | "awaiting_review"),
+            "invalid_state: Execution has no pausable dispatch"
+        );
+        let time = now();
+        let changed = if pause {
+            tx.execute(
+                "INSERT INTO workflow_execution_control VALUES (?1,?2) ON CONFLICT DO NOTHING",
+                params![execution, time],
+            )?
+        } else {
+            tx.execute(
+                "DELETE FROM workflow_execution_control WHERE execution_id=?1",
+                [&execution],
+            )?
+        };
+        ensure!(
+            changed == 1,
+            "invalid_state: dispatch already has requested pause state"
+        );
+        tx.execute(
+            "UPDATE executions SET revision=revision+1 WHERE id=?1",
+            [&execution],
+        )?;
+        store::event(
+            tx,
+            if pause {
+                "workflow.paused"
+            } else {
+                "workflow.resumed"
+            },
+            "execution",
+            &execution,
+            current + 1,
+            &project,
+            &json!({"paused":pause}),
+        )?;
+        if !pause {
+            advance(tx, &execution, time)?;
+        }
+        let current: i64 = tx.query_row(
+            "SELECT revision FROM executions WHERE id=?1",
+            [&execution],
+            |row| row.get(0),
+        )?;
+        Ok(json!({"id":execution,"paused":pause,"revision":current}))
+    })
+}

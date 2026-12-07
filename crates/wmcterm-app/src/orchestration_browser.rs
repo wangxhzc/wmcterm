@@ -15,6 +15,22 @@ pub(crate) enum View {
         revision: i64,
         parent: Option<String>,
     },
+    WorkflowCatalog {
+        task: String,
+        project: String,
+        revision: i64,
+        parent: Option<String>,
+        page: Option<String>,
+    },
+    WorkflowDag {
+        execution: String,
+        task: String,
+    },
+    WorkflowNode {
+        execution: String,
+        task: String,
+        id: String,
+    },
     Run {
         id: String,
         task: String,
@@ -64,6 +80,9 @@ impl View {
             Self::Tasks(_) => ("Tasks", "任务"),
             Self::Task(_) => ("Task and execution", "任务与执行批次"),
             Self::Agents { .. } => ("Select an Agent revision", "选择 Agent 修订版"),
+            Self::WorkflowCatalog { .. } => ("Workflow revisions", "工作流修订版"),
+            Self::WorkflowDag { .. } => ("Workflow dependencies", "工作流依赖"),
+            Self::WorkflowNode { .. } => ("Workflow node", "工作流节点"),
             Self::Run { .. } => ("Run and transcript", "运行与记录"),
             Self::Snapshots { .. } => ("Diff snapshots", "变更快照"),
             Self::Diff { .. } => ("Changed files", "变更文件"),
@@ -92,6 +111,12 @@ pub(crate) enum Action {
 pub(crate) enum Prompt {
     TaskTitle(String),
     TaskSpec(String, String),
+    WorkflowInputs {
+        task: String,
+        revision: i64,
+        workflow: String,
+        parent: Option<String>,
+    },
     Reconcile {
         run: String,
         revision: i64,
@@ -124,6 +149,11 @@ impl Prompt {
         match self {
             Self::TaskTitle(_) => label(lang, "Task title", "任务标题"),
             Self::TaskSpec(..) => label(lang, "Task instructions", "任务说明"),
+            Self::WorkflowInputs { .. } => label(
+                lang,
+                "Workflow inputs as JSON",
+                "以 JSON 对象输入工作流参数",
+            ),
             Self::Reconcile { .. } => label(
                 lang,
                 "Record the checked effects and authorize release",
@@ -157,6 +187,30 @@ impl Prompt {
                  "title":title,"spec":input}),
                 View::Tasks(project),
             ),
+            Self::WorkflowInputs {
+                task,
+                revision,
+                workflow,
+                parent,
+            } => match serde_json::from_str::<serde_json::Map<String, Value>>(&input) {
+                Ok(inputs) => {
+                    let mut params = json!({"task_id":task,"expected_revision":revision,
+                            "workflow_revision_id":workflow,"inputs":inputs});
+                    let method = if let Some(parent) = parent {
+                        params["parent_execution_id"] = json!(parent);
+                        "task.retry"
+                    } else {
+                        "task.enqueue"
+                    };
+                    command(method, params, View::Task(task))
+                }
+                Err(_) => Action::Prompt(Self::WorkflowInputs {
+                    task,
+                    revision,
+                    workflow,
+                    parent,
+                }),
+            },
             Self::Reconcile {
                 run,
                 revision,
@@ -322,6 +376,12 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
             let project = text(&task, "project_id");
             let state = text(&task, "state");
             let execution = text(&task, "execution_id");
+            let details = if execution.is_empty() {
+                Value::Null
+            } else {
+                rpc("execution.get", json!({"execution_id":execution}))?
+            };
+            let workflow = details["workflow"] == true;
             rows.insert(
                 0,
                 item(
@@ -333,7 +393,19 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 t("All project tasks", "项目任务列表"),
                 View::Tasks(project.clone()),
             ));
-            if matches!(state.as_str(), "draft" | "failed" | "cancelled") {
+            if state == "draft" || workflow && matches!(state.as_str(), "failed" | "cancelled") {
+                rows.push(show(
+                    t("Select Workflow revision", "选择工作流修订版"),
+                    View::WorkflowCatalog {
+                        task: id.clone(),
+                        project: project.clone(),
+                        revision: number(&task, "revision"),
+                        parent: (!execution.is_empty()).then_some(execution.clone()),
+                        page: None,
+                    },
+                ));
+            }
+            if !workflow && matches!(state.as_str(), "draft" | "failed" | "cancelled") {
                 rows.push(show(
                     if state == "draft" {
                         t("Select Agent and enqueue", "选择 Agent 并入队")
@@ -348,7 +420,9 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     },
                 ));
             }
-            if matches!(state.as_str(), "queued" | "running") {
+            if matches!(state.as_str(), "queued" | "running")
+                || workflow && matches!(state.as_str(), "awaiting_review" | "blocked")
+            {
                 rows.push(item(
                     t("Cancel task", "取消任务"),
                     command(
@@ -359,7 +433,15 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     ),
                 ));
             }
-            if !execution.is_empty() {
+            if workflow {
+                rows.push(show(
+                    t("Workflow dependencies", "工作流依赖"),
+                    View::WorkflowDag {
+                        execution,
+                        task: id.clone(),
+                    },
+                ));
+            } else if !execution.is_empty() {
                 rows.push(show(
                     t("Review history", "审查历史"),
                     View::Reviews {
@@ -379,8 +461,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                         },
                     ));
                 }
-                let execution = rpc("execution.get", json!({"execution_id":execution}))?;
-                for node in execution["nodes"].as_array().into_iter().flatten() {
+                for node in details["nodes"].as_array().into_iter().flatten() {
                     let list = rpc("run.list", json!({"node_id":node["id"]}))?;
                     for run in items(&list) {
                         rows.push(show(
@@ -398,6 +479,180 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                             },
                         ));
                     }
+                }
+            }
+        }
+        View::WorkflowCatalog {
+            task,
+            project,
+            revision,
+            parent,
+            page,
+        } => {
+            rows.push(show(
+                t("Task details", "任务详情"),
+                View::Task(task.clone()),
+            ));
+            let mut params = json!({"project_id":project,"limit":32});
+            if let Some(page) = page {
+                params["page_token"] = json!(page);
+            }
+            let catalog = rpc("workflow.list", params)?;
+            for entry in items(&catalog)
+                .filter(|entry| entry["revoked_ms"].is_null() && entry["key"] != "single_agent")
+            {
+                rows.push(item(
+                    format!(
+                        "{} · {} @{}",
+                        text(entry, "name"),
+                        text(entry, "key"),
+                        entry["version"]
+                    ),
+                    Action::Prompt(Prompt::WorkflowInputs {
+                        task: task.clone(),
+                        revision: *revision,
+                        workflow: text(entry, "id"),
+                        parent: parent.clone(),
+                    }),
+                ));
+            }
+            if let Some(next) = catalog["next_page_token"].as_str() {
+                rows.push(show(
+                    t("Next Workflow revisions", "下一页工作流修订版"),
+                    View::WorkflowCatalog {
+                        task: task.clone(),
+                        project: project.clone(),
+                        revision: *revision,
+                        parent: parent.clone(),
+                        page: Some(next.into()),
+                    },
+                ));
+            }
+        }
+        View::WorkflowDag { execution, task } => {
+            let graph = rpc("execution.get", json!({"execution_id":execution}))?;
+            rows.push(show(
+                t("Task details", "任务详情"),
+                View::Task(task.clone()),
+            ));
+            rows.push(item(
+                format!("{} · {}", t("Execution", "执行批次"), text(&graph, "state")),
+                Action::None,
+            ));
+            if matches!(
+                text(&graph, "state").as_str(),
+                "queued" | "running" | "awaiting_review"
+            ) {
+                let (verb, title) = if graph["paused"] == true {
+                    ("execution.resume", t("Resume Workflow", "恢复工作流"))
+                } else {
+                    ("execution.pause", t("Pause Workflow", "暂停工作流"))
+                };
+                rows.push(item(
+                    title,
+                    command(
+                        verb,
+                        json!({"execution_id":execution,"expected_revision":graph["revision"]}),
+                        view.clone(),
+                    ),
+                ));
+            }
+            let names: std::collections::BTreeMap<_, _> = graph["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|node| (text(node, "id"), text(node, "key")))
+                .collect();
+            let mut parents: std::collections::BTreeMap<String, Vec<&str>> =
+                std::collections::BTreeMap::new();
+            for edge in graph["edges"].as_array().into_iter().flatten() {
+                if let Some(name) = names.get(&text(edge, "parent_id")) {
+                    parents
+                        .entry(text(edge, "child_id"))
+                        .or_default()
+                        .push(name);
+                }
+            }
+            for node in graph["nodes"].as_array().into_iter().flatten().take(64) {
+                let id = text(node, "id");
+                let title = format!("{} · {}", text(node, "key"), text(node, "state"));
+                let title = match parents.get(&id) {
+                    Some(dependencies) => format!("{title} ← {}", dependencies.join(", ")),
+                    None => title,
+                };
+                rows.push(show(
+                    title,
+                    View::WorkflowNode {
+                        execution: execution.clone(),
+                        task: task.clone(),
+                        id,
+                    },
+                ));
+            }
+        }
+        View::WorkflowNode {
+            execution,
+            task,
+            id,
+        } => {
+            let graph = rpc("execution.get", json!({"execution_id":execution}))?;
+            let node = graph["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|node| node["id"] == id.as_str())
+                .ok_or_else(|| t("Workflow node is unavailable", "工作流节点不可用").to_owned())?;
+            rows.push(show(
+                t("Workflow dependencies", "工作流依赖"),
+                View::WorkflowDag {
+                    execution: execution.clone(),
+                    task: task.clone(),
+                },
+            ));
+            rows.push(item(
+                format!("{} · {}", text(node, "key"), text(node, "state")),
+                Action::None,
+            ));
+            if node["kind"] == "gate" {
+                let gate = rpc("gate.get", json!({"node_id":id}))?;
+                if gate["state"] == "waiting_input" && gate["revoked"] == false {
+                    for (decision, title) in [
+                        ("approve", t("Approve gate", "批准人工门")),
+                        ("reject", t("Reject gate", "拒绝人工门")),
+                        ("changes_requested", t("Request changes", "要求修改")),
+                    ] {
+                        rows.push(item(
+                            title,
+                            command(
+                                "gate.resolve",
+                                json!({"node_id":id,"execution_id":execution,
+                            "expected_revision":gate["revision"],"decision":decision}),
+                                view.clone(),
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                for run in items(&rpc("run.list", json!({"node_id":id}))?) {
+                    rows.push(show(
+                        format!(
+                            "{} {} · {}",
+                            t("Run", "运行"),
+                            run["generation"],
+                            text(run, "state")
+                        ),
+                        View::Run {
+                            id: text(run, "id"),
+                            task: task.clone(),
+                            after_seq: 0,
+                            follow: true,
+                        },
+                    ));
+                }
+            }
+            for key in ["reason_code", "decision"] {
+                if let Some(value) = node["result"][key].as_str() {
+                    rows.push(item(value, Action::None));
                 }
             }
         }

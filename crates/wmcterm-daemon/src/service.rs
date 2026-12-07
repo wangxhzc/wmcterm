@@ -123,13 +123,22 @@ impl Service {
 
     pub fn dispatch(&mut self, namespace: &str, method: &str, p: &Value) -> Result<Value> {
         match method {
+            "execution.pause" | "execution.resume" => {
+                crate::workflow_runtime::control(self, namespace, method, p)
+            }
+            "gate.get" | "gate.resolve" => {
+                crate::workflow_runtime::dispatch(self, namespace, method, p)
+            }
+            method if method.starts_with("schedule.") => {
+                crate::schedules::dispatch(self, namespace, method, p)
+            }
             method if method.starts_with("workflow.") => {
                 crate::workflows::dispatch(self, namespace, method, p)
             }
 
             "service.hello" => Ok(
                 json!({"protocol":{"major":1,"minor":0}, "instance_id":self.epoch,
-                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests","diff_snapshots","workflow_catalog"],
+                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests","diff_snapshots","workflow_catalog","workflow_schedules"],
                 "limits":{"frame_bytes":wmcterm_orchestration::MAX_FRAME}}),
             ),
             "service.status" => {

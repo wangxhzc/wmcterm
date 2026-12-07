@@ -744,6 +744,11 @@ fn validate_node(
     let pinned = resolve_agent(key, version)?;
     let definition = &pinned.definition;
     ensure!(
+        !matches!(definition.role.as_str(), "planner" | "tester" | "reviewer")
+            || definition.sandbox == Sandbox::ReadOnly,
+        "reserved role requires read-only permissions"
+    );
+    ensure!(
         !pinned.revision_id.is_nil() && definition.resources.valid(),
         "invalid Agent resources"
     );

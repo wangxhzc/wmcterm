@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 const SCHEMA: &str = include_str!("0001.sql");
 const P2_SCHEMA: &str = include_str!("0002.sql");
+const SCHEDULE_SCHEMA: &str = include_str!("0006.sql");
+const WORKFLOW_CONTROL_SCHEMA: &str = include_str!("0005.sql");
 const DIFF_SCHEMA: &str = include_str!("0004.sql");
 const TRANSCRIPT_SCHEMA: &str = include_str!("0003.sql");
 const TRANSCRIPT_MAX_AGE_MS: i64 = 30 * 86_400_000;
@@ -43,7 +45,7 @@ pub(super) fn is_storage_error(error: &anyhow::Error) -> bool {
 }
 
 pub fn open(path: &Path, epoch: &str) -> Result<Connection> {
-    open_at(path, epoch, 4)
+    open_at(path, epoch, 6)
 }
 
 fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
@@ -54,7 +56,7 @@ fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        (0..=target).contains(&version) && target <= 4,
+        (0..=target).contains(&version) && target <= 6,
         "unsupported database version {version}"
     );
     let checksum = digest(SCHEMA.as_bytes());
@@ -141,6 +143,48 @@ fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
             ensure!(
                 recorded == checksum,
                 "database migration 4 checksum mismatch"
+            );
+        }
+    }
+    if target >= 5 {
+        let checksum = digest(WORKFLOW_CONTROL_SCHEMA.as_bytes());
+        if version < 5 {
+            tx.execute_batch(WORKFLOW_CONTROL_SCHEMA)?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES (5,?1,?2)",
+                params![checksum, now()],
+            )?;
+            tx.pragma_update(None, "user_version", 5)?;
+        } else {
+            let recorded: String = tx.query_row(
+                "SELECT checksum FROM schema_migrations WHERE version=5",
+                [],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                recorded == checksum,
+                "database migration 5 checksum mismatch"
+            );
+        }
+    }
+    if target >= 6 {
+        let checksum = digest(SCHEDULE_SCHEMA.as_bytes());
+        if version < 6 {
+            tx.execute_batch(SCHEDULE_SCHEMA)?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES (6,?1,?2)",
+                params![checksum, now()],
+            )?;
+            tx.pragma_update(None, "user_version", 6)?;
+        } else {
+            let recorded: String = tx.query_row(
+                "SELECT checksum FROM schema_migrations WHERE version=6",
+                [],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                recorded == checksum,
+                "database migration 6 checksum mismatch"
             );
         }
     }
@@ -313,7 +357,30 @@ mod tests {
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
         drop(p2);
+        let p3 = open_at(&file, "p3", 4)?;
+        let p3_checksum: String = p3.query_row(
+            "SELECT checksum FROM schema_migrations WHERE version=4",
+            [],
+            |row| row.get(0),
+        )?;
+        drop(p3);
         let mut db = open(&file, "second")?;
+        assert_eq!(
+            db.query_row(
+                "SELECT checksum FROM schema_migrations WHERE version=4",
+                [],
+                |row| row.get::<_, String>(0)
+            )?,
+            p3_checksum
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM workflow_execution_control",
+                [],
+                |row| row.get::<_, i64>(0)
+            )?,
+            0
+        );
         let checksums = {
             let mut rows = db.prepare(
                 "SELECT checksum FROM schema_migrations WHERE version IN (2,3) ORDER BY version",
@@ -330,7 +397,7 @@ mod tests {
         assert_eq!(stream(&db)?, database_id);
         assert_eq!(
             db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))?,
-            4
+            6
         );
         assert_eq!(
             db.query_row(

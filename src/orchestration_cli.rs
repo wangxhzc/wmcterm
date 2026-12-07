@@ -177,6 +177,52 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
         ("agent-definition", ["list", project]) => {
             rpc("agent_definition.list", json!({"project_id":project}))?
         }
+        ("workflow", ["enqueue", task, revision, workflow, file]) => rpc(
+            "task.enqueue",
+            json!({"task_id":task,"expected_revision":revision.parse::<i64>()?,
+                "workflow_revision_id":workflow,"inputs":serde_json::from_str::<Value>(&definition_source(file)?)?,
+                "idempotency_key":key}),
+        )?,
+        ("workflow", ["retry", task, parent, revision, workflow, file]) => rpc(
+            "task.retry",
+            json!({"task_id":task,"parent_execution_id":parent,"expected_revision":revision.parse::<i64>()?,
+                "workflow_revision_id":workflow,"inputs":serde_json::from_str::<Value>(&definition_source(file)?)?,
+                "idempotency_key":key}),
+        )?,
+        ("schedule", ["create", project, workflow, interval, first_due, file]) => rpc(
+            "schedule.create",
+            json!({"project_id":project,"workflow_revision_id":workflow,"interval_ms":interval.parse::<i64>()?,
+                "first_due_ms":first_due.parse::<i64>()?,"inputs":serde_json::from_str::<Value>(&definition_source(file)?)?,
+                "idempotency_key":key}),
+        )?,
+        ("schedule", ["update", id, revision, file]) => {
+            let mut params: Value = serde_json::from_str(&definition_source(file)?)?;
+            let object = params
+                .as_object_mut()
+                .ok_or_else(|| anyhow!("expected schedule patch object"))?;
+            object.insert("schedule_id".into(), json!(id));
+            object.insert("expected_revision".into(), json!(revision.parse::<i64>()?));
+            object.insert("idempotency_key".into(), json!(key));
+            rpc("schedule.update", params)?
+        }
+        ("schedule", ["get", id]) => rpc("schedule.get", json!({"schedule_id":id}))?,
+        ("schedule", ["list", project, ..]) if args.len() <= 3 => {
+            let mut params = json!({"project_id":project});
+            if let Some(page) = args.get(2) {
+                params["page_token"] = json!(page);
+            }
+            rpc("schedule.list", params)?
+        }
+        ("schedule", [action @ ("pause" | "resume" | "disable"), id, revision]) => rpc(
+            &format!("schedule.{action}"),
+            json!({"schedule_id":id,"expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
+        )?,
+        ("gate", ["get", node]) => rpc("gate.get", json!({"node_id":node}))?,
+        ("gate", ["resolve", node, execution, revision, decision]) => rpc(
+            "gate.resolve",
+            json!({"node_id":node,"execution_id":execution,"expected_revision":revision.parse::<i64>()?,
+                "decision":decision,"idempotency_key":key}),
+        )?,
         ("task", ["create", project, title, spec]) => rpc(
             "task.create",
             json!({"project_id":project,"title":title,"spec":spec,"idempotency_key":key}),
@@ -202,6 +248,10 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
             "task.cancel",
             json!({
             "task_id":task,"execution_id":execution,"expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
+        )?,
+        ("execution", [action @ ("pause" | "resume"), id, revision]) => rpc(
+            &format!("execution.{action}"),
+            json!({"execution_id":id,"expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
         )?,
         ("execution", ["get", id]) => rpc("execution.get", json!({"execution_id":id}))?,
         ("run", ["continue", id, session, revision, text]) => rpc(
