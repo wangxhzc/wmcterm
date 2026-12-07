@@ -76,7 +76,9 @@ fn serve(root: std::path::PathBuf, uid: u32, dispatch: Dispatch) -> Result<()> {
         production_dispatch_fault: false,
     };
     service.recover()?;
+    crate::diff::recover(&mut service)?;
     dispatch.recover_scopes(&service.db, &service.epoch)?;
+    crate::review::cleanup_closed_checkouts(&service)?;
 
     let endpoint = root.join("daemon.sock");
     if let Ok(meta) = fs::symlink_metadata(&endpoint) {
@@ -92,6 +94,7 @@ fn serve(root: std::path::PathBuf, uid: u32, dispatch: Dispatch) -> Result<()> {
     let service = Arc::new(Mutex::new(service));
     let (wakeup, events) = std::sync::mpsc::sync_channel(1);
     let scheduler = Scheduler::start(Arc::clone(&service), dispatch, events);
+    let diff = crate::diff::start(Arc::clone(&service));
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     let mut next_prune = Instant::now();
     loop {
@@ -100,9 +103,11 @@ fn serve(root: std::path::PathBuf, uid: u32, dispatch: Dispatch) -> Result<()> {
         }
         if Instant::now() >= next_prune {
             next_prune = Instant::now() + Duration::from_secs(60);
-            if let Err(error) =
-                store::prune_transcript(&mut service.lock().unwrap().db, store::now())
-            {
+            let mut state = service.lock().unwrap();
+            if let Err(error) = crate::diff::prune(&mut state.db, store::now()) {
+                crate::runner::log_runtime_error("prune_diff", None, &error);
+            }
+            if let Err(error) = store::prune_transcript(&mut state.db, store::now()) {
                 crate::runner::log_runtime_error("prune_transcript", None, &error);
             }
         }
@@ -130,6 +135,8 @@ fn serve(root: std::path::PathBuf, uid: u32, dispatch: Dispatch) -> Result<()> {
     scheduler
         .join()
         .map_err(|_| anyhow::anyhow!("scheduler thread panicked"))?;
+    diff.join()
+        .map_err(|_| anyhow::anyhow!("Diff worker panicked"))?;
     drop(listener);
     fs::remove_file(endpoint)?;
     Ok(())

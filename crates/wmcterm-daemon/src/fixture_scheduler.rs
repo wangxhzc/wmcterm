@@ -26,6 +26,7 @@ fn seed_scheduler_across_projects(projects: usize) -> Result<Connection> {
     db.execute_batch("PRAGMA foreign_keys=ON;")?;
     db.execute_batch(include_str!("0001.sql"))?;
     db.execute_batch(include_str!("0002.sql"))?;
+    db.execute_batch(include_str!("0004.sql"))?;
     db.execute(
         "INSERT INTO service_meta VALUES (1,'fixture-db','epoch',0)",
         [],

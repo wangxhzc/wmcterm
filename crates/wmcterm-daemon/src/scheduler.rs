@@ -29,6 +29,7 @@ pub(super) struct Claim {
     pub epoch: String,
     pub generation: i64,
     pub deadline: Instant,
+    pub review: Option<crate::review::Target>,
 }
 
 fn claim(
@@ -41,7 +42,7 @@ fn claim(
     let admitted = Instant::now();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let row = tx.query_row(
-        "SELECT t.id,t.project_id,e.id,n.id,n.worktree_id,a.definition_json,w.path,e.frozen_json
+        "SELECT t.id,t.project_id,e.id,n.id,n.worktree_id,a.definition_json,w.path,e.frozen_json,n.kind
          FROM nodes n JOIN executions e ON n.execution_id=e.id JOIN tasks t ON e.task_id=t.id
          JOIN projects p ON t.project_id=p.id JOIN worktrees w ON n.worktree_id=w.id
          JOIN agent_revisions a ON a.id=n.agent_revision_id
@@ -51,6 +52,7 @@ fn claim(
           AND json_extract(a.definition_json,'$.definition.provider')=?3 AND a.revoked_ms IS NULL
           AND (SELECT paused FROM scheduler_control WHERE singleton=1)=0
           AND NOT EXISTS(SELECT 1 FROM worktree_claims c WHERE c.worktree_id=w.id)
+          AND NOT EXISTS(SELECT 1 FROM diff_snapshots d WHERE d.worktree_id=w.id AND d.status IN ('pending','capturing'))
           AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks ancestor ON ancestor.id=d.requires_task_id
            WHERE d.task_id=t.id AND ancestor.state!='succeeded')
           AND NOT EXISTS(SELECT 1 FROM runs r JOIN nodes rn ON rn.id=r.node_id JOIN executions re ON re.id=rn.execution_id
@@ -62,9 +64,10 @@ fn claim(
            WHERE rt.project_id=p.id AND r.state IN ('claimed','starting','running','waiting_input','stopping'))<2
          ORDER BY p.id<=?2,p.id,MIN(5,t.priority+MAX(0,(?1-e.created_ms)/300000)) DESC,e.created_ms,n.id LIMIT 1",
         params![time,last_project,provider],
-        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Vec<u8>>(6)?,r.get::<_,String>(7)?)),
+        |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Vec<u8>>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?)),
     ).optional()?;
-    let Some((task, project, execution, node, worktree, definition, raw_path, frozen)) = row else {
+    let Some((task, project, execution, node, worktree, definition, raw_path, frozen, kind)) = row
+    else {
         return Ok(None);
     };
     let generation: i64 = tx.query_row(
@@ -92,6 +95,12 @@ fn claim(
     tx.execute("INSERT INTO runs (id,node_id,worktree_id,attempt_no,generation,daemon_epoch,state,effective_json,created_ms,deadline_ms)
         VALUES (?1,?2,?3,?4,?4,?5,'claimed',?8,?6,?7)",
         params![run,node,worktree,generation,epoch,time,time+i64::from(definition.wall_seconds)*1000,json!({"provider":provider,"resources":definition.resources,"soft_token_budget":definition.soft_token_budget}).to_string()])?;
+    let review = if kind == "review" {
+        crate::review::reviewer_policy(&definition)?;
+        Some(crate::review::claim(&tx, &node, &run, time)?)
+    } else {
+        None
+    };
     tx.execute(
         "INSERT INTO worktree_claims (worktree_id,claim_id,run_id,owner_kind,epoch,acquired_ms)
         VALUES (?1,?2,?3,'run',?4,?5)",
@@ -133,6 +142,7 @@ fn claim(
         epoch: epoch.into(),
         generation,
         deadline,
+        review,
     }))
 }
 
@@ -168,16 +178,28 @@ fn finish(
         )?;
         ensure!(released == 1, "missing worktree lease");
     }
+    let mut aggregate = task_state;
+    if let Some(review) = &claim.review {
+        tx.execute(
+            "UPDATE reviews SET state=CASE WHEN ?2='uncertain' THEN 'uncertain'
+            WHEN ?2='completed' AND output_json IS NOT NULL THEN 'reviewed' ELSE 'failed' END,
+            revision=revision+1,updated_ms=?3 WHERE id=?1 AND run_id=?4 AND state='running'",
+            params![review.id, run_state, time, claim.run],
+        )?;
+        if !matches!(run_state, "uncertain" | "cancelled") {
+            aggregate = "awaiting_review";
+        }
+    }
     tx.execute(
         "UPDATE executions SET state=?1,finished_ms=CASE WHEN ?1='blocked' THEN NULL ELSE ?2 END,revision=revision+1 WHERE id=?3",
-        params![task_state, time, claim.execution],
+        params![aggregate, time, claim.execution],
     )?;
     tx.execute(
         "UPDATE nodes SET state=?1,finished_ms=CASE WHEN ?1='blocked' THEN NULL ELSE ?2 END,revision=revision+1 WHERE id=?3",
         params![task_state, time, claim.node],
     )?;
     tx.execute("UPDATE tasks SET state=?1,desired_state=CASE WHEN ?1='cancelled' THEN 'cancel' ELSE 'idle' END,updated_ms=?2,revision=revision+1 WHERE id=?3",
-        params![task_state,time,claim.task])?;
+        params![aggregate,time,claim.task])?;
     store::event(
         &tx,
         "run.ended",

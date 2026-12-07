@@ -45,6 +45,7 @@ impl AgentProvider for CodexProvider {
                 Capability::ThreadResume,
                 Capability::TurnStart,
                 Capability::TurnInterrupt,
+                Capability::ReviewStart,
                 Capability::Lifecycle,
                 Capability::PermissionsVerify,
                 Capability::NamedPermissionProfile,
@@ -120,6 +121,7 @@ pub struct StdioConnection {
     pending: HashMap<i64, Operation>,
     thread: Option<String>,
     turn: Option<Turn>,
+    review_thread: bool,
     early: VecDeque<Value>,
     requests: HashMap<WireId, RequestState>,
 }
@@ -169,6 +171,7 @@ impl StdioConnection {
             pending: HashMap::new(),
             thread: None,
             turn: None,
+            review_thread: false,
             early: VecDeque::new(),
             requests: HashMap::new(),
         }
@@ -182,9 +185,12 @@ impl StdioConnection {
     }
 
     fn has_start(&self) -> bool {
-        self.pending
-            .values()
-            .any(|op| matches!(op, Operation::TurnStart { .. }))
+        self.pending.values().any(|op| {
+            matches!(
+                op,
+                Operation::TurnStart { .. } | Operation::ReviewStart { .. }
+            )
+        })
     }
 
     fn active_thread(&self, thread: &str) -> bool {
@@ -244,6 +250,7 @@ impl StdioConnection {
             Operation::TurnStart { thread, text }
                 if self.active_thread(thread)
                     && !self.has_start()
+                    && !self.review_thread
                     && self.turn.as_ref().is_none_or(|turn| turn.finished)
                     && !text.is_empty()
                     && text.len() <= 64 * 1024 =>
@@ -251,6 +258,22 @@ impl StdioConnection {
                 Ok((
                     "turn/start",
                     json!({"threadId":thread,"input":[{"type":"text","text":text}]}),
+                ))
+            }
+            Operation::ReviewStart { thread, commit }
+                if self.active_thread(thread)
+                    && !self.has_start()
+                    && self.turn.is_none()
+                    && !self.review_thread
+                    && self.plan.sandbox == Sandbox::ReadOnly
+                    && self.plan.approval == Approval::Deny
+                    && self.plan.expected_permission_profile.is_some()
+                    && matches!(commit.len(), 40 | 64)
+                    && commit.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                Ok((
+                    "review/start",
+                    json!({"threadId":thread,"delivery":"inline","target":{"type":"commit","sha":commit}}),
                 ))
             }
             Operation::TurnInterrupt { thread, turn }
@@ -348,11 +371,15 @@ impl StdioConnection {
                 Operation::ThreadStart | Operation::ThreadResume { .. } => {
                     self.phase = Phase::Ready
                 }
-                Operation::TurnStart { .. } => self.early.clear(),
+                Operation::TurnStart { .. } | Operation::ReviewStart { .. } => self.early.clear(),
                 _ => {}
             }
-            if matches!(op, Operation::ThreadStart | Operation::TurnStart { .. })
-                && model_unavailable(result)
+            if matches!(
+                op,
+                Operation::ThreadStart
+                    | Operation::TurnStart { .. }
+                    | Operation::ReviewStart { .. }
+            ) && model_unavailable(result)
             {
                 return Err(ProviderError::ModelUnavailable);
             }
@@ -398,6 +425,13 @@ impl StdioConnection {
                 }
             }
             Operation::TurnStart { .. } => self.bind_turn(required(result, "/turn/id")?)?,
+            Operation::ReviewStart { thread, .. } => {
+                if required(result, "/reviewThreadId")? != thread {
+                    self.phase = Phase::Closed;
+                    return Err(protocol("inline review returned a different thread"));
+                }
+                self.bind_turn(required(result, "/turn/id")?)?;
+            }
             Operation::TurnInterrupt { .. } => {}
         }
         Ok(Event::Reply {
@@ -543,6 +577,14 @@ impl StdioConnection {
             }
             "item/completed" => {
                 let item = &params["item"];
+                if self.review_thread && item["type"] == "exitedReviewMode" {
+                    let turn = required(params, "/turnId")?;
+                    let text = required(item, "/review")?;
+                    if self.active_turn(&turn) && text.len() <= 64 * 1024 {
+                        return Ok(Some(Event::ReviewOutput { thread, turn, text }));
+                    }
+                    return Ok(None);
+                }
                 let Some(
                     kind @ ("commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall"),
                 ) = item["type"].as_str()
@@ -639,6 +681,10 @@ impl ProviderConnection for StdioConnection {
             Operation::ThreadStart | Operation::ThreadResume { .. } => self.phase = Phase::Opening,
             Operation::TurnStart { .. } => {
                 self.turn = None;
+                self.early.clear();
+            }
+            Operation::ReviewStart { .. } => {
+                self.review_thread = true;
                 self.early.clear();
             }
             _ => {}
@@ -1134,6 +1180,16 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Codex CLI, isolated home and a local SSE fixture"]
     fn actual_codex_stdio_loopback() {
+        actual_codex_loopback(false);
+    }
+
+    #[test]
+    #[ignore = "requires pinned Codex CLI, isolated home and a local SSE fixture"]
+    fn actual_codex_inline_review() {
+        actual_codex_loopback(true);
+    }
+
+    fn actual_codex_loopback(review: bool) {
         use std::net::TcpListener;
         use std::process::{Child, Command, Stdio};
 
@@ -1156,6 +1212,37 @@ mod tests {
         let home = temp.0.join("codex");
         std::fs::create_dir_all(&work).unwrap();
         std::fs::create_dir(&home).unwrap();
+        let commit = review.then(|| {
+            let git = |args: &[&str]| {
+                let result = Command::new("git")
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", &temp.0)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .current_dir(&work)
+                    .args([
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=review@example.invalid",
+                    ])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                String::from_utf8(result.stdout).unwrap().trim().to_owned()
+            };
+            git(&["init", "-q"]);
+            git(&["commit", "--allow-empty", "-qm", "fixture parent"]);
+            std::fs::write(work.join("sample.txt"), "review fixture\n").unwrap();
+            git(&["add", "sample.txt"]);
+            git(&["commit", "-qm", "fixture commit"]);
+            git(&["rev-parse", "HEAD"])
+        });
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         std::fs::write(home.join("config.toml"),format!(
@@ -1181,10 +1268,15 @@ mod tests {
                 }
             }
             reader.read_exact(&mut vec![0; len]).unwrap();
+            let message = if review {
+                json!({"findings":[],"overall_correctness":"patch is correct","overall_explanation":"Fixture review.","overall_confidence_score":0.99}).to_string()
+            } else {
+                "Completed fixture.".to_owned()
+            };
             let events = [
                 json!({"type":"response.created","response":{"id":"fixture"}}),
                 json!({"type":"response.output_item.done","item":{"type":"message","role":"assistant",
-                    "id":"fixture-item","content":[{"type":"output_text","text":"Completed fixture."}]}}),
+                    "id":"fixture-item","content":[{"type":"output_text","text":message}]}}),
                 json!({"type":"response.completed","response":{"id":"fixture","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}),
             ];
             let body = events
@@ -1215,6 +1307,9 @@ mod tests {
             };
             let mut launch = plan(work.to_str().unwrap());
             launch.expected_permission_profile = Some("fixture-policy".into());
+            if review {
+                launch.approval = Approval::Deny;
+            }
             (process, CodexProvider.connect(endpoint, launch).unwrap())
         };
         fn call(client: &mut dyn ProviderConnection, command: Operation) -> Value {
@@ -1237,15 +1332,24 @@ mod tests {
         call(&mut *client, Operation::Initialize);
         let opened = call(&mut *client, Operation::ThreadStart);
         let thread = required(&opened, "/thread/id").unwrap();
-        let result = call(
-            &mut *client,
+        let operation = if let Some(commit) = commit {
+            Operation::ReviewStart {
+                thread: thread.clone(),
+                commit,
+            }
+        } else {
             Operation::TurnStart {
                 thread: thread.clone(),
                 text: "Use the local fixture.".into(),
-            },
-        );
+            }
+        };
+        let result = call(&mut *client, operation);
+        if review {
+            assert_eq!(result["reviewThreadId"], thread);
+        }
         let turn = required(&result, "/turn/id").unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut inline_result = false;
         loop {
             match client
                 .receive(deadline.saturating_duration_since(Instant::now()))
@@ -1260,10 +1364,21 @@ mod tests {
                     assert_eq!(status, TurnStatus::Completed);
                     break;
                 }
+                Some(Event::ReviewOutput {
+                    thread: owner,
+                    turn: found,
+                    text,
+                }) => {
+                    assert_eq!(owner, thread);
+                    assert_eq!(found, turn);
+                    assert!(text.contains("Fixture review."), "{text}");
+                    inline_result = true;
+                }
                 Some(_) if Instant::now() < deadline => {}
                 _ => panic!("missing completion"),
             }
         }
+        assert_eq!(inline_result, review);
         let stored = call(
             &mut *client,
             Operation::ThreadRead {

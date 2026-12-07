@@ -34,6 +34,11 @@ pub fn quarantine_previous_epoch(db: &mut Connection, epoch: &str) -> Result<()>
             revision=revision+1 WHERE id=?2",
             params![time, run],
         )?;
+        tx.execute(
+            "UPDATE reviews SET state='uncertain',updated_ms=?1,revision=revision+1
+            WHERE run_id=?2 AND state='running'",
+            params![time, run],
+        )?;
         tx.execute("UPDATE sessions SET state='detached',updated_ms=?1 WHERE run_id=?2 AND state IN ('created','attached')",
             params![time,run])?;
         tx.execute("UPDATE turns SET state='uncertain',finished_ms=?1

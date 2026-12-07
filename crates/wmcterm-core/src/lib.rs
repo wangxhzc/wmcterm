@@ -1127,6 +1127,11 @@ impl Default for ActionRegistry {
                     command: || AppCommand::App(AppAction::CommandPalette),
                 },
                 BuiltinAction {
+                    id: "orchestration.diff.toggle_layout",
+                    title: "Toggle Diff Layout",
+                    command: || AppCommand::App(AppAction::CommandPalette),
+                },
+                BuiltinAction {
                     id: "project.navigate",
                     title: "Open Registered Project",
                     command: || AppCommand::App(AppAction::CommandPalette),

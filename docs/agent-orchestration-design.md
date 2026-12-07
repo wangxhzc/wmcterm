@@ -179,11 +179,11 @@ Codex 原生子线程通过 provider 事件进入 run 的子树与使用量投�
 
 ## 6. Git Diff 与代码审查
 
-- 定义对比模式。变更工作区使用 index 对 HEAD、工作目录对 index，以及单列 untracked；任务审查使用 `base_oid` 到冻结快照，包含任务提交、可审查的本地内容和模式变化。与最新目标分支重新比较时创建新快照并记录新基准。
-- 冻结时要求平台写者退出并持有审查读保护。使用仓库的安全 Git 执行策略，生成独立临时 index 并从当前快照路径列表采样，捕获内容/mode/blob 到明确关联的私有 Git ref 或等效工件。任务审查采用固定内容，首发选用临时 index 生成 tree、以 `base_oid` 为父的专用提交与 `refs/wmcterm/reviews/<snapshot-id>`，让 reviewer 的 commit target 对应整个任务 Diff。记录 base、HEAD、tree/commit、diff 参数、摘要、路径编码和采集时间。重复检查 HEAD、index 与内容摘要，期间变更则重做捕获或报冲突。普通 checkout 的 index 和分支不被修改。未跟踪文件先列出，由审查策略与操作者确认纳入，忽略文件与超限文件明确标识。子模块展示 gitlink，符号链接按链接对象处理，禁止跟随读取目标。
-- 获取 NUL 分隔状态及 rename 信息和有界 patch，禁用外部 diff/textconv，读取分块。UI 保留原生文件树、暂存状态、行号、hunk、分页、二进制/超限状态及搜索。行级评论存 `snapshot_id, file_id, side, line, hunk_context_hash`；另一快照无法可靠定位时显示过时。审查时不把潜在秘密工件复制给额外 backend，超限与省略项对操作者可见。
-- 建议由独立只读 reviewer 针对快照生成。平台以固定基线和工件校验审查输出，人工通过必须携带 `snapshot_id` 和 Task revision 并再次确认待评内容。后续变化使审查过期。通过代表该快照达到任务验收条件；合并、推送与外部 issue 写回各为显式动作，首发交由交互 Git 流程执行。
-- 工件以临时文件写入、校验、同步、原子替换后再发布数据库引用。Git ref 的创建及保留清理走操作意图与对账。快照有活动审查或运行引用时保留，对孤立工件按保留策略回收。[Git diff](https://git-scm.com/docs/git-diff) · [Codex review 协议](https://github.com/openai/codex/blob/592e0c28f25ad311d957f64cfcbec4a6ee73d44f/codex-rs/app-server-protocol/src/protocol/v2/review.rs)
+- `staged` 比较 HEAD 与 index，`unstaged` 比较 index 与工作目录，`base` 比较 Execution 固定的 `base_oid` 与冻结工作目录。未跟踪路径单列，采集其内容需要显式选择。Gitlink 记录子模块提交变化，子模块内部工作目录与忽略文件留在采集范围外。
+- daemon 通过持久操作意图互斥调度和冻结。受控 Git argv 使用独立 index 和对象目录，复采校验 HEAD、index tree、working tree 及未跟踪清单。事务发布快照、原始路径、patch、摘要和状态；中断后回收采集 scratch 并保留失败原因。从数据库读取的 patch 始终指向固定快照。
+- 独立 Reviewer 使用 SHA-256 校验的 SQLite Git pack。合成提交的父提交持有基准 tree，子提交持有冻结 tree。正式 Runner 将该提交展开到私有 Git checkout，以只读挂载和 deny 审批运行。常规分支、共享 Git 对象目录及 refs 保持原样。
+- 人工决定绑定 Snapshot、Execution、Review revision 和 Execution revision。daemon 另采一份验证快照并比较指纹。后续采集观察到变化后，先前批准进入 `stale`。要求修改通过显式重试建立新的 Execution。代码审查决定保留作审计，Git 合并和推送沿用用户的交互 Git 流程。
+- 每个快照绑定最多 256 个变化条目，单文件 patch 96 KiB，总 patch 2 MiB。工件上限单份 16 MiB，合计 128 MiB，快照采集可降级为仅供预览。无审查、评论及决策证据引用的内容 30 天后回收，保留快照元数据。Windows 和 macOS 后台部署沿用平台路线图。
 
 ## 7. 持久化、异常恢复与服务运行
 

@@ -800,3 +800,34 @@ The native **Open Project Tasks** view presents task, execution, session and
 run history separately from the command palette. Esc returns to the terminal.
 On a verified isolated Runtime, `wmcterm request allow-once REQUEST_UUID REVISION`
 accepts the current Worktree's existing read access for one turn.
+
+### Git Diff and snapshot review (Linux)
+
+Open **Project Tasks** in the command palette and choose a Task with a settled
+Execution. Under **Diff snapshots**, capture a comparison, refresh until it is
+ready, then open a file. The native view offers unified and side-by-side patches,
+hunk jumps and snapshot-anchored comments. Bind `orchestration.diff.toggle_layout`
+in `[keybindings]` to switch layouts from the file view. The base comparison can be reviewed
+with a published read-only Agent revision using deny approval, one Turn and a
+wall time of at most 180 seconds. To review untracked files, include them at
+capture time.
+
+```sh
+wmcterm diff snapshot EXECUTION_UUID base --include-untracked
+wmcterm diff get SNAPSHOT_UUID
+wmcterm diff page SNAPSHOT_UUID
+wmcterm diff file SNAPSHOT_UUID FILE_ID [OFFSET]
+wmcterm diff comment SNAPSHOT_UUID FILE_ID new 42 'Please explain this change'
+wmcterm review start EXECUTION_UUID SNAPSHOT_UUID EXECUTION_REVISION REVIEWER_REVISION_UUID
+wmcterm review get REVIEW_UUID
+wmcterm review decide REVIEW_UUID EXECUTION_UUID SNAPSHOT_UUID REVIEW_REVISION EXECUTION_REVISION changes_requested 'Please revise'
+wmcterm review decision DECISION_UUID
+```
+
+Use `staged` for HEAD to index or `unstaged` for index to worktree. Review
+decisions also accept `approved` and `rejected`. The service checks a fresh
+capture before applying the decision. After changes are requested, explicitly
+retry the task to create a new Execution and freeze a new snapshot. Existing
+reviews, runs and comments remain available from their historical Execution.
+Codex dispatch uses the existing Linux production opt-in and safety gate.
+See the [P3 acceptance record](docs/agent-orchestration-tasks.md#p3-diff-与代码审查).

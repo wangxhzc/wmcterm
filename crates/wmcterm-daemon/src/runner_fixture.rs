@@ -181,7 +181,7 @@ impl FixtureHost {
         Ok(())
     }
 
-    pub(super) fn launch(&self, claim: &Claim) -> Result<Endpoint> {
+    pub(super) fn launch(&self, claim: &Claim, checkout: &Path) -> Result<Endpoint> {
         let (expected_permission_profile, version, cwd) = match self.config {
             Config::Fake => (
                 None,
@@ -208,17 +208,28 @@ impl FixtureHost {
                         vec![reply(json!({"thread":{"id":"fake-thread"}}))],
                     ),
                     (
-                        Operation::TurnStart {
-                            thread: "fake-thread".into(),
-                            text: claim.prompt.clone(),
+                        if let Some(target) = &claim.review {
+                            Operation::ReviewStart {
+                                thread: "fake-thread".into(),
+                                commit: target.commit.clone(),
+                            }
+                        } else {
+                            Operation::TurnStart {
+                                thread: "fake-thread".into(),
+                                text: claim.prompt.clone(),
+                            }
                         },
                         vec![
                             reply(json!({"turn":{"id":"fake-turn"}})),
-                            Event::Output {
-                                thread: "fake-thread".into(),
-                                turn: "fake-turn".into(),
-                                item: "fake-item".into(),
-                                delta: "Fake provider completed.".into(),
+                            if claim.review.is_some() {
+                                Event::ReviewOutput { thread:"fake-thread".into(),turn:"fake-turn".into(),text:json!({"findings":[],"overall_explanation":"Fake review completed."}).to_string() }
+                            } else {
+                                Event::Output {
+                                    thread: "fake-thread".into(),
+                                    turn: "fake-turn".into(),
+                                    item: "fake-item".into(),
+                                    delta: "Fake provider completed.".into(),
+                                }
                             },
                             Event::TurnEnded {
                                 thread: "fake-thread".into(),
@@ -248,6 +259,7 @@ impl FixtureHost {
                 online_home,
             } => launch_codex(
                 claim,
+                checkout,
                 plan,
                 executable,
                 cgroup,

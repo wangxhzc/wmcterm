@@ -448,3 +448,10 @@ For an orchestration request whose `request.list` choices include `allow_once`,
 `wmcterm request allow-once REQUEST_UUID REVISION` applies the exact Worktree
 read approval for the active turn. Use the current request revision from the
 daemon.
+
+For Git review, use `wmcterm diff snapshot EXECUTION_UUID base`,
+`wmcterm diff get SNAPSHOT_UUID`, `wmcterm diff page SNAPSHOT_UUID` and
+`wmcterm diff file SNAPSHOT_UUID FILE_ID`. Use `--include-untracked` when
+the operator includes untracked file contents in the review. Reviewer output
+is advisory. Keep reviewer scope tied to the snapshot, and leave
+`wmcterm review decide` to the operator.

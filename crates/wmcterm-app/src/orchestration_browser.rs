@@ -2,6 +2,7 @@
 
 use crate::i18n::Language;
 use serde_json::{Value, json};
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Debug)]
 pub(crate) enum View {
@@ -19,6 +20,40 @@ pub(crate) enum View {
         task: String,
         after_seq: i64,
     },
+    Snapshots {
+        execution: String,
+        task: String,
+    },
+    Diff {
+        snapshot: String,
+        execution: String,
+        task: String,
+        after: i64,
+        directory: String,
+    },
+    Reviews {
+        execution: String,
+        task: String,
+    },
+    ReviewAgents {
+        snapshot: String,
+        execution: String,
+        task: String,
+    },
+    Review {
+        id: String,
+        execution: String,
+        task: String,
+    },
+    Patch {
+        snapshot: String,
+        execution: String,
+        task: String,
+        file: i64,
+        offset: i64,
+        split: bool,
+        directory: String,
+    },
 }
 
 impl View {
@@ -29,6 +64,12 @@ impl View {
             Self::Task(_) => ("Task and execution", "任务与执行批次"),
             Self::Agents { .. } => ("Select an Agent revision", "选择 Agent 修订版"),
             Self::Run { .. } => ("Run and transcript", "运行与记录"),
+            Self::Snapshots { .. } => ("Diff snapshots", "变更快照"),
+            Self::Diff { .. } => ("Changed files", "变更文件"),
+            Self::Reviews { .. } => ("Review history", "审查历史"),
+            Self::ReviewAgents { .. } => ("Select Reviewer revision", "选择 Reviewer 修订版"),
+            Self::Review { .. } => ("Snapshot review", "快照审查"),
+            Self::Patch { .. } => ("File diff", "文件差异"),
         };
         label(language, title.0, title.1)
     }
@@ -66,6 +107,15 @@ pub(crate) enum Prompt {
         revision: i64,
         view: View,
     },
+    ReviewDecision {
+        params: Value,
+        view: View,
+    },
+    DiffComment {
+        params: Value,
+        view: View,
+        editing: bool,
+    },
 }
 
 impl Prompt {
@@ -84,6 +134,16 @@ impl Prompt {
                 "以 JSON 对象输入答案",
             ),
             Self::Continue { .. } => label(lang, "Continue with a message", "输入继续执行的消息"),
+            Self::ReviewDecision { .. } => {
+                label(lang, "Record review decision note", "填写审查决定说明")
+            }
+            Self::DiffComment { editing, .. } => {
+                if *editing {
+                    label(lang, "Revise snapshot comment", "修改快照评论")
+                } else {
+                    label(lang, "Add snapshot comment", "添加快照评论")
+                }
+            }
         }
     }
 
@@ -132,6 +192,26 @@ impl Prompt {
                 json!({"run_id":run,"session_id":session,"expected_revision":revision,"text":input}),
                 view,
             ),
+            Self::ReviewDecision { mut params, view } => {
+                params["note"] = json!(input);
+                command("review.decide", params, view)
+            }
+            Self::DiffComment {
+                mut params,
+                view,
+                editing,
+            } => {
+                params["body"] = json!(input);
+                command(
+                    if editing {
+                        "diff.comment.update"
+                    } else {
+                        "diff.comment.add"
+                    },
+                    params,
+                    view,
+                )
+            }
         }
     }
 }
@@ -279,6 +359,25 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 ));
             }
             if !execution.is_empty() {
+                rows.push(show(
+                    t("Review history", "审查历史"),
+                    View::Reviews {
+                        execution: execution.clone(),
+                        task: id.clone(),
+                    },
+                ));
+                if matches!(
+                    state.as_str(),
+                    "succeeded" | "awaiting_review" | "failed" | "cancelled"
+                ) {
+                    rows.push(show(
+                        t("Diff snapshots", "变更快照"),
+                        View::Snapshots {
+                            execution: execution.clone(),
+                            task: id.clone(),
+                        },
+                    ));
+                }
                 let execution = rpc("execution.get", json!({"execution_id":execution}))?;
                 for node in execution["nodes"].as_array().into_iter().flatten() {
                     let list = rpc("run.list", json!({"node_id":node["id"]}))?;
@@ -326,6 +425,551 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     format!("{} · v{}", text(agent, "key"), agent["version"]),
                     command(method, params, View::Task(task.clone())),
                 ));
+            }
+        }
+        View::Snapshots { execution, task } => {
+            rows.push(show(
+                t("Task details", "任务详情"),
+                View::Task(task.clone()),
+            ));
+            for (comparison, include, en, zh) in [
+                (
+                    "base",
+                    false,
+                    "Freeze against task base",
+                    "冻结与任务基准的差异",
+                ),
+                (
+                    "base",
+                    true,
+                    "Freeze against task base and include untracked files",
+                    "冻结与任务基准的差异并纳入未跟踪文件",
+                ),
+                ("staged", false, "Freeze staged changes", "冻结暂存变更"),
+                (
+                    "unstaged",
+                    false,
+                    "Freeze unstaged changes",
+                    "冻结未暂存变更",
+                ),
+            ] {
+                rows.push(item(
+                    t(en, zh),
+                    command(
+                        "diff.snapshot",
+                        json!({"execution_id":execution,
+                    "comparison":comparison,"include_untracked":include}),
+                        view.clone(),
+                    ),
+                ));
+            }
+            let list = rpc("diff.list", json!({"execution_id":execution}))?;
+            for snapshot in items(&list) {
+                let state = text(snapshot, "status");
+                let name = format!(
+                    "{} · {} · {}",
+                    text(snapshot, "comparison"),
+                    state,
+                    text(snapshot, "id").chars().take(8).collect::<String>()
+                );
+                rows.push(if state == "ready" {
+                    show(
+                        name,
+                        View::Diff {
+                            snapshot: text(snapshot, "id"),
+                            execution: execution.clone(),
+                            task: task.clone(),
+                            after: 0,
+                            directory: String::new(),
+                        },
+                    )
+                } else {
+                    item(
+                        format!("{} {}", name, text(snapshot, "reason_code")),
+                        Action::None,
+                    )
+                });
+            }
+        }
+        View::Diff {
+            snapshot,
+            execution,
+            task,
+            after,
+            directory,
+        } => {
+            rows.push(show(
+                t("Diff snapshots", "变更快照"),
+                View::Snapshots {
+                    execution: execution.clone(),
+                    task: task.clone(),
+                },
+            ));
+            let details = rpc("diff.get", json!({"snapshot_id":snapshot}))?;
+            rows.push(item(
+                format!(
+                    "{} {} · {} {}",
+                    t("Base", "基准"),
+                    text(&details, "base_oid")
+                        .chars()
+                        .take(12)
+                        .collect::<String>(),
+                    t("Snapshot", "快照"),
+                    text(&details, "fingerprint")
+                        .chars()
+                        .take(12)
+                        .collect::<String>()
+                ),
+                Action::None,
+            ));
+            if details["review_artifact"] == true && details["superseded"] != true {
+                rows.push(show(
+                    t("Start read-only review", "启动只读审查"),
+                    View::ReviewAgents {
+                        snapshot: snapshot.clone(),
+                        execution: execution.clone(),
+                        task: task.clone(),
+                    },
+                ));
+            }
+            if details["superseded"] == true {
+                rows.push(item(t("Snapshot superseded", "快照已过时"), Action::None));
+            }
+            let browser = |directory, after| View::Diff {
+                snapshot: snapshot.clone(),
+                execution: execution.clone(),
+                task: task.clone(),
+                after,
+                directory,
+            };
+            if !directory.is_empty() {
+                let end = directory
+                    .as_bytes()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .position(|pair| pair == b"2f")
+                    .map_or(0, |back| directory.len() - 2 * (back + 1));
+                rows.push(show(
+                    t("Parent directory", "上级目录"),
+                    browser(directory[..end].to_owned(), 0),
+                ));
+            }
+            let page = rpc(
+                "diff.page",
+                json!({"snapshot_id":snapshot,"after_file_id":after,"directory_hex":directory}),
+            )?;
+            let mut directories = std::collections::HashSet::new();
+            let depth = directory
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|pair| *pair == b"2f")
+                .count();
+            for file in items(&page) {
+                let current = text(file, "path");
+                let raw_path = text(file, "path_hex");
+                if let Some(relative) = raw_path.strip_prefix(directory)
+                    && let Some(slash) = relative
+                        .as_bytes()
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .position(|pair| pair == b"2f")
+                {
+                    let target = &raw_path[..directory.len() + 2 * (slash + 1)];
+                    if directories.insert(target.to_owned()) {
+                        let label = current.split('/').nth(depth).unwrap_or(&current);
+                        rows.push(show(format!("{label}/"), browser(target.to_owned(), 0)));
+                    }
+                    continue;
+                }
+                let display = match file["old_path"].as_str() {
+                    Some(old) => format!("{old} → {current}"),
+                    None => current,
+                };
+                let stats = if file["binary"] == true {
+                    t("binary", "二进制").to_owned()
+                } else {
+                    format!(
+                        "+{} −{}",
+                        number(file, "additions"),
+                        number(file, "deletions")
+                    )
+                };
+                rows.push(show(
+                    format!("{} {} · {}", text(file, "status"), display, stats),
+                    View::Patch {
+                        snapshot: snapshot.clone(),
+                        execution: execution.clone(),
+                        task: task.clone(),
+                        file: number(file, "file_id"),
+                        offset: 0,
+                        split: false,
+                        directory: directory.clone(),
+                    },
+                ));
+            }
+            if let Some(next) = page["next_after_file_id"].as_i64() {
+                rows.push(show(
+                    t("Next file page", "下一页文件"),
+                    browser(directory.clone(), next),
+                ));
+            }
+        }
+        View::Reviews { execution, task } => {
+            rows.push(show(
+                t("Task details", "任务详情"),
+                View::Task(task.clone()),
+            ));
+            let reviews = rpc("review.list", json!({"execution_id":execution}))?;
+            for review in items(&reviews) {
+                let id = text(review, "id");
+                rows.push(show(
+                    format!(
+                        "{} · {}",
+                        text(review, "state"),
+                        id.chars().take(8).collect::<String>()
+                    ),
+                    View::Review {
+                        id,
+                        execution: execution.clone(),
+                        task: task.clone(),
+                    },
+                ));
+            }
+        }
+        View::ReviewAgents {
+            snapshot,
+            execution,
+            task,
+        } => {
+            rows.push(show(
+                t("Changed files", "变更文件"),
+                View::Diff {
+                    snapshot: snapshot.clone(),
+                    execution: execution.clone(),
+                    task: task.clone(),
+                    after: 0,
+                    directory: String::new(),
+                },
+            ));
+            let details = rpc("diff.get", json!({"snapshot_id":snapshot}))?;
+            let ex = rpc("execution.get", json!({"execution_id":execution}))?;
+            let revisions = rpc(
+                "agent_definition.list",
+                json!({"project_id":details["project_id"]}),
+            )?;
+            for agent in items(&revisions) {
+                let full = rpc("agent_definition.get", json!({"revision_id":agent["id"]}))?;
+                let policy = &full["definition"];
+                if policy["sandbox"] != "read_only"
+                    || policy["approval"] != "deny"
+                    || policy["max_turns"] != 1
+                    || policy["wall_seconds"]
+                        .as_u64()
+                        .is_none_or(|value| value > 180)
+                {
+                    continue;
+                }
+                rows.push(item(format!("{} · v{}",text(agent,"key"),agent["version"]),command("review.start",
+                    json!({"execution_id":execution,"snapshot_id":snapshot,"expected_revision":ex["revision"],"agent_revision_id":agent["id"]}),
+                    View::Reviews{execution:execution.clone(),task:task.clone()})));
+            }
+        }
+        View::Review {
+            id,
+            execution,
+            task,
+        } => {
+            rows.push(show(
+                t("Review history", "审查历史"),
+                View::Reviews {
+                    execution: execution.clone(),
+                    task: task.clone(),
+                },
+            ));
+            let review = rpc("review.get", json!({"review_id":id}))?;
+            let snapshot = text(&review, "snapshot_id");
+            rows.push(show(
+                t("Reviewed diff", "被审查差异"),
+                View::Diff {
+                    snapshot: snapshot.clone(),
+                    execution: execution.clone(),
+                    task: task.clone(),
+                    after: 0,
+                    directory: String::new(),
+                },
+            ));
+            rows.push(item(
+                format!(
+                    "{} · {}",
+                    text(&review, "state"),
+                    snapshot.chars().take(8).collect::<String>()
+                ),
+                Action::None,
+            ));
+            if review["state"] == "reviewed" {
+                let ex = rpc("execution.get", json!({"execution_id":execution}))?;
+                for (decision, en, zh) in [
+                    ("approved", "Approve snapshot", "批准快照"),
+                    ("rejected", "Reject snapshot", "拒绝快照"),
+                    ("changes_requested", "Request changes", "要求修改"),
+                ] {
+                    rows.push(item(t(en,zh),Action::Prompt(Prompt::ReviewDecision{
+                        params:json!({"review_id":id,"snapshot_id":snapshot,"execution_id":execution,
+                            "expected_revision":review["revision"],"expected_execution_revision":ex["revision"],"decision":decision}),view:view.clone()
+                    })));
+                }
+            }
+            for decision in review["decisions"].as_array().into_iter().flatten() {
+                let note: String = text(decision, "note")
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(160)
+                    .collect();
+                rows.push(item(
+                    format!(
+                        "{} · {} · {} {}",
+                        text(decision, "decision"),
+                        text(decision, "state"),
+                        text(decision, "reason_code"),
+                        note
+                    ),
+                    Action::None,
+                ));
+            }
+            let result = &review["result"];
+            for finding in result["findings"].as_array().into_iter().flatten().take(30) {
+                rows.push(show(
+                    format!(
+                        "P{} · {} · {}:{}–{}",
+                        finding["severity"],
+                        text(finding, "title"),
+                        text(finding, "path"),
+                        finding["start_line"],
+                        finding["end_line"]
+                    ),
+                    View::Patch {
+                        snapshot: snapshot.clone(),
+                        execution: execution.clone(),
+                        task: task.clone(),
+                        file: number(finding, "file_id"),
+                        offset: number(&finding["evidence"], "offset"),
+                        split: false,
+                        directory: String::new(),
+                    },
+                ));
+                rows.push(item(
+                    text(finding, "description")
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    Action::None,
+                ));
+            }
+            if !text(result, "untrusted_text").is_empty() {
+                rows.push(item(
+                    t("Provider text (unverified)", "Provider 原文（未核验）"),
+                    Action::None,
+                ));
+            }
+            for line in text(result, "untrusted_text").lines().take(120) {
+                rows.push(item(
+                    line.chars()
+                        .filter(|ch| !ch.is_control())
+                        .take(400)
+                        .collect::<String>(),
+                    Action::None,
+                ));
+            }
+        }
+
+        View::Patch {
+            snapshot,
+            execution,
+            task,
+            file,
+            offset,
+            split,
+            directory,
+        } => {
+            rows.push(show(
+                t("Changed files", "变更文件"),
+                View::Diff {
+                    snapshot: snapshot.clone(),
+                    execution: execution.clone(),
+                    task: task.clone(),
+                    after: 0,
+                    directory: directory.clone(),
+                },
+            ));
+            let patch = rpc(
+                "diff.file",
+                json!({"snapshot_id":snapshot,"file_id":file,"offset":offset}),
+            )?;
+            let page_view = |offset, split| View::Patch {
+                snapshot: snapshot.clone(),
+                execution: execution.clone(),
+                task: task.clone(),
+                file: *file,
+                offset,
+                split,
+                directory: directory.clone(),
+            };
+            if patch["binary"] == true {
+                rows.push(item(t("Binary file", "二进制文件"), Action::None));
+            }
+            if patch["truncated"] == true {
+                rows.push(item(t("Diff truncated", "差异已截断"), Action::None));
+            }
+            if *offset != 0 {
+                rows.push(show(
+                    t("First patch page", "差异首页"),
+                    page_view(0, *split),
+                ));
+            }
+            if let Some(next) = patch["next_offset"].as_i64() {
+                rows.push(show(
+                    t("Next patch page", "下一页差异"),
+                    page_view(next, *split),
+                ));
+            }
+            rows.push(show(
+                if *split {
+                    t("Unified diff", "统一差异")
+                } else {
+                    t("Side-by-side diff", "并排差异")
+                },
+                page_view(*offset, !*split),
+            ));
+            rows.push(item(
+                t("Add file comment", "添加文件评论"),
+                Action::Prompt(Prompt::DiffComment {
+                    params: json!({"snapshot_id":snapshot,"file_id":file}),
+                    view: view.clone(),
+                    editing: false,
+                }),
+            ));
+            let comments = rpc(
+                "diff.comment.list",
+                json!({"snapshot_id":snapshot,"file_id":file}),
+            )?;
+            for comment in items(&comments) {
+                let body = text(comment, "body")
+                    .chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .take(120)
+                    .collect::<String>();
+                let anchor = comment["line"]
+                    .as_i64()
+                    .map(|line| format!("{} {line}", text(comment, "side")))
+                    .unwrap_or_else(|| t("file", "文件").to_owned());
+                let params = json!({"snapshot_id":snapshot,"file_id":file,"comment_id":comment["id"],"expected_revision":comment["revision"]});
+                rows.push(item(
+                    format!(
+                        "{} · {anchor} · {body}",
+                        if comment["resolved"] == true {
+                            t("Resolved", "已解决")
+                        } else {
+                            t("Comment", "评论")
+                        }
+                    ),
+                    Action::Prompt(Prompt::DiffComment {
+                        params: params.clone(),
+                        view: view.clone(),
+                        editing: true,
+                    }),
+                ));
+                let mut update = params;
+                let resolved = comment["resolved"] == true;
+                update["resolved"] = json!(!resolved);
+                rows.push(item(
+                    format!(
+                        "{} · {anchor} · {body}",
+                        if resolved {
+                            t("Reopen comment", "重新打开评论")
+                        } else {
+                            t("Resolve comment", "解决评论")
+                        }
+                    ),
+                    command("diff.comment.update", update, view.clone()),
+                ));
+            }
+            if let Some(hunks) = patch["hunks"].as_array() {
+                for hunk in hunks
+                    .iter()
+                    .filter(|hunk| hunk["offset"].as_i64() != Some(*offset))
+                    .take(16)
+                {
+                    if let Some(target) = hunk["offset"].as_i64() {
+                        rows.push(show(
+                            format!(
+                                "{} {}",
+                                t("Jump to hunk", "跳转到差异块"),
+                                text(hunk, "label")
+                            ),
+                            page_view(target, *split),
+                        ));
+                    }
+                }
+            }
+            let lines = patch["lines"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for line in lines {
+                let visible = text(line, "text")
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\t')
+                    .take(512)
+                    .collect::<String>();
+                let l = line["old_line"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                let r = line["new_line"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                let left_column = || {
+                    let mut width = 0;
+                    let text: String = visible
+                        .replace('\t', "    ")
+                        .chars()
+                        .take_while(|character| {
+                            width += character.width().unwrap_or(0);
+                            width <= 36
+                        })
+                        .collect();
+                    let occupied = unicode_width::UnicodeWidthStr::width(text.as_str());
+                    format!("{text}{}", " ".repeat(36 - occupied))
+                };
+                let title = if *split && !l.is_empty() && line["kind"] == "deleted" {
+                    format!("{l:>5} {} │", left_column())
+                } else if *split && !r.is_empty() && line["kind"] == "added" {
+                    format!("{:42} │ {r:>5} {visible}", "")
+                } else if *split && line["kind"] == "context" {
+                    format!("{l:>5} {} │ {r:>5} {visible}", left_column())
+                } else {
+                    format!("{l:>5} {r:>5} {visible}")
+                };
+                let side = match line["kind"].as_str() {
+                    Some("deleted") => line["old_line"].as_i64().map(|number| ("old", number)),
+                    Some("added" | "context") => {
+                        line["new_line"].as_i64().map(|number| ("new", number))
+                    }
+                    _ => None,
+                };
+                let action=side.map(|(side,line)|Action::Prompt(Prompt::DiffComment{
+                    params:json!({"snapshot_id":snapshot,"file_id":file,"side":side,"line":line}),
+                    view:view.clone(),editing:false,
+                })).unwrap_or(Action::None);
+                rows.push(item(title, action));
             }
         }
         View::Run {

@@ -104,7 +104,7 @@ impl LocalAcceptance {
         recover_scopes(db, epoch, &self.unit, "local_daemon_acceptance")
     }
 
-    pub(super) fn launch(&self, claim: &Claim) -> Result<Endpoint> {
+    pub(super) fn launch(&self, claim: &Claim, checkout: &Path) -> Result<Endpoint> {
         let plan = LaunchPlan {
             expected_permission_profile: Some("wmcterm-runtime".into()),
             allow_worktree_read_approval: false,
@@ -116,6 +116,7 @@ impl LocalAcceptance {
         };
         launch_codex(
             claim,
+            checkout,
             plan,
             &self.executable,
             &self.unit,
@@ -256,7 +257,7 @@ impl ProductionLauncher {
         recover_scopes(db, epoch, &self.unit, "production_online")
     }
 
-    pub(super) fn launch(&self, claim: &Claim) -> Result<Endpoint> {
+    pub(super) fn launch(&self, claim: &Claim, checkout: &Path) -> Result<Endpoint> {
         if let Some(budget) = self.trial_budget {
             ensure!(
                 claim.definition.soft_token_budget == Some(budget)
@@ -281,6 +282,7 @@ impl ProductionLauncher {
         };
         launch_codex(
             claim,
+            checkout,
             plan,
             &self.executable,
             &self.unit,
@@ -395,6 +397,7 @@ fn boot_id() -> Result<String> {
 
 pub(super) fn launch_codex(
     claim: &Claim,
+    checkout: &Path,
     mut plan: LaunchPlan,
     executable: &Path,
     cgroup: &Path,
@@ -499,11 +502,18 @@ goals = false
     let config_path = data.join(format!("runner-config-{id}.toml"));
     fs::write(&config_path, config)?;
     fs::set_permissions(&config_path, fs::Permissions::from_mode(0o400))?;
-    let pointer = claim.path.join(".git");
-    ensure!(
-        fs::symlink_metadata(&pointer)?.is_file(),
-        "expected linked worktree pointer"
-    );
+    let pointer = checkout.join(".git");
+    if claim.review.is_some() {
+        ensure!(
+            plan.sandbox == Sandbox::ReadOnly && fs::symlink_metadata(&pointer)?.is_dir(),
+            "expected standalone read-only review checkout"
+        );
+    } else {
+        ensure!(
+            checkout == claim.path && fs::symlink_metadata(&pointer)?.is_file(),
+            "expected linked worktree pointer"
+        );
+    }
     let mut command = Command::new("/usr/bin/bwrap");
     if let Some(port) = proxy_port {
         command
@@ -573,7 +583,7 @@ goals = false
         } else {
             "--ro-bind"
         })
-        .arg(&claim.path)
+        .arg(checkout)
         .arg("/workspace")
         .arg("--ro-bind")
         .arg(&pointer)

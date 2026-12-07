@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 const SCHEMA: &str = include_str!("0001.sql");
 const P2_SCHEMA: &str = include_str!("0002.sql");
+const DIFF_SCHEMA: &str = include_str!("0004.sql");
 const TRANSCRIPT_SCHEMA: &str = include_str!("0003.sql");
 const TRANSCRIPT_MAX_AGE_MS: i64 = 30 * 86_400_000;
 const TRANSCRIPT_MAX_OUTPUT_ROWS: i64 = 32_768;
@@ -42,7 +43,7 @@ pub(super) fn is_storage_error(error: &anyhow::Error) -> bool {
 }
 
 pub fn open(path: &Path, epoch: &str) -> Result<Connection> {
-    open_at(path, epoch, 3)
+    open_at(path, epoch, 4)
 }
 
 fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
@@ -53,7 +54,7 @@ fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        (0..=target).contains(&version) && target <= 3,
+        (0..=target).contains(&version) && target <= 4,
         "unsupported database version {version}"
     );
     let checksum = digest(SCHEMA.as_bytes());
@@ -119,6 +120,27 @@ fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
             ensure!(
                 recorded == checksum,
                 "database migration 3 checksum mismatch"
+            );
+        }
+    }
+    if target >= 4 {
+        let checksum = digest(DIFF_SCHEMA.as_bytes());
+        if version < 4 {
+            tx.execute_batch(DIFF_SCHEMA)?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES (4,?1,?2)",
+                params![checksum, now()],
+            )?;
+            tx.pragma_update(None, "user_version", 4)?;
+        } else {
+            let recorded: String = tx.query_row(
+                "SELECT checksum FROM schema_migrations WHERE version=4",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                recorded == checksum,
+                "database migration 4 checksum mismatch"
             );
         }
     }
@@ -280,11 +302,35 @@ mod tests {
             Ok(json!({"event_seq":seq}))
         })?;
         drop(db);
+        let p2 = open_at(&file, "p2", 3)?;
+        p2.execute("INSERT INTO tasks(id,project_id,title,spec,requested_worktree_id,priority,state,desired_state,created_ms,updated_ms)
+            VALUES ('task','project','existing P2 task','','tree',3,'draft','idle',0,0)", [])?;
+        let p2_checksums = {
+            let mut rows = p2.prepare(
+                "SELECT checksum FROM schema_migrations WHERE version IN (2,3) ORDER BY version",
+            )?;
+            rows.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        drop(p2);
         let mut db = open(&file, "second")?;
+        let checksums = {
+            let mut rows = db.prepare(
+                "SELECT checksum FROM schema_migrations WHERE version IN (2,3) ORDER BY version",
+            )?;
+            rows.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        assert_eq!(checksums, p2_checksums);
+        assert_eq!(
+            db.query_row("SELECT title FROM tasks WHERE id='task'", [], |r| r
+                .get::<_, String>(0))?,
+            "existing P2 task"
+        );
         assert_eq!(stream(&db)?, database_id);
         assert_eq!(
             db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))?,
-            3
+            4
         );
         assert_eq!(
             db.query_row(

@@ -44,7 +44,30 @@ class Fixture(BaseHTTPRequestHandler):
         call_id = "host-input" if structured else ("host-approval" if approval else "host-isolation")
         result = next((i for i in inputs if i.get("type") == "function_call_output"
                        and i.get("call_id") == call_id), None)
-        if permission and permission_result is None:
+        review_oid = getattr(self.server, "review_commit", None)
+        review = review_oid and review_oid in prompt
+        readonly_result = next((i for i in inputs if i.get("type") == "function_call_output"
+                                and i.get("call_id") == "review-readonly"), None)
+        if review and readonly_result is None:
+            tools = {t.get("name") for t in body.get("tools", [])}
+            tool = "exec_command" if "exec_command" in tools else "shell_command"
+            assert tool in tools
+            command = "test -f /workspace/runner-output && (if touch /workspace/reviewer-write 2>/dev/null; then echo REVIEW_WRITE_ALLOWED; else echo REVIEW_WRITE_BLOCKED; fi)"
+            item = {"type":"function_call","call_id":"review-readonly","name":tool,
+                    "arguments":json.dumps({"cmd" if tool == "exec_command" else "command":command})}
+        elif review and readonly_result is not None:
+            evidence = json.dumps(readonly_result.get("output"))
+            self.server.review_readonly = "REVIEW_WRITE_BLOCKED" in evidence and "REVIEW_WRITE_ALLOWED" not in evidence
+            findings = {"findings":[{"title":"[P2] Check generated output","body":"Synthetic reviewer evidence.","confidence_score":0.95,
+                                      "priority":2,"code_location":{"absolute_file_path":"/workspace/runner-output","line_range":{"start":1,"end":1}}}],
+                        "overall_correctness":"patch is incorrect","overall_explanation":"Synthetic reviewer exercise.","overall_confidence_score":0.99}
+            for path, line in [("/workspace/not-in-snapshot", 1), ("/workspace/runner-output", 80)]:
+                findings["findings"].append({"title":"[P2] Unverifiable fixture finding","body":"Must stay untrusted.",
+                    "confidence_score":0.95,"priority":2,
+                    "code_location":{"absolute_file_path":path,"line_range":{"start":line,"end":line}}})
+            item = {"type":"message","role":"assistant","id":"fixture-review-output",
+                    "content":[{"type":"output_text","text":json.dumps(findings)}]}
+        elif permission and permission_result is None:
             visible = {tool.get("name") for tool in body.get("tools", [])}
             assert "request_permissions" in visible, visible
             target = "/home/runner" if outside else "/workspace"

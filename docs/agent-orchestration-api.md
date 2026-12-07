@@ -36,8 +36,8 @@ Unix 使用每用户私有 runtime 目录的 domain socket；Windows 目标为�
 | `request.list/reply/cancel` | request_id、request revision；reply 带选项 key 或结构化答案，不接受 provider wire ID | `decided/etc.`、最终确认异步；答复载荷不回显 |
 | `artifact.get/page` | artifact_id、页大小和 token | 哈希、media_type、大小和限定内容；绝对存储路径不返回 |
 | `diff.snapshot/get/page` | worktree_id 或 snapshot_id、明确比较模式、file ID 与页 token | 快照意图、版本及结构化 hunk/截断信息 |
-| `review.start/get/list/comment/resolve` | 明确 snapshot_id、execution_id；resolve 带 review 与 Task revision、decision | Review、评论、过时或需刷新诊断。代码审查 gate 从同一决定事务写结果 |
-| `gate.get/resolve` | gate node_id、revision、decision；代码人审通过 review.resolve | 工作流人工 gate 与事件 |
+| `review.start/get/list/decide/decision` | start 携带 Execution revision、Snapshot 和 Agent Revision；decide 携带 Review、Snapshot、Execution 及两个 revision | 独立 Reviewer、结果和持久异步决定 |
+| `gate.get/resolve` | P4 规划接口，带 gate node_id、revision 和 decision | 工作流人工 gate 与事件 |
 | `schedule.create/update/list/disable` | project_id、workflow revision、UTC interval、first_due_ms、inputs、revision | P4 调度定义与状态 |
 | `state.snapshot/events.list/events.subscribe` | 项目/对象范围，快照分页参数或 stream_id+after_seq | 见下节；面向 GUI 读投影 |
 | `diagnostics.summary/run` | 可选 project_id/run_id、预定义 probe key | 结构化诊断、步骤、耗时与建议动作 ID；没有通用执行命令接口 |
@@ -155,3 +155,15 @@ Codex Agent Revision 的 `model` 可为 `default` 或精确的 Provider 模型 I
 `service.status.execution_block_reason` 和 `scheduler.status.reason_code` 在生产派发不可用时报告 `production_dispatch_disabled`、`production_scope_unverified` 或 `production_storage_unavailable`。正式模式由普通用户服务显式启用。SQLite 写入或结算故障会暂停当前 daemon 的生产派发，排查后重启服务重新核验。未证明已清场的旧进程阻止共用账户，新旧 Worktree 写租约仍独立核实。
 
 独立在线验收程序以专用临时 SQLite 安装单 Task、Execution、Run、Turn 的插入约束，并独占消费一次性尝试标记。正式 daemon 入口保持关闭。当前 ChatGPT 内置 Provider 使用其官方账户额度及内部有限传输重试，wmcterm 对该验收保持零 Task、Run、Turn 自动重试。
+### P3 快照与审查 RPC
+
+| 方法 | 参数与返回 |
+| --- | --- |
+| `diff.snapshot` | `execution_id`、`comparison`、`include_untracked`、`idempotency_key`。返回待处理快照，通过 `diff.get(snapshot_id)` 跟踪状态 |
+| `diff.list`、`diff.page` | 分别按 Execution 查询快照、按 `after_file_id` 查询文件。可选 `directory_hex` 按以斜杠结尾的原始目录前缀过滤。路径提供可显示字符串和无损十六进制 |
+| `diff.file`、`diff.untracked` | `diff.file` 接受 `file_id` 和 UTF-8 显示文本的字节 `offset`，返回有界 patch、hunk 偏移、行号和摘要。未跟踪清单通过 `next_offset` 分页 |
+| `diff.comment.add/update/list` | 指定快照和文件。行评论需 `side=old\|new` 和 `line`。更新需评论 ID 和 revision，正文上限 2 KiB |
+| `review.get/list` | 详情含最近的人工决定、原 Provider 展示文本及验证过的 Findings，列表返回摘要 |
+| `review.decide`、`review.decision` | 选择 `approved`、`rejected` 或 `changes_requested`。提交返回决定 ID。异步校验为 `pending/applied/failed`，失败附原因 |
+
+写请求使用现有命名空间幂等机制。旧 revision 为 `revision_conflict`；忙碌 Worktree、未就绪或过期快照为 `invalid_state`。审核结果只对绑定的不可变快照有效。

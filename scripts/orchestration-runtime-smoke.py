@@ -312,6 +312,55 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 print("PASS: real Codex tool, file and model/tool network separation, process exit and lease release")
             else:
                 print("PASS: Fake Provider through actual daemon, scheduler, Session/Turn and release")
+            if args.review_only:
+                pending = cli("diff", "snapshot", execution["execution_id"], "base", "--include-untracked")
+                def capture_result():
+                    snapshot = cli("diff", "get", pending["id"])
+                    return snapshot if snapshot["status"] != "pending" and snapshot["status"] != "capturing" else None
+                snapshot = wait_for(capture_result)
+                assert snapshot["status"] == "ready" and snapshot["review_artifact"], snapshot
+                server.review_commit = snapshot["review_commit_oid"]
+                profile_data = json.loads(profile.read_text())
+                profile_data["key"] = "reviewer"
+                profile_data["definition"]["sandbox"] = "read_only"
+                profile_data["definition"]["wall_seconds"] = 40
+                profile.write_text(json.dumps(profile_data))
+                reviewer = cli("agent-definition", "publish", project["id"], 0, profile)
+                current = cli("execution", "get", execution["execution_id"])
+                queued = cli("review", "start", execution["execution_id"], snapshot["id"], current["revision"], reviewer["id"])
+                def reviewed():
+                    value=cli("review", "get", queued["id"])
+                    return value if value["state"] not in ("queued","running") else None
+                done=wait_for(reviewed,timeout=45)
+                assert done["state"] == "reviewed" and server.review_readonly, done
+                assert not (work / "reviewer-write").exists()
+                assert done["result"]["snapshot_id"] == snapshot["id"] and done["result"]["run_id"] == done["run_id"]
+                assert len(done["result"]["findings"]) == 1, done["result"]
+                assert done["result"]["findings"][0]["path"] == "runner-output"
+                assert "Unverifiable fixture finding" in done["result"]["untrusted_text"]
+                if args.review_screenshot:
+                    preview = Path(args.review_screenshot).resolve()
+                    preview.parent.mkdir(parents=True, exist_ok=True)
+                    with display(root, env) as x11, window(args, root, x11) as key:
+                        gui_root(key)
+                        choose(key, "Runtime fixture")
+                        choose(key, "Review history")
+                        choose(key, done["id"][:8])
+                        subprocess.run(["import", "-window", "root", preview], env=x11, check=True)
+                        choose(key, "Approve snapshot")
+                        choose(key, "Release GUI review fixture")
+                        wait_for(lambda: cli("review", "get", done["id"])["state"] == "approved")
+                    with display(root, env) as x11, window(args, root, x11) as key:
+                        gui_root(key)
+                        choose(key, "Runtime fixture")
+                        choose(key, "Review history")
+                        choose(key, done["id"][:8])
+                        assert cli("review", "get", done["id"])["state"] == "approved"
+                    print("PASS: Release native GUI review, approval, fresh validation and GUI reopen")
+                cli("service","stop")
+                assert proc.wait(timeout=6)==0
+                print("PASS: Release daemon, real Codex inline review, readonly mounted frozen commit and validated finding")
+                return
             if args.host_network_preflight:
                 cli("service", "stop")
                 assert proc.wait(timeout=6) == 0
@@ -795,10 +844,14 @@ def main():
     parser.add_argument("--codex")
     parser.add_argument("--unit")
     parser.add_argument("--gui", action="store_true")
+    parser.add_argument("--review-only", action="store_true")
+    parser.add_argument("--review-screenshot")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--budget-preflight", action="store_true")
     mode.add_argument("--host-network-preflight", action="store_true")
     args = parser.parse_args()
+    if args.review_only and (not args.codex or not args.unit or args.gui):
+        parser.error("--review-only requires isolated Codex without GUI")
     if args.daemon and (not args.codex or not args.unit or args.budget_preflight or args.host_network_preflight):
         parser.error("--daemon requires --codex and --unit in the isolated local acceptance mode")
     if (args.budget_preflight or args.host_network_preflight) and (not args.codex or not args.unit or args.gui):

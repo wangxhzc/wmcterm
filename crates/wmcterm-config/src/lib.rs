@@ -560,6 +560,7 @@ impl ResolvedKeybindings {
 fn canonical_action(action: &str) -> Option<&'static str> {
     Some(match action.trim().to_ascii_lowercase().as_str() {
         "command_palette" | "command.palette" => "command.palette",
+        "orchestration.diff.toggle_layout" => "orchestration.diff.toggle_layout",
         "split:right" | "pane.split_right" => "pane.split_right",
         "split:down" | "pane.split_down" => "pane.split_down",
         "workspace.new" => "workspace.new",

@@ -308,3 +308,7 @@ CPU 在委托服务启动时由 systemd 按需激活。验收单元全数回收�
 正式 Launcher 已在普通用户服务中通过专用 ChatGPT 认证及 HTTPS 传输、八项工具隔离探针、CPU 40%、448 MiB、96 PIDs 的运行范围校验。生产入口随用户单元显式启动，要求已登录的私有凭据目录、固定 Codex 版本、可信环回 HTTPS 代理和 cgroup 委托。默认启动仍关闭派发。旧生产进程范围未核实时暂停该账户的派发；范围清理和写租约分别对账。已确认未持久化 Turn 发送意图的生产 Run 仍需通过 Git、请求账本和退出证据检查才可人工释放。已发送或未知的在线效果继续隔离。
 
 正式 daemon 二进制与验收入口共用 Codex Launcher。`run --verify-local-codex` 限定普通用户一次性 systemd 单元、私有无外部路由的网络命名空间、独立临时数据库和本机 SSE。只生成合成凭据。跨单元清理以记录的 boot ID、同一用户管理器下的专用单元路径和 cgroup inode 验证旧范围，未知身份保留租约。清空证明和 Worktree 人工协调各自记录。普通 `wmctermd run` 的生产派发保持关闭。
+
+### P3 审查权限
+
+Git 采集使用临时 index、私有对象目录、字面路径、固定 Git argv 和有界 I/O。禁用外部 diff 与 textconv。Reviewer 的客户端只读挂载经摘要校验的独立 Git checkout，包括其中的 Git 元数据，沿用 P2 外层网络、认证数据和 cgroup 隔离。只读 revision 限一轮及 180 秒，审批策略为拒绝。Codex 0.174.0 的 `exitedReviewMode.review` 文本按不可信建议保留。只有能核对到冻结 patch 的路径和新侧行范围才进入结构化 Findings。用户决定在重新采集内容后持久化，生成的建议不能授予执行权限。

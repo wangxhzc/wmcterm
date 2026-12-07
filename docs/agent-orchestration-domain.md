@@ -107,3 +107,7 @@ pub trait ProviderConnection: Send {
 | `wmcterm-app::orchestration` 与 CLI | View model、操作及本机客户端，依赖 DTO。更新快照经现有 winit event proxy，服务无需 GPU |
 
 编排 crate 的 provider trait 无 SQLite/GUI 引用；持久化 codec 位于 store；可观察接口在 domain 事件之外保留 provider 原始 ID 用于诊断。验收覆盖每个状态转换、重放保护、能力缺失、编译时依赖图及现有 GUI/CLI 回归。[wmcterm 源码](https://github.com/wangxhzc/wmcterm/tree/f201ccc9c96efe2309fc616647e6e7aa72624afc/crates)
+
+### P3 持久对象
+
+Diff Snapshot 绑定 Project、Worktree 和 Execution。比较方式及未跟踪策略是内容身份的一部分。Review 对应同一 Execution 的独立 Review Node，调度生成独立 Run、Session 和 Turn。Execution 可重新进入排队状态执行审查，Agent Node 与历史 Run 保留。评审建议持有快照、文件和运行证据。人审决定以 Review revision 及 Execution revision 做条件写入。

@@ -4,7 +4,11 @@
 pub mod containment;
 
 #[cfg(target_os = "linux")]
+mod diff;
+#[cfg(target_os = "linux")]
 mod recovery;
+#[cfg(target_os = "linux")]
+mod review;
 
 #[cfg(target_os = "linux")]
 mod tasks;

@@ -198,6 +198,102 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
             json!({"request_id":id,"expected_revision":revision.parse::<i64>()?,"decision":"decline","idempotency_key":key}),
         )?,
         ("operation", ["get", id]) => rpc("operation.get", json!({"operation_id":id}))?,
+        (
+            "diff",
+            ["snapshot", execution, mode] | ["snapshot", execution, mode, "--include-untracked"],
+        ) => rpc(
+            "diff.snapshot",
+            json!({
+                "execution_id":execution,"comparison":mode,"include_untracked":args.len()==4,"idempotency_key":key
+            }),
+        )?,
+        ("review", ["start", execution, snapshot, revision, agent]) => rpc(
+            "review.start",
+            json!({
+                "execution_id":execution,"snapshot_id":snapshot,"expected_revision":revision.parse::<i64>()?,
+                "agent_revision_id":agent,"idempotency_key":key
+            }),
+        )?,
+        ("review", ["list", execution]) => rpc("review.list", json!({"execution_id":execution}))?,
+        ("review", ["get", review]) => rpc("review.get", json!({"review_id":review}))?,
+        ("review", ["decision", id]) => rpc("review.decision", json!({"decision_id":id}))?,
+        (
+            "review",
+            [
+                "decide",
+                review,
+                execution,
+                snapshot,
+                revision,
+                execution_revision,
+                decision,
+                note,
+            ],
+        ) => rpc(
+            "review.decide",
+            json!({
+                "review_id":review,"execution_id":execution,"snapshot_id":snapshot,"expected_revision":revision.parse::<i64>()?,
+                "expected_execution_revision":execution_revision.parse::<i64>()?,"decision":decision,"note":note,"idempotency_key":key
+            }),
+        )?,
+        ("diff", ["get", snapshot]) => rpc("diff.get", json!({"snapshot_id":snapshot}))?,
+        ("diff", ["list", execution]) => rpc("diff.list", json!({"execution_id":execution}))?,
+        ("diff", ["untracked", snapshot] | ["untracked", snapshot, _]) => rpc(
+            "diff.untracked",
+            json!({"snapshot_id":snapshot,
+                "offset":args.get(2).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(0)
+            }),
+        )?,
+        ("diff", ["comments", snapshot, file]) => rpc(
+            "diff.comment.list",
+            json!({"snapshot_id":snapshot,"file_id":file.parse::<i64>()?}),
+        )?,
+        ("diff", ["comment", snapshot, file, body]) => rpc(
+            "diff.comment.add",
+            json!({"snapshot_id":snapshot,
+                "file_id":file.parse::<i64>()?,"body":body,"idempotency_key":key
+            }),
+        )?,
+        ("diff", ["comment", snapshot, file, side, line, body]) => rpc(
+            "diff.comment.add",
+            json!({"snapshot_id":snapshot,
+                "file_id":file.parse::<i64>()?,"side":side,"line":line.parse::<i64>()?,"body":body,"idempotency_key":key
+            }),
+        )?,
+        ("diff", ["comment-edit", snapshot, file, comment, revision, body]) => rpc(
+            "diff.comment.update",
+            json!({"snapshot_id":snapshot,
+                "file_id":file.parse::<i64>()?,"comment_id":comment,"expected_revision":revision.parse::<i64>()?,"body":body,"idempotency_key":key
+            }),
+        )?,
+        (
+            "diff",
+            [
+                action @ ("comment-resolve" | "comment-reopen"),
+                snapshot,
+                file,
+                comment,
+                revision,
+            ],
+        ) => rpc(
+            "diff.comment.update",
+            json!({"snapshot_id":snapshot,
+                "file_id":file.parse::<i64>()?,"comment_id":comment,"expected_revision":revision.parse::<i64>()?,
+                "resolved":*action == "comment-resolve","idempotency_key":key
+            }),
+        )?,
+        ("diff", ["page", snapshot] | ["page", snapshot, _]) => rpc(
+            "diff.page",
+            json!({"snapshot_id":snapshot,
+                "after_file_id":args.get(2).map(|s|s.parse::<i64>()).transpose()?.unwrap_or(0)
+            }),
+        )?,
+        ("diff", ["file", snapshot, file] | ["file", snapshot, file, _]) => rpc(
+            "diff.file",
+            json!({"snapshot_id":snapshot,
+                "file_id":file.parse::<i64>()?,"offset":args.get(3).map(|s|s.parse::<u64>()).transpose()?.unwrap_or(0)
+            }),
+        )?,
         _ => bail!("invalid orchestration command; see wmcterm --help"),
     };
     println!("{}", serde_json::to_string_pretty(&result)?);

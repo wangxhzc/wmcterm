@@ -277,33 +277,8 @@ CREATE TABLE artifact_links (
 ) STRICT;
 CREATE INDEX artifact_references ON artifact_links(artifact_id);
 
--- 0003 P3
-CREATE TABLE diff_snapshots (
-  id TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id),
-  worktree_id TEXT NOT NULL REFERENCES worktrees(id), artifact_id TEXT REFERENCES artifacts(id),
-  base_oid TEXT NOT NULL, head_oid TEXT NOT NULL, snapshot_oid TEXT NOT NULL,
-  snapshot_ref TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
-  created_ms INTEGER NOT NULL, UNIQUE (id,execution_id)
-) STRICT;
-CREATE INDEX snapshots_by_execution ON diff_snapshots(execution_id,created_ms,id);
-CREATE TABLE reviews (
-  id TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(id),
-  snapshot_id TEXT NOT NULL, run_id TEXT REFERENCES runs(id),
-  state TEXT NOT NULL CHECK (state IN ('pending','in_progress','approved','changes_requested','rejected','stale')),
-  revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
-  decided_by TEXT, decided_ms INTEGER, created_ms INTEGER NOT NULL,
-  FOREIGN KEY (snapshot_id,execution_id) REFERENCES diff_snapshots(id,execution_id)
-) STRICT;
-CREATE INDEX reviews_by_snapshot ON reviews(snapshot_id,state,id);
-CREATE TABLE review_comments (
-  id TEXT PRIMARY KEY, review_id TEXT NOT NULL REFERENCES reviews(id),
-  file_id TEXT NOT NULL, side TEXT NOT NULL CHECK (side IN ('old','new')),
-  line_no INTEGER NOT NULL CHECK (line_no > 0), context_digest TEXT NOT NULL,
-  body TEXT NOT NULL, author TEXT NOT NULL, created_ms INTEGER NOT NULL
-) STRICT;
-CREATE INDEX comments_by_review ON review_comments(review_id,file_id,line_no);
-
--- 0004 P4
+-- P3 的实际 DDL 见 crates/wmcterm-daemon/src/0004.sql。
+-- P4 预留示例。迁移版本在 P4 实施时编号。
 CREATE TABLE schedules (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
   workflow_revision_id TEXT NOT NULL REFERENCES workflow_revisions(id),
@@ -436,3 +411,16 @@ time.sleep(20)
 
 
 P2 的 `scheduler_control` 保存全局暂停与 revision，项目暂停复用 `projects.state`。同一事务写控制值与事件，认领和派发前复核。暂停阻止新 claim 和未发送的 turn，已经开始的 turn、收尾及审批仍可完成。进程重启保持暂停。Transcript 的已确认条目和工具结果摘要作为按 Run/Turn 索引的受控工件，业务结论和坐标写表，热增量可丢失或合并。Codex rollout 仍由 Codex 保管并通过其协议查证；服务日志有限期、脱敏，不能用于推定执行成功或重放输入。
+
+### P3 实施迁移 0004
+
+迁移顺序保留实际 P1/P2 的 `0001`、`0002`、`0003` 及其校验和。迁移 0004 在同一 SQLite 事务创建 Diff、评论、审查工件、Review 和决定表，再写入迁移账本。旧项目、任务和执行批次保持可读。升级前按 P2 流程离线备份。回退使用迁移前备份；旧二进制拒绝打开较新 schema。
+
+| 表 | 内容与一致性 |
+| --- | --- |
+| `diff_snapshots` | 关联 Project、Worktree、Execution 和操作意图；同一 Worktree 只有一个活动采集，存储 Git OID、指纹及完成状态。过期后保留身份与时间 |
+| `diff_files`、`diff_comments` | 原始路径 BLOB、文件 mode、统计、有界 patch 和摘要；评论外键锚定同一快照内的文件，行锚含 side、行号、摘要和 revision |
+| `diff_review_artifacts` | 合成 commit、Git pack 和 SHA-256，随快照发布，快照引用限制回收 |
+| `reviews`、`review_decisions` | 同一 Execution 的独立 Reviewer Node 与 Run；每个 Review 最多一个待处理决定。决定持有两项预期 revision 和验证快照 |
+
+完整 DDL、外键和索引见 [0004.sql](../crates/wmcterm-daemon/src/0004.sql)。Git 捕获期间事务已释放，发布事务写入全部快照证据、过时状态、决定和事件。

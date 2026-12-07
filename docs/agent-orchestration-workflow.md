@@ -141,3 +141,7 @@ snapshot = { ref = "nodes.implement.outputs.snapshot" }
 - 把两个 TOML 示例交 Python 3.11 `tomllib` 或 Rust TOML 解析器，验证语法与构建拓扑。完整语义验收由将来编译器的 fixture 测试承担，增加未知字段、悬空引用、非祖先引用、环、失败传播与分支路径。
 - Fake Provider 驱动示例至 gate，分别测试 `run_tests=true/false`、部署不支持只读审查、测试失效、快照变化以及期间重启。核对同一快照 ID 贯穿验收。
 - 执行 P2 内置模板和 P4 通用 DSL 对应的单节点图使用同一状态机、SQLite 模型与 RPC。通过前不启用并行写、条件或周期调度。
+
+### P3 单 Agent 人审
+
+操作者从已结束的执行批次冻结 `base` 快照并为其选择只读 Reviewer。独立审查完成后，Execution 进入 `awaiting_review`。要求修改后，操作者显式重试任务，创建新的 Execution；历史节点、运行、Snapshot 和决定保留。审查步骤使用既有 Scheduler，无需配置 TOML 工作流。

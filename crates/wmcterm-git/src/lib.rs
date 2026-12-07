@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
@@ -11,10 +11,36 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
+mod diff;
+pub use diff::{Comparison, FrozenDiff, ReviewArtifact, freeze, materialize_review};
+
 const MAX_OUTPUT: u64 = 2 * 1024 * 1024;
 
 fn run(path: &Path, args: &[&OsStr]) -> Result<Vec<u8>> {
-    let mut child = Command::new("git")
+    let (bytes, _) = run_with(path, args, &[], MAX_OUTPUT, false)?;
+    Ok(bytes)
+}
+
+fn run_with(
+    path: &Path,
+    args: &[&OsStr],
+    env: &[(&str, &OsStr)],
+    limit: u64,
+    truncate: bool,
+) -> Result<(Vec<u8>, bool)> {
+    run_io(path, args, env, limit, truncate, None)
+}
+
+fn run_io(
+    path: &Path,
+    args: &[&OsStr],
+    env: &[(&str, &OsStr)],
+    limit: u64,
+    truncate: bool,
+    input: Option<Vec<u8>>,
+) -> Result<(Vec<u8>, bool)> {
+    let mut command = Command::new("git");
+    command
         .env_clear()
         .env(
             "PATH",
@@ -40,21 +66,31 @@ fn run(path: &Path, args: &[&OsStr]) -> Result<Vec<u8>> {
         ])
         .arg(path)
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .context("start Git")?;
-    let collect = |stream: Box<dyn Read + Send>| {
+        .process_group(0);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().context("start Git")?;
+    let collect = |stream: Box<dyn Read + Send>, limit| {
         thread::spawn(move || {
             let mut bytes = Vec::new();
-            stream.take(MAX_OUTPUT + 1).read_to_end(&mut bytes)?;
+            stream.take(limit + 1).read_to_end(&mut bytes)?;
             Ok::<_, std::io::Error>(bytes)
         })
     };
-    let out = collect(Box::new(child.stdout.take().unwrap()));
-    let err = collect(Box::new(child.stderr.take().unwrap()));
+    let out = collect(Box::new(child.stdout.take().unwrap()), limit);
+    let err = collect(Box::new(child.stderr.take().unwrap()), MAX_OUTPUT);
+    let input = input.map(|bytes| {
+        let mut input = child.stdin.take().unwrap();
+        thread::spawn(move || input.write_all(&bytes))
+    });
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
         // Wait for pipes as well, since a descendant can retain them after Git exits.
@@ -72,14 +108,18 @@ fn run(path: &Path, args: &[&OsStr]) -> Result<Vec<u8>> {
         }
         thread::sleep(Duration::from_millis(5));
     };
-    let out = out
+    let mut out = out
         .join()
         .map_err(|_| anyhow::anyhow!("Git reader failed"))??;
     let err = err
         .join()
         .map_err(|_| anyhow::anyhow!("Git reader failed"))??;
+    if truncate && out.len() as u64 > limit && err.len() as u64 <= MAX_OUTPUT {
+        out.truncate(limit as usize);
+        return Ok((out, true));
+    }
     ensure!(
-        out.len() as u64 <= MAX_OUTPUT && err.len() as u64 <= MAX_OUTPUT,
+        out.len() as u64 <= limit && err.len() as u64 <= MAX_OUTPUT,
         "Git output exceeds limit"
     );
     ensure!(
@@ -87,7 +127,12 @@ fn run(path: &Path, args: &[&OsStr]) -> Result<Vec<u8>> {
         "Git failed: {}",
         String::from_utf8_lossy(&err).trim()
     );
-    Ok(out)
+    if let Some(input) = input {
+        input
+            .join()
+            .map_err(|_| anyhow::anyhow!("Git input writer failed"))??;
+    }
+    Ok((out, false))
 }
 
 fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {

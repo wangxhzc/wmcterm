@@ -501,14 +501,20 @@ fn cancel(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
         "invalid_state: expected queued or running execution"
     );
     let changed=tx.execute("UPDATE executions SET desired_state='cancel',state='cancelled',revision=revision+1,finished_ms=?1
-        WHERE id=?2 AND state='queued' AND NOT EXISTS(SELECT 1 FROM runs r JOIN nodes n ON n.id=r.node_id WHERE n.execution_id=?2)",
+        WHERE id=?2 AND state='queued' AND NOT EXISTS(SELECT 1 FROM runs r JOIN nodes n ON n.id=r.node_id
+         WHERE n.execution_id=?2 AND r.state IN ('claimed','starting','running','waiting_input','stopping','uncertain'))",
         params![timestamp,execution])?;
     ensure!(
         changed == 1,
         "invalid_state: cancel must be handled by runner"
     );
-    tx.execute("UPDATE nodes SET state='cancelled',revision=revision+1,finished_ms=?1 WHERE execution_id=?2",
-        params![timestamp,execution])?;
+    tx.execute(
+        "UPDATE reviews SET state='failed',revision=revision+1,updated_ms=?1 WHERE state='queued'
+        AND execution_id=?2",
+        params![timestamp, execution],
+    )?;
+    tx.execute("UPDATE nodes SET state='cancelled',revision=revision+1,finished_ms=?1 WHERE execution_id=?2
+        AND state IN ('pending','ready')", params![timestamp,execution])?;
     tx.execute("UPDATE tasks SET state='cancelled',desired_state='cancel',revision=revision+1,updated_ms=?1 WHERE id=?2",
         params![timestamp,id])?;
     let event = store::event(

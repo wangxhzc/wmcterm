@@ -14,6 +14,7 @@ pub enum Capability {
     ThreadResume,
     TurnStart,
     TurnInterrupt,
+    ReviewStart,
     Lifecycle,
     PermissionsVerify,
     NamedPermissionProfile,
@@ -229,6 +230,7 @@ pub enum Operation {
     ThreadRead { thread: String },
     ThreadResume { thread: String },
     TurnStart { thread: String, text: String },
+    ReviewStart { thread: String, commit: String },
     TurnInterrupt { thread: String, turn: String },
 }
 
@@ -252,6 +254,11 @@ pub enum Event {
         turn: String,
         item: String,
         delta: String,
+    },
+    ReviewOutput {
+        thread: String,
+        turn: String,
+        text: String,
     },
     ToolSummary {
         thread: String,

@@ -181,7 +181,8 @@ impl Supervisor<'_> {
         let linked = wmcterm_git::discover(&self.claim.path)?;
         if linked.identity != expected_repo.identity
             || linked.root != self.claim.path
-            || wmcterm_git::resolve_commit(&self.claim.path, "HEAD")? != base
+            || (self.claim.review.is_none()
+                && wmcterm_git::resolve_commit(&self.claim.path, "HEAD")? != base)
             || !wmcterm_git::worktrees(&expected_repo.root)?
                 .iter()
                 .any(|tree| tree.path == self.claim.path && tree.branch.as_deref() == Some(&branch))
@@ -201,7 +202,21 @@ impl Supervisor<'_> {
         if Instant::now() >= self.claim.deadline {
             return Ok(Outcome::Failed("run_deadline_elapsed"));
         }
-        let mut endpoint = Endpoint::launch(dispatch, self.claim)?;
+        let review_dir = if let Some(target) = &self.claim.review {
+            let area = root.join("review-scratch");
+            crate::server::private_directory(&area, unsafe { libc::geteuid() })?;
+            let pack = crate::review::pack(&self.service.lock().unwrap().db, target)?;
+            let directory = ReviewCheckout(area.join(&self.claim.run));
+            crate::review::materialize(&directory.0, target, pack)?;
+            Some(directory)
+        } else {
+            None
+        };
+        let checkout = review_dir
+            .as_ref()
+            .map(|dir| dir.0.as_path())
+            .unwrap_or(&self.claim.path);
+        let mut endpoint = Endpoint::launch(dispatch, self.claim, checkout)?;
         let evidence = endpoint.evidence()?;
         self.transaction(|tx| {
             tx.execute("UPDATE runs SET process_json=?1,revision=revision+1 WHERE id=?2",
@@ -411,10 +426,18 @@ impl Supervisor<'_> {
             return Ok(Outcome::Failed("run_deadline_elapsed"));
         }
         self.turn_dispatched = true;
-        let id = connection.send(Operation::TurnStart {
-            thread: thread.into(),
-            text: prompt.to_owned(),
-        })?;
+        let operation = if let Some(review) = &self.claim.review {
+            Operation::ReviewStart {
+                thread: thread.into(),
+                commit: review.commit.clone(),
+            }
+        } else {
+            Operation::TurnStart {
+                thread: thread.into(),
+                text: prompt.to_owned(),
+            }
+        };
+        let id = connection.send(operation)?;
         let mut upstream = None;
         let mut cancel_deadline = None;
         let mut interrupt_intent = None;
@@ -497,6 +520,20 @@ impl Supervisor<'_> {
                         Ok(())
                     })?;
                     return Ok(outcome);
+                }
+                Some(Event::ReviewOutput {
+                    thread: from,
+                    turn: provider_turn,
+                    text,
+                }) if from == thread && upstream.as_deref() == Some(provider_turn.as_str()) => {
+                    let target = self
+                        .claim
+                        .review
+                        .as_ref()
+                        .context("unexpected review output")?;
+                    self.transaction(|tx| {
+                        crate::review::record(tx, target, &self.claim.run, &turn, &text)
+                    })?;
                 }
                 Some(Event::Output {
                     thread: from,
@@ -747,6 +784,12 @@ pub(super) fn control(
     })
 }
 
+struct ReviewCheckout(std::path::PathBuf);
+impl Drop for ReviewCheckout {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 struct Endpoint {
     connection: Box<dyn ProviderConnection>,
     process: Option<crate::containment::ContainedProcess>,
@@ -754,13 +797,13 @@ struct Endpoint {
 }
 
 impl Endpoint {
-    fn launch(dispatch: &Dispatch, _claim: &Claim) -> Result<Self> {
+    fn launch(dispatch: &Dispatch, _claim: &Claim, _checkout: &std::path::Path) -> Result<Self> {
         match dispatch {
             Dispatch::Disabled => bail!("production isolation unverified"),
-            Dispatch::LocalAcceptance(host) => host.launch(_claim),
-            Dispatch::Production(host) => host.launch(_claim),
+            Dispatch::LocalAcceptance(host) => host.launch(_claim, _checkout),
+            Dispatch::Production(host) => host.launch(_claim, _checkout),
             #[cfg(feature = "runtime-fixture")]
-            Dispatch::Fixture(host) => host.launch(_claim),
+            Dispatch::Fixture(host) => host.launch(_claim, _checkout),
         }
     }
 

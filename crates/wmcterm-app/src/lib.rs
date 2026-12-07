@@ -2593,6 +2593,17 @@ impl WmctermApplication {
             return;
         }
         if self.palette_visible {
+            if matches!(
+                self.orchestration_view,
+                Some(orchestration_browser::View::Patch { .. })
+            ) && self.orchestration_prompt.is_none()
+                && let Some(shortcut) = shortcut_for_event(event, self.modifiers)
+                && self.keybindings.action_for(&shortcut)
+                    == Some("orchestration.diff.toggle_layout")
+            {
+                self.execute_action("orchestration.diff.toggle_layout");
+                return;
+            }
             if let Some(shortcut) = text_edit_shortcut(event, self.modifiers) {
                 let copied = apply_text_edit_shortcut(&mut self.palette_query, shortcut);
                 if let (Some(clipboard), Some(text)) = (&mut self.clipboard, copied) {
@@ -3305,6 +3316,16 @@ impl WmctermApplication {
             "orchestration.tasks" => self.orchestration_action(
                 orchestration_browser::Action::Show(orchestration_browser::View::Projects),
             ),
+            "orchestration.diff.toggle_layout" => {
+                if let Some(mut view @ orchestration_browser::View::Patch { .. }) =
+                    self.orchestration_view.clone()
+                {
+                    if let orchestration_browser::View::Patch { split, .. } = &mut view {
+                        *split = !*split;
+                    }
+                    self.load_orchestration_view(view, None, false);
+                }
+            }
             "project.navigate" => self.request_project_catalog(false),
             "project.register_directory" => self.request_project_catalog(true),
             "command.palette" => {

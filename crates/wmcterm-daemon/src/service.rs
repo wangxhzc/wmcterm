@@ -125,7 +125,7 @@ impl Service {
         match method {
             "service.hello" => Ok(
                 json!({"protocol":{"major":1,"minor":0}, "instance_id":self.epoch,
-                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests"],
+                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests","diff_snapshots"],
                 "limits":{"frame_bytes":wmcterm_orchestration::MAX_FRAME}}),
             ),
             "service.status" => {
@@ -303,9 +303,23 @@ impl Service {
             "run.continue" | "run.finish" | "run.interrupt" => {
                 crate::runner::control(&mut self.db, namespace, method, p)
             }
+            "review.decide" => crate::review::decide(&mut self.db, &self.epoch, namespace, p),
+            "review.decision" => crate::review::decision(&self.db, p),
+            "review.start" | "review.get" | "review.list" => {
+                crate::review::dispatch(&mut self.db, namespace, method, p)
+            }
             "run.diagnose" => crate::recovery::inspect(&self.db, p),
             "run.reconcile" => crate::recovery::reconcile(&mut self.db, namespace, p),
             "run.transcript" => crate::runner::transcript(&self.db, p),
+            "diff.snapshot"
+            | "diff.get"
+            | "diff.list"
+            | "diff.page"
+            | "diff.file"
+            | "diff.untracked"
+            | "diff.comment.add"
+            | "diff.comment.update"
+            | "diff.comment.list" => crate::diff::dispatch(self, namespace, method, p),
             "run.get" | "run.list" | "session.get" | "turn.get" | "turn.list" => {
                 crate::runner::query(&self.db, method, p)
             }
@@ -356,7 +370,8 @@ impl Service {
                 revision(p, rev)?;
                 let bound: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM executions WHERE primary_worktree_id=?1 AND state IN ('queued','running','blocked','awaiting_review','cancelling'))
-                      OR EXISTS(SELECT 1 FROM worktree_claims WHERE worktree_id=?1)",[&id],|r|r.get(0))?;
+                      OR EXISTS(SELECT 1 FROM worktree_claims WHERE worktree_id=?1)
+                      OR EXISTS(SELECT 1 FROM diff_snapshots WHERE worktree_id=?1 AND status IN ('pending','capturing'))",[&id],|r|r.get(0))?;
                 ensure!(
                     !bound,
                     "invalid_state: worktree is bound to an active execution"
