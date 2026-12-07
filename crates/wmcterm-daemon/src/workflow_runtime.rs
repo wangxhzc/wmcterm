@@ -1,4 +1,4 @@
-//! Transactional execution of the primary-worktree subset of the Workflow DSL.
+//! Transactional execution of the admitted subset of the Workflow DSL.
 
 use crate::{
     service::{Service, revision, uuid},
@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use uuid::Uuid;
 use wmcterm_orchestration::workflow::{
     Binding, Failure, Gate, Kind, Output, Scalar, ValueType, Workflow, Workspace, render_template,
@@ -16,6 +18,7 @@ use wmcterm_orchestration::workflow::{
 pub(super) struct Plan {
     pub failure: Failure,
     pub max_parallel: u32,
+    pub soft_token_budget: Option<u64>,
     pub inputs: BTreeMap<String, Scalar>,
     pub nodes: Vec<PlannedNode>,
 }
@@ -139,7 +142,11 @@ pub(super) fn plan(
     for compiled in workflow.nodes {
         let node = compiled.node;
         ensure!(
-            (node.kind == Kind::Agent && node.workspace == Workspace::TaskWrite)
+            (node.kind == Kind::Agent
+                && matches!(
+                    node.workspace,
+                    Workspace::TaskWrite | Workspace::BranchWrite
+                ))
                 || (node.kind == Kind::Gate && node.gate == Some(Gate::OperatorApproval)),
             "invalid_state: nodes.{} executor is unavailable",
             node.id
@@ -186,7 +193,7 @@ pub(super) fn plan(
         ids.insert(node.id.clone(), id.clone());
         nodes.push(PlannedNode {
             id, key: node.id, agent, parents,
-            config: json!({"workflow_v1":true,"when":node.when,"prompt_template":node.prompt,
+            config: json!({"workflow_v1":true,"workspace":node.workspace,"when":node.when,"prompt_template":node.prompt,
                            "timeout_seconds":node.timeout_seconds,"allow_skipped":allowed,"bindings":node.inputs,"outputs":node.outputs}),
         });
     }
@@ -197,6 +204,7 @@ pub(super) fn plan(
     Ok(Some(Plan {
         failure: workflow.failure,
         max_parallel: workflow.max_parallel,
+        soft_token_budget: workflow.soft_token_budget,
         inputs,
         nodes,
     }))
@@ -208,17 +216,59 @@ impl Plan {
         tx: &Transaction<'_>,
         execution: &str,
         worktree: &str,
+        path: &Path,
         due: i64,
     ) -> Result<()> {
+        let managed = path.parent().context("missing managed worktree parent")?;
+        let (project, base, epoch): (String, String, String) = tx.query_row(
+            "SELECT t.project_id,e.base_oid,m.daemon_epoch FROM executions e JOIN tasks t ON t.id=e.task_id
+             JOIN service_meta m ON m.singleton=1 WHERE e.id=?1",
+            [execution], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        )?;
         for node in &self.nodes {
             let kind = if node.agent.is_some() {
                 "agent"
             } else {
                 "gate"
             };
+            let branch = if node.config["workspace"] == "branch_write" {
+                let id = Uuid::new_v4().to_string();
+                let tree = managed.join(&id);
+                let branch_ref = format!("refs/heads/wmcterm/{id}");
+                let op = Uuid::new_v4().to_string();
+                let time = now();
+                tx.execute(
+                    "INSERT INTO worktrees VALUES (?1,?2,?3,?3,?4,?5,'managed','creating',1,?6,?6)",
+                    params![
+                        id,
+                        project,
+                        tree.as_os_str().as_bytes(),
+                        branch_ref,
+                        base,
+                        time
+                    ],
+                )?;
+                tx.execute("INSERT INTO operation_intents VALUES (?1,'worktree.create','worktree',?2,?3,NULL,'planned',?4,NULL,?5,?5)",
+                    params![op,id,epoch,json!({"execution_id":execution,"node_id":node.id}).to_string(),time])?;
+                store::event(
+                    tx,
+                    "worktree.create",
+                    "worktree",
+                    &id,
+                    1,
+                    &project,
+                    &json!({"operation_id":op,"node_id":node.id}),
+                )?;
+                Some(id)
+            } else {
+                None
+            };
+            let assigned = branch
+                .as_deref()
+                .or_else(|| node.agent.as_ref().map(|_| worktree));
             tx.execute("INSERT INTO nodes(id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
                 VALUES (?1,?2,?3,?4,?5,?6,'pending',?7,?8)",
-                params![node.id,execution,node.key,node.agent.as_ref().map(|_| worktree),
+                params![node.id,execution,node.key,assigned,
                     node.agent.map(|id|id.to_string()),kind,node.config.to_string(),due])?;
             for parent in &node.parents {
                 tx.execute(
@@ -239,6 +289,7 @@ struct RuntimeNode {
     config: Value,
     result: Value,
     prepared_prompt: Option<String>,
+    worktree_uncertain: bool,
     due: i64,
 }
 
@@ -289,6 +340,38 @@ pub(super) fn complete_agent(
                 _ => bail!("unknown verified result projection"),
             };
             outputs.insert(alias, value);
+        }
+    }
+    if !outputs.is_empty() {
+        let (project, verified): (String, bool) = tx.query_row(
+            "SELECT t.project_id,COALESCE(json_extract(e.frozen_json,'$.verified_outputs'),0)
+             FROM nodes n JOIN executions e ON e.id=n.execution_id JOIN tasks t ON t.id=e.task_id
+             JOIN runs r ON r.node_id=n.id WHERE n.id=?1 AND r.id=?2",
+            [node, run],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if verified {
+            for (name, value) in &outputs {
+                let payload = serde_json::to_vec(value)?;
+                let digest = store::digest(&payload);
+                let id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO artifacts VALUES (?1,?2,'application/json',?3,?4,?1,?5)
+                    ON CONFLICT(project_id,digest,media_type) DO NOTHING",
+                    params![id, project, digest, payload.len(), time],
+                )?;
+                // Payloads are deduplicated, while producer identity belongs to the link.
+                let id: String = tx.query_row("SELECT id FROM artifacts WHERE project_id=?1 AND digest=?2 AND media_type='application/json'",
+                    params![project,digest], |row| row.get(0))?;
+                tx.execute(
+                    "INSERT INTO artifact_links VALUES (?1,?2,?3)",
+                    params![node, name, id],
+                )?;
+                tx.execute(
+                    "INSERT INTO workflow_artifact_payloads VALUES (?1,?2,?3,?4,?5)",
+                    params![node, name, run, time, payload],
+                )?;
+            }
         }
     }
     tx.execute(
@@ -342,6 +425,134 @@ fn set_node(
     Ok(())
 }
 
+pub(super) fn settle_unstarted(tx: &Transaction<'_>, execution: &str, time: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE operation_intents SET state='failed',outcome_json=json_object('reason','node_ended_before_dispatch'),updated_ms=?2
+         WHERE kind='worktree.create' AND state='planned' AND json_extract(input_json,'$.execution_id')=?1
+          AND EXISTS(SELECT 1 FROM nodes n JOIN worktrees w ON w.id=n.worktree_id
+             WHERE n.execution_id=?1 AND n.id=json_extract(operation_intents.input_json,'$.node_id')
+             AND w.id=operation_intents.resource_id AND w.state='creating' AND n.state IN ('failed','cancelled','skipped'))",
+        params![execution,time],
+    )?;
+    tx.execute(
+        "UPDATE worktrees SET state='removed',revision=revision+1,updated_ms=?2
+         WHERE state='creating' AND id IN (SELECT resource_id FROM operation_intents
+          WHERE kind='worktree.create' AND state='failed' AND json_extract(input_json,'$.execution_id')=?1
+          AND json_extract(outcome_json,'$.reason')='node_ended_before_dispatch')",
+        params![execution,time],
+    )?;
+    Ok(())
+}
+
+const ARTIFACT_SCOPE: &str = "FROM artifact_links l
+    JOIN nodes n ON n.id=l.node_id AND n.state='succeeded'
+    JOIN executions e ON e.id=n.execution_id JOIN tasks t ON t.id=e.task_id
+    JOIN artifacts a ON a.id=l.artifact_id AND a.project_id=t.project_id
+    JOIN workflow_artifact_payloads p ON p.node_id=l.node_id AND p.name=l.name
+    JOIN runs r ON r.id=p.producer_run_id AND r.node_id=n.id AND r.state='completed'";
+
+pub(super) fn artifact_query(db: &Connection, method: &str, request: &Value) -> Result<Value> {
+    let execution = uuid(request, "execution_id")?;
+    match method {
+        "artifact.list" => {
+            let after = request["page_token"].as_str().unwrap_or("");
+            ensure!(after.len() <= 128, "invalid artifact page token");
+            let node = request
+                .get("node_id")
+                .map(|_| uuid(request, "node_id"))
+                .transpose()?;
+            let limit = request["limit"].as_i64().unwrap_or(50).clamp(1, 100) as usize;
+            let mut statement = db.prepare(&format!(
+                "SELECT n.id||':'||l.name,n.id,l.name,a.id,a.digest,a.bytes,r.id,p.created_ms
+                {ARTIFACT_SCOPE} WHERE e.id=?1 AND n.id||':'||l.name>?2 AND (?4 IS NULL OR n.id=?4)
+                ORDER BY n.id||':'||l.name LIMIT ?3"
+            ))?;
+            let mut items = statement
+                .query_map(params![execution, after, limit + 1, node], |row| {
+                    Ok(
+                        json!({"key":row.get::<_,String>(0)?,"node_id":row.get::<_,String>(1)?,
+                    "name":row.get::<_,String>(2)?,"artifact_id":row.get::<_,String>(3)?,
+                    "sha256":row.get::<_,String>(4)?,"bytes":row.get::<_,u64>(5)?,
+                    "producer_run_id":row.get::<_,String>(6)?,"created_ms":row.get::<_,i64>(7)?,
+                    "media_type":"application/json","execution_id":execution}),
+                    )
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let next = if items.len() > limit {
+                items.pop();
+                items.last().map(|item| item["key"].clone())
+            } else {
+                None
+            };
+            Ok(json!({"items":items,"next_page_token":next}))
+        }
+        "artifact.get" => {
+            let node = uuid(request, "node_id")?;
+            let name = crate::service::field(request, "name")?;
+            let (id, digest, size, payload, run): (String, String, usize, Vec<u8>, String) = db
+                .query_row(
+                    &format!(
+                        "SELECT a.id,a.digest,a.bytes,p.payload,r.id {ARTIFACT_SCOPE}
+                    WHERE e.id=?1 AND n.id=?2 AND l.name=?3"
+                    ),
+                    params![execution, node, name],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?
+                .context("artifact not found in execution")?;
+            ensure!(
+                size == payload.len() && store::digest(&payload) == digest,
+                "artifact integrity mismatch"
+            );
+            Ok(
+                json!({"execution_id":execution,"node_id":node,"name":name,"artifact_id":id,
+                "sha256":digest,"bytes":size,"media_type":"application/json","producer_run_id":run,
+                "value":serde_json::from_slice::<Value>(&payload)?}),
+            )
+        }
+        _ => bail!("unknown artifact method"),
+    }
+}
+
+fn verified_outputs(db: &Connection, node: &str) -> Result<Value> {
+    let mut results = serde_json::Map::new();
+    let mut stmt = db.prepare(&format!(
+        "SELECT l.name,a.digest,a.bytes,p.payload {ARTIFACT_SCOPE}
+        WHERE n.id=?1 ORDER BY l.name"
+    ))?;
+    let rows = stmt.query_map([node], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, usize>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (name, digest, size, payload) = row?;
+        if payload.len() == size && store::digest(&payload) == digest {
+            results.insert(name, serde_json::from_slice(&payload)?);
+        }
+    }
+    Ok(Value::Object(results))
+}
+
+// Codex usage is cumulative per session. Take the latest high-water mark
+// per session before summing, including any currently running siblings.
+pub(super) const EXECUTION_TOKENS: &str = "SELECT COALESCE(SUM(COALESCE((
+    SELECT MAX(u.total_tokens) FROM turns turn JOIN turn_usage u ON u.turn_id=turn.id
+    WHERE turn.session_id=s.id),0)),0)
+    FROM sessions s JOIN runs rr ON rr.id=s.run_id JOIN nodes nn ON nn.id=rr.node_id
+    WHERE nn.execution_id=";
+
 /// Evaluate durable readiness. No provider, Git or filesystem work runs here.
 pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Result<()> {
     let (project, task, previous, desired, revoked, failure, not_before, control, frozen): (
@@ -377,8 +588,20 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
         },
     )?;
     let frozen: Value = serde_json::from_str(&frozen)?;
+    let exhausted = if let Some(limit) = frozen["soft_token_budget"].as_i64() {
+        let used: i64 = tx.query_row(&format!("{EXECUTION_TOKENS}?1"), [execution], |row| {
+            row.get(0)
+        })?;
+        used >= limit
+    } else {
+        false
+    };
     let root = serde_json::from_value(frozen["workflow_inputs"].clone())?;
-    let mut statement = tx.prepare("SELECT id,kind,state,config_json,ready_at_ms,node_key,COALESCE(result_json,'null') FROM nodes WHERE execution_id=?1 ORDER BY node_key")?;
+    let mut statement = tx.prepare(
+        "SELECT id,kind,state,config_json,ready_at_ms,node_key,COALESCE(result_json,'null'),
+        EXISTS(SELECT 1 FROM worktrees w WHERE w.id=nodes.worktree_id AND w.state='needs_attention')
+        FROM nodes WHERE execution_id=?1 ORDER BY node_key",
+    )?;
     let mut nodes = statement
         .query_map([execution], |row| {
             let config: String = row.get(3)?;
@@ -403,6 +626,7 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
                     )
                 })?,
                 prepared_prompt: None,
+                worktree_uncertain: row.get(7)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -417,6 +641,14 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
 
     // A locally acknowledged decision can advance the graph while the
     // Scheduler is paused, but readiness waits for current admission.
+    if frozen["verified_outputs"] == true {
+        for node in nodes
+            .iter_mut()
+            .filter(|node| node.state == "succeeded" && node.kind == "agent")
+        {
+            node.result["outputs"] = verified_outputs(tx, &node.id)?;
+        }
+    }
     loop {
         let states: BTreeMap<_, _> = nodes
             .iter()
@@ -439,12 +671,26 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
                 && (desired == "cancel" || failed && failure == "cancel_remaining")
             {
                 Some(("cancelled", "dispatch_cancelled"))
+            } else if exhausted
+                && node.kind == "agent"
+                && matches!(node.state.as_str(), "pending" | "ready")
+            {
+                Some(("failed", "execution_soft_token_budget_exhausted"))
             } else if node.state == "waiting_input" && node.due <= time {
                 Some(("blocked", "gate_timed_out"))
             } else if matches!(node.state.as_str(), "pending" | "ready" | "waiting_input")
                 && revoked
             {
                 Some(("blocked", "workflow_revision_revoked"))
+            } else if matches!(node.state.as_str(), "pending" | "ready") && node.worktree_uncertain
+            {
+                Some(("blocked", "worktree_provisioning_unverified"))
+            } else if frozen["verified_outputs"] == true
+                && matches!(node.state.as_str(), "ready" | "waiting_input")
+                && node.config["workflow_v1"] == true
+                && !matches!(prepare_node(node, &inputs), Ok(true))
+            {
+                Some(("blocked", "workflow_input_integrity_failed"))
             } else if node.state != "pending" || uncertain {
                 None
             } else {
@@ -488,6 +734,7 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
         }
     }
 
+    settle_unstarted(tx, execution, time)?;
     let has = |state: &str| nodes.iter().any(|node| node.state == state);
     let outcome = if has("running") || has("cancelling") {
         if desired == "cancel" {
@@ -536,19 +783,23 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
 
 pub(super) fn sweep(db: &mut Connection, time: i64) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut statement = tx.prepare(
+    let mut statement = tx.prepare(&format!(
         "SELECT e.id FROM executions e JOIN workflow_revisions r ON r.id=e.workflow_revision_id
          JOIN tasks t ON t.id=e.task_id JOIN projects p ON p.id=t.project_id
          WHERE e.state IN ('queued','running','awaiting_review','cancelling')
           AND json_extract(e.frozen_json,'$.workflow_failure') IS NOT NULL AND (
               r.revoked_ms IS NOT NULL OR
+              (json_extract(e.frozen_json,'$.soft_token_budget')<=({EXECUTION_TOKENS}e.id)
+              AND EXISTS(SELECT 1 FROM nodes n WHERE n.execution_id=e.id AND n.kind='agent' AND n.state IN ('pending','ready'))) OR
+              EXISTS(SELECT 1 FROM nodes n JOIN worktrees w ON w.id=n.worktree_id
+                WHERE n.execution_id=e.id AND n.state IN ('pending','ready') AND w.state='needs_attention') OR
               EXISTS(SELECT 1 FROM nodes n WHERE n.execution_id=e.id AND n.state='waiting_input' AND n.ready_at_ms<=?1) OR
               (e.not_before_ms<=?1 AND p.state='enabled' AND (SELECT paused FROM scheduler_control WHERE singleton=1)=0
                 AND NOT EXISTS(SELECT 1 FROM workflow_execution_control c WHERE c.execution_id=e.id)
                 AND EXISTS(SELECT 1 FROM nodes n WHERE n.execution_id=e.id AND n.state='pending'
                  AND NOT EXISTS(SELECT 1 FROM node_edges d JOIN nodes a ON a.id=d.parent_id WHERE d.child_id=n.id
                   AND a.state IN ('pending','ready','running','cancelling','waiting_input','retry_wait')))))
-         ORDER BY e.created_ms,e.id LIMIT 32")?;
+         ORDER BY e.created_ms,e.id LIMIT 32"))?;
     let ids = statement
         .query_map([time], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -585,6 +836,12 @@ pub(super) fn dispatch(service: &mut Service, ns: &str, method: &str, p: &Value)
                         .as_i64()
                         .is_some_and(|deadline| deadline > time),
                 "invalid_state: gate is not actionable"
+            );
+            let current = uuid(p, "execution_id")?;
+            advance(tx, &current, time)?;
+            ensure!(
+                gate(tx, &id)?["state"] == "waiting_input",
+                "invalid_state: gate inputs changed"
             );
             let action = p["decision"].as_str().context("invalid gate decision")?;
             let state = match action {

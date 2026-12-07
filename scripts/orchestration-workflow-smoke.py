@@ -2,6 +2,7 @@
 """Workflow catalog and DAG verification on a disposable Git project."""
 
 import argparse
+import io
 import json
 import runpy
 import sqlite3
@@ -78,7 +79,8 @@ def workflow_in_gui(options, env, root, task_title, enqueue_payload=None):
                 time.sleep(.3)
                 if title in ("Workflow dependencies", "Workflow node"):
                     options.screenshots.mkdir(parents=True, exist_ok=True)
-                    screenshot = options.screenshots / ("dag.png" if title == "Workflow dependencies" else "gate.png")
+                    prefix = "parallel-" if task_title == "parallel" else ""
+                    screenshot = options.screenshots / (prefix + ("dag.png" if title == "Workflow dependencies" else "gate.png"))
                     subprocess.run(["import", "-window", "root", screenshot], env=gui_env, check=True)
                     assert screenshot.stat().st_size > 1000
             choice, title = ("Approve gate","Workflow node") if enqueue_payload is None else (
@@ -219,6 +221,10 @@ prior = { ref = "nodes.implement.outputs.status" }
             first_run = run("run", "list", first_node["id"])["items"]
             assert len(first_run) == 1 and first_run[0]["state"] == "completed"
             assert first_node["agent_revision_id"] == agent["id"]
+            artifact = run("artifact","get",execution,first_node["id"],"status")
+            assert artifact["value"] == "succeeded" and artifact["producer_run_id"] == first_run[0]["id"]
+            assert run("artifact","list",execution)["items"][0]["sha256"] == artifact["sha256"]
+            run("artifact","get",project,first_node["id"],"status",error="artifact not found")
             assert first_node["result"] == {"outputs": {"status": "succeeded"}, "run_id": first_run[0]["id"]}
             assert run("run", "list", node(execution, "finalize")["id"])["items"] == []
             run("execution", "pause", execution, state(execution)["revision"])
@@ -243,11 +249,66 @@ prior = { ref = "nodes.implement.outputs.status" }
             assert last["agent_revision_id"] == updated["id"]
             assert len(run("run", "list", last["id"])["items"]) == 1
 
+            workflow.write_text("""
+schema = 1
+key = "parallel_fixture"
+name = "Two independent writers"
+max_parallel = 2
+
+[[nodes]]
+id = "left"
+kind = "agent"
+agent = "implementer@2"
+workspace = "branch_write"
+prompt = "parallel writer left: measure fixture isolation"
+
+[[nodes]]
+id = "right"
+kind = "agent"
+agent = "implementer@2"
+workspace = "branch_write"
+prompt = "parallel writer right: measure fixture isolation"
+
+[[nodes]]
+id = "approve"
+kind = "gate"
+needs = ["left", "right"]
+workspace = "none"
+gate = "operator_approval"
+""")
+            parallel = run("workflow", "publish", project, 0, workflow)
+            payload.write_text("{}")
+            task = run("task", "create", project, tree, "parallel", "isolated writers")
+            execution = run("workflow", "enqueue", task["id"], task["revision"], parallel["id"], payload)["execution_id"]
+            if model is not None:
+                assert model.parallel_arrived.wait(15), "two Codex Runs did not reach the SSE fixture concurrently"
+                with sqlite3.connect(f"file:{root / 'data' / 'state.db'}?mode=ro", uri=True) as db:
+                    active = db.execute("""SELECT COUNT(*),COUNT(DISTINCT c.worktree_id)
+                        FROM worktree_claims c JOIN runs r ON r.id=c.run_id JOIN nodes n ON n.id=r.node_id
+                        WHERE n.execution_id=? AND r.state='running'""",(execution,)).fetchone()
+                    assert active == (2, 2), active
+                model.parallel_release.set()
+            gate = wait_for(lambda: (item if (item := node(execution, "approve"))["state"] == "waiting_input" else None), seconds=20)
+            writers = [node(execution, key) for key in ("left", "right")]
+            assert len({item["worktree_id"] for item in writers} | {tree}) == 3
+            for writer in writers:
+                assert writer["state"] == "succeeded"
+                assert len(run("run", "list", writer["id"])["items"]) == 1
+                location = root / "data" / "worktrees" / writer["worktree_id"]
+                assert location.is_dir()
+                if model:
+                    assert (location / "workflow-runs.txt").read_text().splitlines() == ["synthetic DAG tool"]
+            if options.screenshots:
+                workflow_in_gui(options, env, root, "parallel")
+            else:
+                run("gate", "resolve", gate["id"], execution, gate["revision"], "approve")
+            assert state(execution)["state"] == "succeeded"
+            print("PASS: branch writers receive separate provisioned Worktrees on the formal scheduler")
             if model is not None:
                 output = root / "data" / "worktrees" / tree / "workflow-runs.txt"
                 assert output.read_text().splitlines() == ["synthetic DAG tool"] * 2
-                assert len(model.acknowledged_prompts) == 2
-                print("PASS: Release daemon, two real Codex Runs, scoped tools, durable gate across restart and local SSE")
+                assert len(model.acknowledged_prompts) == 4
+                print("PASS: Release daemon, four real Codex Runs including two simultaneous writers, scoped tools, durable gate across restart and local SSE")
                 payload.write_text(json.dumps({"spec":"wait for fixture interrupt"}))
                 task, interrupted = enqueue("interrupted")
                 wait_for(model.waiting.is_set)
@@ -358,7 +419,34 @@ if __name__ == "__main__":
             runtime = runpy.run_path(str(Path(__file__).with_name("orchestration-runtime-smoke.py")))
             runtime["prepare_unit"](options.unit)
             fixture = runpy.run_path(str(Path(__file__).with_name("orchestration-codex-host-smoke.py")))["Fixture"]
-            with ThreadingHTTPServer(("127.0.0.1", 0), fixture) as server:
+            class ParallelFixture(fixture):
+                def do_POST(self):
+                    original = self.rfile
+                    body = original.read(int(self.headers["Content-Length"]))
+                    request = json.loads(body)
+                    inputs = request.get("input", [])
+                    if not any(item.get("type") == "function_call_output" for item in inputs):
+                        users = [part.get("text", "") for item in inputs if item.get("role") == "user"
+                                 for part in item.get("content", []) if isinstance(part, dict)]
+                        if users and users[-1].startswith("new revision\n\nparallel writer"):
+                            with self.server.parallel_lock:
+                                self.server.parallel_prompts.add(users[-1])
+                                if len(self.server.parallel_prompts) == 2:
+                                    self.server.parallel_arrived.set()
+                            if not self.server.parallel_release.wait(20):
+                                self.send_error(504)
+                                return
+                    try:
+                        self.rfile = io.BytesIO(body)
+                        super().do_POST()
+                    finally:
+                        self.rfile = original
+
+            with ThreadingHTTPServer(("127.0.0.1", 0), ParallelFixture) as server:
+                server.parallel_prompts = set()
+                server.parallel_lock = threading.Lock()
+                server.parallel_arrived = threading.Event()
+                server.parallel_release = threading.Event()
                 server.command = "printf 'synthetic DAG tool\\n' >> /workspace/workflow-runs.txt"
                 server.waiting = threading.Event()
                 server.release = threading.Event()

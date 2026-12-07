@@ -459,6 +459,8 @@ pub(super) fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Va
         tx.query_row("SELECT w.id FROM worktrees w WHERE w.project_id=?1 AND w.state='ready' AND w.origin='managed'
             AND NOT EXISTS(SELECT 1 FROM worktree_claims c WHERE c.worktree_id=w.id)
             AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.primary_worktree_id=w.id AND e.state IN ('queued','running','blocked','awaiting_review','cancelling'))
+            AND NOT EXISTS(SELECT 1 FROM nodes n JOIN executions e ON e.id=n.execution_id WHERE n.worktree_id=w.id AND e.state IN ('queued','running','blocked','awaiting_review','cancelling'))
+            AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.worktree_id=w.id AND json_extract(n.config_json,'$.workspace')='branch_write')
             ORDER BY w.created_ms,w.id LIMIT 1", [project], |r| r.get(0)).optional()?
             .context("invalid_state: no ready managed worktree available")?
     };
@@ -469,7 +471,9 @@ pub(super) fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Va
         "SELECT path,branch_ref FROM worktrees WHERE id=?1 AND project_id=?2 AND state='ready' AND origin='managed'",
         params![worktree,project],|r|Ok((r.get(0)?,r.get(1)?))).context("ready managed worktree not found")?;
     let unclaimed:bool=tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM worktree_claims WHERE worktree_id=?1)
-        AND NOT EXISTS(SELECT 1 FROM executions WHERE primary_worktree_id=?1 AND state IN ('queued','running','blocked','awaiting_review','cancelling'))",
+        AND NOT EXISTS(SELECT 1 FROM executions WHERE primary_worktree_id=?1 AND state IN ('queued','running','blocked','awaiting_review','cancelling'))
+        AND NOT EXISTS(SELECT 1 FROM nodes n JOIN executions e ON e.id=n.execution_id WHERE n.worktree_id=?1 AND e.state IN ('queued','running','blocked','awaiting_review','cancelling'))
+        AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.worktree_id=?1 AND json_extract(n.config_json,'$.workspace')='branch_write')",
         [&worktree],|r|r.get(0))?;
     ensure!(unclaimed, "invalid_state: worktree is already bound");
     let dir = PathBuf::from(std::ffi::OsString::from_vec(raw));
@@ -502,13 +506,15 @@ pub(super) fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Va
         input["workflow_failure"] = serde_json::to_value(plan.failure)?;
         input["workflow_inputs"] = serde_json::to_value(&plan.inputs)?;
         input["max_parallel"] = json!(plan.max_parallel);
+        input["verified_outputs"] = json!(true);
+        input["soft_token_budget"] = json!(plan.soft_token_budget);
     }
     tx.execute("INSERT INTO executions (id,task_id,workflow_revision_id,execution_no,primary_worktree_id,parent_execution_id,base_oid,frozen_json,
           state,desired_state,not_before_ms,created_ms)
         VALUES (?1,?2,?3,(SELECT COALESCE(MAX(execution_no),0)+1 FROM executions WHERE task_id=?2),?4,?5,?6,?7,'queued','run',?8,?9)",
         params![execution,task_id,workflow,worktree,parent,oid,input.to_string(),due,timestamp])?;
     if let Some(plan) = &plan {
-        plan.insert_nodes(tx, &execution, &worktree, due)?;
+        plan.insert_nodes(tx, &execution, &worktree, &dir, due)?;
     } else {
         tx.execute("INSERT INTO nodes (id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
         VALUES (?1,?2,'agent',?3,?4,'agent','ready','{}',?5)",params![node,execution,worktree,agent,due])?;
@@ -590,6 +596,7 @@ fn cancel(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
     )?;
     tx.execute("UPDATE nodes SET state='cancelled',revision=revision+1,finished_ms=?1 WHERE execution_id=?2
         AND state IN ('pending','ready','waiting_input','blocked')", params![timestamp,execution])?;
+    crate::workflow_runtime::settle_unstarted(tx, &execution, timestamp)?;
     tx.execute("UPDATE tasks SET state='cancelled',desired_state='cancel',revision=revision+1,updated_ms=?1 WHERE id=?2",
         params![timestamp,id])?;
     let event = store::event(
@@ -615,6 +622,17 @@ fn read_execution(db: &Connection, id: &str) -> Result<Value> {
             "base_oid":r.get::<_,String>(3)?,"state":r.get::<_,String>(4)?,"revision":r.get::<_,i64>(5)?,
             "not_before_ms":r.get::<_,i64>(6)?,"workflow":r.get::<_,bool>(7)?,"paused":r.get::<_,bool>(8)?})))?;
     let mut stmt=db.prepare("SELECT id,node_key,worktree_id,agent_revision_id,state,kind,revision,COALESCE(result_json,'null') FROM nodes WHERE execution_id=?1 ORDER BY node_key")?;
+    if value["workflow"] == true {
+        value["reported_tokens"] = json!(db.query_row(
+            &format!("{}?1", crate::workflow_runtime::EXECUTION_TOKENS),
+            [id],
+            |row| row.get::<_, u64>(0),
+        )?);
+        value["soft_token_budget"] = db.query_row(
+            "SELECT json_extract(frozen_json,'$.soft_token_budget') FROM executions WHERE id=?1",
+            [id], |row|row.get::<_, Option<u64>>(0),
+        )?.into();
+    }
     value["nodes"]=json!(stmt.query_map([id],|r| Ok(json!({"id":r.get::<_,String>(0)?,"key":r.get::<_,String>(1)?,
         "worktree_id":r.get::<_,Option<String>>(2)?,"agent_revision_id":r.get::<_,Option<String>>(3)?,
         "state":r.get::<_,String>(4)?,"kind":r.get::<_,String>(5)?,"revision":r.get::<_,i64>(6)?,

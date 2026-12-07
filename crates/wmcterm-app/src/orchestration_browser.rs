@@ -539,6 +539,16 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 format!("{} · {}", t("Execution", "执行批次"), text(&graph, "state")),
                 Action::None,
             ));
+            if let Some(tokens) = graph["reported_tokens"].as_u64() {
+                let count = graph["soft_token_budget"].as_u64().map_or_else(
+                    || tokens.to_string(),
+                    |budget| format!("{tokens} / {budget}"),
+                );
+                rows.push(item(
+                    format!("{} · {count}", t("Reported tokens", "已报告 Token")),
+                    Action::None,
+                ));
+            }
             if matches!(
                 text(&graph, "state").as_str(),
                 "queued" | "running" | "awaiting_review"
@@ -613,6 +623,29 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 format!("{} · {}", text(node, "key"), text(node, "state")),
                 Action::None,
             ));
+            if let Some(worktree) = node["worktree_id"].as_str() {
+                rows.push(item(
+                    format!("{} · {worktree}", t("Worktree", "工作树")),
+                    Action::None,
+                ));
+            }
+            if node["state"] == "succeeded" && node["kind"] == "agent" {
+                let artifacts = rpc(
+                    "artifact.list",
+                    json!({"execution_id":execution,"node_id":id,"limit":16}),
+                )?;
+                for artifact in items(&artifacts) {
+                    rows.push(item(
+                        format!(
+                            "{} {} · SHA-256 {}",
+                            t("Artifact", "工件"),
+                            text(artifact, "name"),
+                            text(artifact, "sha256")
+                        ),
+                        Action::None,
+                    ));
+                }
+            }
             if node["kind"] == "gate" {
                 let gate = rpc("gate.get", json!({"node_id":id}))?;
                 if gate["state"] == "waiting_input" && gate["revoked"] == false {

@@ -41,16 +41,26 @@ fn claim(
 ) -> Result<Option<Claim>> {
     let admitted = Instant::now();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    use crate::workflow_runtime::EXECUTION_TOKENS;
     let row = tx.query_row(
-        "SELECT t.id,t.project_id,e.id,n.id,n.worktree_id,a.definition_json,w.path,e.frozen_json,n.kind,n.config_json,COALESCE(n.result_json,'null')
+        &format!("SELECT t.id,t.project_id,e.id,n.id,n.worktree_id,a.definition_json,w.path,e.frozen_json,n.kind,n.config_json,COALESCE(n.result_json,'null')
          FROM nodes n JOIN executions e ON n.execution_id=e.id JOIN tasks t ON e.task_id=t.id
          JOIN projects p ON t.project_id=p.id JOIN worktrees w ON n.worktree_id=w.id
          JOIN agent_revisions a ON a.id=n.agent_revision_id
          JOIN workflow_revisions wr ON wr.id=e.workflow_revision_id
-         WHERE n.state='ready' AND e.state='queued' AND e.desired_state='run' AND t.desired_state='run'
+         WHERE n.state='ready' AND (e.state='queued'
+            OR e.state='running' AND json_extract(e.frozen_json,'$.workflow_failure') IS NOT NULL)
+          AND e.desired_state='run' AND t.desired_state='run'
           AND NOT EXISTS(SELECT 1 FROM workflow_execution_control c WHERE c.execution_id=e.id)
           AND wr.revoked_ms IS NULL AND n.ready_at_ms<=?1 AND e.not_before_ms<=?1 AND p.state='enabled'
-          AND w.state='ready' AND w.project_id=p.id AND w.id=e.primary_worktree_id
+          AND w.state='ready' AND w.origin='managed' AND w.project_id=p.id
+          AND (w.id=e.primary_worktree_id OR json_extract(n.config_json,'$.workspace')='branch_write')
+          AND NOT EXISTS(SELECT 1 FROM nodes b WHERE b.execution_id=e.id AND b.state='blocked')
+          AND (SELECT COUNT(*) FROM runs ar JOIN nodes active ON active.id=ar.node_id WHERE active.execution_id=e.id
+               AND ar.state IN ('claimed','starting','running','waiting_input','stopping'))
+              < COALESCE(json_extract(e.frozen_json,'$.max_parallel'),1)
+          AND (json_extract(e.frozen_json,'$.soft_token_budget') IS NULL
+               OR ({EXECUTION_TOKENS}e.id)<json_extract(e.frozen_json,'$.soft_token_budget'))
           AND json_extract(a.definition_json,'$.definition.provider')=?3 AND a.revoked_ms IS NULL
           AND (SELECT paused FROM scheduler_control WHERE singleton=1)=0
           AND NOT EXISTS(SELECT 1 FROM worktree_claims c WHERE c.worktree_id=w.id)
@@ -64,7 +74,7 @@ fn claim(
           AND (SELECT COUNT(*) FROM runs r JOIN nodes rn ON rn.id=r.node_id
            JOIN executions re ON re.id=rn.execution_id JOIN tasks rt ON rt.id=re.task_id
            WHERE rt.project_id=p.id AND r.state IN ('claimed','starting','running','waiting_input','stopping'))<2
-         ORDER BY p.id<=?2,p.id,MIN(5,t.priority+MAX(0,(?1-e.created_ms)/300000)) DESC,e.created_ms,n.id LIMIT 1",
+         ORDER BY p.id<=?2,p.id,MIN(5,t.priority+MAX(0,(?1-e.created_ms)/300000)) DESC,e.created_ms,n.id LIMIT 1"),
         params![time,last_project,provider],
         |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Vec<u8>>(6)?,r.get::<_,String>(7)?,r.get::<_,String>(8)?,r.get::<_,String>(9)?,r.get::<_,String>(10)?)),
     ).optional()?;
@@ -97,6 +107,18 @@ fn claim(
         "invalid frozen Agent resources"
     );
     let frozen: serde_json::Value = serde_json::from_str(&frozen)?;
+    if frozen["verified_outputs"] == true {
+        crate::workflow_runtime::advance(&tx, &execution, time)?;
+        let eligible: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nodes n WHERE n.id=?1 AND n.state='ready'
+             AND NOT EXISTS(SELECT 1 FROM nodes b WHERE b.execution_id=n.execution_id AND b.state='blocked'))",
+            [&node], |row| row.get(0),
+        )?;
+        if !eligible {
+            tx.commit()?;
+            return Ok(None);
+        }
+    }
     let config: serde_json::Value = serde_json::from_str(&config)?;
     if let Some(seconds) = config["timeout_seconds"].as_u64() {
         let seconds = u32::try_from(seconds)?;
@@ -368,6 +390,7 @@ impl Scheduler {
                                 crate::schedules::tick(&mut service.db, store::now(), provider)?;
                             }
                             crate::workflow_runtime::sweep(&mut service.db, store::now())?;
+                            service.provision_workflow_branches(provider, store::now())?;
                             claim(
                                 &mut service.db,
                                 &epoch,

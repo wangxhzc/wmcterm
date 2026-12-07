@@ -340,6 +340,7 @@ struct WorkflowSource {
     failure: Failure,
     #[serde(default = "parallelism")]
     max_parallel: u32,
+    soft_token_budget: Option<u64>,
     #[serde(default)]
     inputs: BTreeMap<String, Input>,
     nodes: Vec<Node>,
@@ -370,6 +371,8 @@ pub struct Workflow {
     pub name: String,
     pub failure: Failure,
     pub max_parallel: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_token_budget: Option<u64>,
     pub inputs: BTreeMap<String, Input>,
     /// Deterministic topological order with ties sorted by node key.
     pub nodes: Vec<CompiledNode>,
@@ -586,6 +589,11 @@ pub fn compile(
             agent,
         });
     }
+    ensure!(
+        raw.soft_token_budget
+            .is_none_or(|budget| (1..=100_000_000).contains(&budget)),
+        "soft_token_budget must be between 1 and 100000000"
+    );
     Ok(Workflow {
         schema: raw.schema,
         compiler_version: 1,
@@ -593,6 +601,7 @@ pub fn compile(
         name: raw.name,
         failure: raw.failure,
         max_parallel: raw.max_parallel,
+        soft_token_budget: raw.soft_token_budget,
         inputs: raw.inputs,
         nodes: ordered,
     })

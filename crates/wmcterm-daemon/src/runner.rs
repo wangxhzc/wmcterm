@@ -171,9 +171,11 @@ impl Supervisor<'_> {
             let service = self.service.lock().unwrap();
             let repo = crate::service::repository(&service.db, &self.claim.project)?;
             let (branch, base): (String, String) = service.db.query_row(
-                "SELECT w.branch_ref,e.base_oid FROM worktrees w JOIN executions e ON e.primary_worktree_id=w.id
-                 WHERE w.id=?1 AND e.id=?2 AND w.state='ready'",
-                params![self.claim.worktree, self.claim.execution],
+                "SELECT w.branch_ref,e.base_oid FROM worktrees w
+                 JOIN nodes n ON n.worktree_id=w.id JOIN executions e ON e.id=n.execution_id
+                 JOIN tasks t ON t.id=e.task_id AND t.project_id=w.project_id
+                 WHERE w.id=?1 AND e.id=?2 AND n.id=?3 AND w.state='ready'",
+                params![self.claim.worktree, self.claim.execution, self.claim.node],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             (repo, branch, base)

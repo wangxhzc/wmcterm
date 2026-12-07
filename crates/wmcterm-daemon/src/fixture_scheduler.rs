@@ -28,6 +28,7 @@ fn seed_scheduler_across_projects(projects: usize) -> Result<Connection> {
     db.execute_batch(include_str!("0002.sql"))?;
     db.execute_batch(include_str!("0004.sql"))?;
     db.execute_batch(include_str!("0005.sql"))?;
+    db.execute_batch(include_str!("0007.sql"))?;
     db.execute(
         "INSERT INTO service_meta VALUES (1,'fixture-db','epoch',0)",
         [],
@@ -75,6 +76,190 @@ fn enqueue_fixture(
             VALUES (?1,?1,'flow-v1',1,?1,'base',json_object('spec','fixture'),'queued','run',0,0)",[id])?;
     db.execute("INSERT INTO nodes (id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
             VALUES (?1,?1,'agent',?1,?2,'agent','ready','{}',0)",params![id,agent])?;
+    Ok(())
+}
+
+#[test]
+fn dag_claims_distinct_writers_and_keeps_settled_nodes_on_restart() -> Result<()> {
+    let mut db = seed_scheduler_across_projects(1)?;
+    enqueue_fixture(&db, "dag", "project", "agent-v1", 3)?;
+    db.execute_batch(
+        r#"UPDATE executions SET frozen_json=json_set(frozen_json,'$.workflow_failure','block',
+            '$.workflow_inputs',json('{}'),'$.max_parallel',2,'$.verified_outputs',json('true'));
+         UPDATE nodes SET config_json=json_object('outputs',json('{"status":{"type":"string","source":"result.status"}}'));
+         INSERT INTO worktrees SELECT 'branch',project_id,x'0405',x'0405','branch',base_oid,
+            origin,state,revision,created_ms,updated_ms FROM worktrees WHERE id='dag';
+         INSERT INTO nodes (id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
+            VALUES ('writer','dag','branch','branch','agent-v1','agent','ready','{"workspace":"branch_write","outputs":{}}',0);
+         INSERT INTO nodes (id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
+            VALUES ('other','dag','other','branch','agent-v1','agent','ready','{"workspace":"branch_write","outputs":{}}',0);"#
+    )?;
+    let first = claim(&mut db, "epoch", 1, "", "fake")?.expect("first writer");
+    let second = claim(&mut db, "epoch", 2, "", "fake")?.expect("second writer");
+    assert_ne!(first.worktree, second.worktree);
+    assert_eq!(first.execution, second.execution);
+    assert!(claim(&mut db, "epoch", 3, "", "fake")?.is_none());
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM worktree_claims", [], |row| row
+            .get::<_, u32>(0))?,
+        2
+    );
+
+    let (finished, interrupted) = if first.node == "dag" {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    finish(
+        &mut db,
+        &finished,
+        finished.generation,
+        Outcome::Completed,
+        4,
+    )?;
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM workflow_artifact_payloads",
+            [],
+            |row| row.get::<_, u32>(0)
+        )?,
+        1
+    );
+    assert!(
+        finish(
+            &mut db,
+            &finished,
+            finished.generation,
+            Outcome::Completed,
+            5
+        )
+        .is_err()
+    );
+    finish(
+        &mut db,
+        &interrupted,
+        interrupted.generation,
+        Outcome::Uncertain("fixture"),
+        6,
+    )?;
+    db.execute("UPDATE service_meta SET daemon_epoch='restart'", [])?;
+    crate::workflow_runtime::sweep(&mut db, 7)?;
+    assert!(claim(&mut db, "restart", 8, "", "fake")?.is_none());
+    assert_eq!(
+        db.query_row("SELECT state FROM nodes WHERE id='dag'", [], |row| row
+            .get::<_, String>(
+            0
+        ))?,
+        "succeeded"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT run_id FROM worktree_claims WHERE worktree_id='branch'",
+            [],
+            |row| row.get::<_, String>(0)
+        )?,
+        interrupted.run
+    );
+    Ok(())
+}
+
+#[test]
+fn workflow_budget_stops_future_claims_without_counting_cumulative_turns_twice() -> Result<()> {
+    let mut db = seed_scheduler_across_projects(1)?;
+    enqueue_fixture(&db, "graph", "project", "agent-v1", 3)?;
+    db.execute_batch(r#"
+        UPDATE executions SET frozen_json=json_set(frozen_json,'$.workflow_failure','stop_dependents',
+            '$.workflow_inputs',json('{}'),'$.max_parallel',1,'$.soft_token_budget',100);
+        UPDATE nodes SET config_json='{"outputs":{}}';
+        INSERT INTO nodes (id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
+          VALUES ('next','graph','next','graph','agent-v1','agent','ready','{"outputs":{}}',0);
+    "#)?;
+    let first = claim(&mut db, "epoch", 1, "", "fake")?.expect("first run");
+    db.execute("INSERT INTO sessions(id,run_id,provider_key,provider_profile,state,capability_json,created_ms,updated_ms)
+        VALUES ('session',?1,'fake','fixture','attached','{}',0,0)", [&first.run])?;
+    db.execute_batch("
+        INSERT INTO turns(id,session_id,state,created_ms) VALUES ('first','session','completed',0),('second','session','completed',1);
+        INSERT INTO turn_usage(turn_id,total_tokens,quality,updated_ms) VALUES ('first',70,'reported',1),('second',85,'reported',2);
+    ")?;
+    finish(&mut db, &first, first.generation, Outcome::Completed, 4)?;
+    let state = db.query_row("SELECT state FROM nodes WHERE id='next'", [], |row| {
+        row.get::<_, String>(0)
+    })?;
+    assert_eq!(state, "ready");
+    db.execute(
+        "UPDATE turn_usage SET total_tokens=100 WHERE turn_id='second'",
+        [],
+    )?;
+    assert!(claim(&mut db, "epoch", 5, "", "fake")?.is_none());
+    crate::workflow_runtime::sweep(&mut db, 6)?;
+    let (state, reason): (String, String) = db.query_row(
+        "SELECT state,json_extract(result_json,'$.reason_code')
+         FROM nodes WHERE id='next'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(state, "failed");
+    assert_eq!(reason, "execution_soft_token_budget_exhausted");
+    assert_eq!(
+        db.query_row("SELECT state FROM runs WHERE id=?1", [first.run], |row| row
+            .get::<_, String>(0))?,
+        "completed"
+    );
+    Ok(())
+}
+
+#[test]
+fn recovery_quarantines_one_hundred_open_run_intents() -> Result<()> {
+    let mut db = seed_scheduler_across_projects(1)?;
+    for number in 0..101 {
+        let id = format!("old-{number:03}");
+        enqueue_fixture(&db, &id, "project", "agent-v1", 3)?;
+        if number == 100 {
+            db.execute("INSERT INTO runs(id,node_id,worktree_id,attempt_no,generation,daemon_epoch,state,effective_json,created_ms,deadline_ms)
+                VALUES (?1,?1,?1,1,1,'epoch','completed','{}',0,1000)", [&id])?;
+            db.execute("UPDATE nodes SET state='succeeded' WHERE id=?1", [&id])?;
+            db.execute("UPDATE executions SET state='succeeded' WHERE id=?1", [&id])?;
+            db.execute("UPDATE tasks SET state='succeeded' WHERE id=?1", [&id])?;
+        } else {
+            db.execute("UPDATE tasks SET state='running' WHERE id=?1", [&id])?;
+            db.execute("UPDATE executions SET state='running' WHERE id=?1", [&id])?;
+            db.execute("UPDATE nodes SET state='running' WHERE id=?1", [&id])?;
+            db.execute("INSERT INTO runs(id,node_id,worktree_id,attempt_no,generation,daemon_epoch,state,effective_json,created_ms,deadline_ms)
+                VALUES (?1,?1,?1,1,1,'epoch','running','{}',0,1000)", [&id])?;
+            db.execute(
+                "INSERT INTO worktree_claims (worktree_id,claim_id,run_id,owner_kind,epoch,acquired_ms) VALUES (?1,?1,?1,'run','epoch',0)",
+                [&id],
+            )?;
+            db.execute("INSERT INTO operation_intents VALUES (?1,'run.launch','run',?1,'epoch',1,'dispatching','{}',NULL,0,0)", [&id])?;
+        }
+    }
+    db.execute("UPDATE service_meta SET daemon_epoch='restart'", [])?;
+    crate::recovery::quarantine_previous_epoch(&mut db, "restart")?;
+    crate::recovery::quarantine_previous_epoch(&mut db, "restart")?;
+    for (sql, expected) in [
+        ("SELECT COUNT(*) FROM runs WHERE state='uncertain'", 100),
+        (
+            "SELECT COUNT(*) FROM operation_intents WHERE state='uncertain'",
+            100,
+        ),
+        ("SELECT COUNT(*) FROM worktree_claims", 100),
+        (
+            "SELECT COUNT(*) FROM events WHERE kind='run.quarantined'",
+            100,
+        ),
+        ("SELECT COUNT(*) FROM nodes WHERE state='succeeded'", 1),
+        (
+            "SELECT COUNT(*) FROM runs WHERE state IN ('claimed','running')",
+            0,
+        ),
+    ] {
+        assert_eq!(
+            db.query_row(sql, [], |row| row.get::<_, i64>(0))?,
+            expected,
+            "{sql}"
+        );
+    }
+    assert!(claim(&mut db, "restart", 1, "", "fake")?.is_none());
     Ok(())
 }
 

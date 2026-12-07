@@ -253,6 +253,14 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
             &format!("execution.{action}"),
             json!({"execution_id":id,"expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
         )?,
+        ("artifact", ["list", execution, page @ ..]) if page.len() <= 1 => rpc(
+            "artifact.list",
+            json!({"execution_id":execution,"page_token":page.first()}),
+        )?,
+        ("artifact", ["get", execution, node, name]) => rpc(
+            "artifact.get",
+            json!({"execution_id":execution,"node_id":node,"name":name}),
+        )?,
         ("execution", ["get", id]) => rpc("execution.get", json!({"execution_id":id}))?,
         ("run", ["continue", id, session, revision, text]) => rpc(
             "run.continue",

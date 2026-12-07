@@ -123,6 +123,9 @@ impl Service {
 
     pub fn dispatch(&mut self, namespace: &str, method: &str, p: &Value) -> Result<Value> {
         match method {
+            "artifact.list" | "artifact.get" => {
+                crate::workflow_runtime::artifact_query(&self.db, method, p)
+            }
             "execution.pause" | "execution.resume" => {
                 crate::workflow_runtime::control(self, namespace, method, p)
             }
@@ -138,7 +141,7 @@ impl Service {
 
             "service.hello" => Ok(
                 json!({"protocol":{"major":1,"minor":0}, "instance_id":self.epoch,
-                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests","diff_snapshots","workflow_catalog","workflow_schedules"],
+                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests","diff_snapshots","workflow_catalog","workflow_schedules","workflow_artifacts"],
                 "limits":{"frame_bytes":wmcterm_orchestration::MAX_FRAME}}),
             ),
             "service.status" => {
@@ -340,6 +343,36 @@ impl Service {
         }
     }
 
+    pub(super) fn provision_workflow_branches(&mut self, provider: &str, time: i64) -> Result<()> {
+        let ids = {
+            let mut query = self.db.prepare(
+                "SELECT o.id FROM operation_intents o JOIN nodes n ON n.worktree_id=o.resource_id
+                 JOIN executions e ON e.id=n.execution_id JOIN tasks t ON t.id=e.task_id
+                 JOIN projects p ON p.id=t.project_id JOIN workflow_revisions wr ON wr.id=e.workflow_revision_id
+                 JOIN agent_revisions ar ON ar.id=n.agent_revision_id
+                 WHERE o.kind='worktree.create' AND o.state='planned' AND n.state='ready'
+                  AND json_extract(n.config_json,'$.workspace')='branch_write'
+                  AND e.state IN ('queued','running') AND e.desired_state='run' AND t.desired_state='run'
+                  AND e.not_before_ms<=?2 AND n.ready_at_ms<=?2
+                  AND ar.revoked_ms IS NULL AND wr.revoked_ms IS NULL AND p.state='enabled'
+                  AND json_extract(ar.definition_json,'$.definition.provider')=?1
+                  AND NOT EXISTS(SELECT 1 FROM nodes b WHERE b.execution_id=e.id AND b.state='blocked')
+                  AND NOT EXISTS(SELECT 1 FROM workflow_execution_control WHERE execution_id=e.id)
+                  AND (SELECT paused FROM scheduler_control WHERE singleton=1)=0
+                  AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks a ON a.id=d.requires_task_id
+                    WHERE d.task_id=t.id AND a.state!='succeeded')
+                 ORDER BY e.created_ms,n.node_key LIMIT 2",
+            )?;
+            query
+                .query_map(params![provider, time], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for id in ids {
+            self.process(&id)?;
+        }
+        Ok(())
+    }
+
     fn worktree_command(&mut self, namespace: &str, method: &str, p: &Value) -> Result<Value> {
         let managed = self.root.join("worktrees");
         let epoch = self.epoch.clone();
@@ -383,6 +416,8 @@ impl Service {
                 revision(p, rev)?;
                 let bound: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM executions WHERE primary_worktree_id=?1 AND state IN ('queued','running','blocked','awaiting_review','cancelling'))
+                      OR EXISTS(SELECT 1 FROM nodes n JOIN executions e ON e.id=n.execution_id
+                        WHERE n.worktree_id=?1 AND e.state IN ('queued','running','blocked','awaiting_review','cancelling'))
                       OR EXISTS(SELECT 1 FROM worktree_claims WHERE worktree_id=?1)
                       OR EXISTS(SELECT 1 FROM diff_snapshots WHERE worktree_id=?1 AND status IN ('pending','capturing'))",[&id],|r|r.get(0))?;
                 ensure!(
@@ -421,7 +456,10 @@ impl Service {
     pub fn recover(&mut self) -> Result<()> {
         crate::recovery::quarantine_previous_epoch(&mut self.db, &self.epoch)?;
         let ids: Vec<String> = {
-            let mut query = self.db.prepare("SELECT id FROM operation_intents WHERE kind IN ('worktree.create','worktree.remove') AND state IN ('planned','dispatching') ORDER BY created_ms,id")?;
+            let mut query = self.db.prepare("SELECT id FROM operation_intents WHERE kind IN ('worktree.create','worktree.remove') AND state IN ('planned','dispatching')
+                AND (state='dispatching' OR NOT EXISTS(SELECT 1 FROM nodes n WHERE n.worktree_id=operation_intents.resource_id
+                      AND json_extract(n.config_json,'$.workspace')='branch_write'))
+                ORDER BY created_ms,id")?;
             query
                 .query_map([], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?

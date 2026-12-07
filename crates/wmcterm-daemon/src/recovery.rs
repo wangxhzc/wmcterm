@@ -199,24 +199,44 @@ pub(super) fn reconcile(
         let time = now();
         // Preserve the original uncertain Run and its evidence. Only the aggregate becomes retryable.
         tx.execute("UPDATE runs SET revision=revision+1 WHERE id=?1", [&id])?;
-        for (sql, target) in [
-            (
-                "UPDATE nodes SET state='failed',finished_ms=?1,revision=revision+1 WHERE id=?2 AND state='blocked'",
-                &found.node,
-            ),
-            (
-                "UPDATE executions SET state='failed',finished_ms=?1,revision=revision+1 WHERE id=?2 AND state='blocked'",
-                &found.execution,
-            ),
-            (
-                "UPDATE tasks SET state='failed',desired_state='idle',updated_ms=?1,revision=revision+1 WHERE id=?2 AND state='blocked'",
-                &found.task,
-            ),
-        ] {
+        let custom: bool = tx.query_row("SELECT json_extract(frozen_json,'$.workflow_failure') IS NOT NULL FROM executions WHERE id=?1",
+            [&found.execution], |row| row.get(0))?;
+        if custom {
             ensure!(
-                tx.execute(sql, params![time, target])? == 1,
-                "invalid_state: blocked execution changed"
+                tx.execute(
+                    "UPDATE nodes SET state='failed',finished_ms=?1,revision=revision+1
+                WHERE id=?2 AND state='blocked'",
+                    params![time, found.node]
+                )? == 1,
+                "invalid_state: blocked node changed"
             );
+            // A retry creates a new Execution. Cancel unstarted work in this one
+            // while retaining any siblings whose lease still needs reconciliation.
+            tx.execute(
+                "UPDATE executions SET desired_state='cancel' WHERE id=?1",
+                [&found.execution],
+            )?;
+            crate::workflow_runtime::advance(tx, &found.execution, time)?;
+        } else {
+            for (sql, target) in [
+                (
+                    "UPDATE nodes SET state='failed',finished_ms=?1,revision=revision+1 WHERE id=?2 AND state='blocked'",
+                    &found.node,
+                ),
+                (
+                    "UPDATE executions SET state='failed',finished_ms=?1,revision=revision+1 WHERE id=?2 AND state='blocked'",
+                    &found.execution,
+                ),
+                (
+                    "UPDATE tasks SET state='failed',desired_state='idle',updated_ms=?1,revision=revision+1 WHERE id=?2 AND state='blocked'",
+                    &found.task,
+                ),
+            ] {
+                ensure!(
+                    tx.execute(sql, params![time, target])? == 1,
+                    "invalid_state: blocked execution changed"
+                );
+            }
         }
         let intent = uuid::Uuid::new_v4().to_string();
         let record = json!({"decision":"release_for_retry","operator_note":note,"verified":found,"principal":"local_socket_owner"});
