@@ -297,4 +297,6 @@ Token 硬上限已从通用 Provider 准入移除。可报告累计用量的 Pro
 
 重启后，普通用户 transient systemd 服务可由用户管理器获得三个控制器。`wmctermd check-host --exercise` 读回 CPU `20000 100000`、内存 `33554432`、PIDs `8`。独立的内核限制用例实测 CPU 限流计数增长、内存上限计数增长、超过 PID 限额的创建失败和子进程组清空。验证过程中没有手动改写用户管理器的父级 `cgroup.subtree_control`。
 
+CPU 在委托服务启动时由 systemd 按需激活。验收单元全数回收后，空闲用户管理器的实时子树列表恢复 `memory pids`。
+
 正式 daemon 二进制与验收入口共用 Codex Launcher。`run --verify-local-codex` 限定普通用户一次性 systemd 单元、私有无外部路由的网络命名空间、独立临时数据库和本机 SSE。只生成合成凭据。跨单元清理以记录的 boot ID、同一用户管理器下的专用单元路径和 cgroup inode 验证旧范围，未知身份保留租约。清空证明和 Worktree 人工协调各自记录。普通 `wmctermd run` 的生产派发保持关闭。

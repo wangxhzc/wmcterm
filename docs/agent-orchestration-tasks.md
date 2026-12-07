@@ -349,6 +349,8 @@ Codex Provider 支持 Revision 的 `default` 或显式模型 ID。默认模式�
 
 基线 `9738e48`。系统重启后，`user@1000.service` 加载三个控制器的委托设置。未手动修改用户管理器的 cgroup。普通用户 `systemd-run --user` 启动资源单元后，父级启用了 `cpu memory pids`，并在后续独立单元重复验证。
 
+验收单元全部回收后，父级实时 `cgroup.subtree_control` 回到 `memory pids`。持久配置使 systemd 能在有委托需求的用户服务启动时启用 CPU，空闲父级的实时列表不代表持久配置丢失。
+
 | 项目 | 实测结果 |
 | --- | --- |
 | `wmctermd check-host --exercise` | `wmcterm-verify-persistent-1796614062.service` 退出 0，UID 1000，确认 CPU 20%、32 MiB 和 8 PIDs |
