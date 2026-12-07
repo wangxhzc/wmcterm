@@ -158,6 +158,52 @@ Ubuntu 22.04.5 LTS、Linux 6.8.0-151-generic、Intel Core i5-13400。Release 客
 | `scripts/orchestration-diff-smoke.py --cli target/release/wmcterm --fixture target/debug/examples/wmctermd-runtime-fixture --screenshots SCREENSHOTS` | Release 原生双模式 Diff、评论和审查闭环通过。两张新 Diff 截图与原图逐字节相同，沿用原有截图及真实 Codex Review 截图 |
 | `scripts/ui-smoke.sh`、`scripts/runtime-control-smoke.sh`、`scripts/window-state-smoke.sh` | 隔离显示会话内均通过 |
 
+#### P3-05 独立评审后的定向复测
+
+本轮以 `3313309`（渲染提交 `33f047b`）为对照。保持固定 **2.496 ms** 门槛及历史 5 秒场景。新增采样使用同一 Intel UHD 730、Vulkan、1680×1050@60 Mutter/Xwayland 后台显示和 900×620 Release 窗口。持续输出固定 180 行/秒、148 字节/行，Diff 与 Transcript 保留原文件、行数和 SSE 规模。
+
+诊断模式的进程内帧 ID 将累计场景构建、布局、prepare、取帧、编码、提交和呈现调用绑定到回调。保留历史 `frame_work_us`，另记完全包含所有待合并构建的累计耗时和回调结果。`PresentRequested` 表示调用提交及呈现接口，实际 GPU 完成或屏幕显示时刻无逐帧数据。GPU 占比仍来自 DRM 窗口总量。正式测量关闭详细日志，旧口径和分段诊断分别统计。
+
+P2 `7148912` 在隔离源目录构建，只加帧时间与 AdapterInfo 输出，完整补丁随原始数据归档。使用 `scripts/orchestration-gpu-smoke.py --terminal-cli PATH --report PATH`，每轮启动相同 PTY 负载，预热 5 秒后采集 30 秒。
+
+| 暖机持续终端 | 帧数 | p50 ms | p95 ms | p99 ms | 最大值 ms | CPU % | GPU % | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| P2 `7148912` | 1238 | 5.623 | 7.421 | 7.787 | 8.832 | 30.8 | 2.55 | 115.9 |
+| 本轮前 P3 `3313309` | 1237 | 2.310 | 3.264 | 3.451 | 4.575 | 18.4 | 2.67 | 115.1 |
+| 本轮 Release | 1236 | 2.271 | 3.151 | 3.363 | 4.162 | 17.2 | 2.55 | 115.3 |
+
+`WMCTERM_GPU_EXTENDED=1` 增加 5 秒 Unified Diff 预热和 35 秒连续滚动窗口。随后在同一物理显示内打开独立的 PTY、Transcript 和 Diff 窗口，30 秒内加载并切换大文件。Release 样本记录 5400 行 PTY、902 条同步发生的 Transcript 输出，以及三次定向发送到测试终端的 Shell 回执 8.8、6.2、16.2 ms。回执含本机 CLI 和 PTY，旧的键盘回执维持独立统计。所有 1500 条 Transcript 最终落库。Diff 窗口 p95 2.328 ms，终端窗口 p95 3.217 ms，Transcript 窗口按既有刷新节奏生成 14 帧。三窗口合计 CPU 22.7%、GPU 3.88%、RSS 峰值 352.7 MiB。
+
+| 扩展窗口 | 版本 | 帧数 | p50 ms | p95 ms | p99 ms | 最大值 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 暖机 Unified Diff | 本轮前 | 565 | 1.342 | 1.938 | 2.065 | 2.933 |
+| 暖机 Unified Diff | 本轮 Release | 571 | 1.336 | 1.928 | 2.133 | 2.375 |
+| PTY、Transcript、Diff 并行，主测 Diff 窗口 | 本轮前 | 456 | 1.265 | 2.389 | 5.053 | 10.120 |
+| PTY、Transcript、Diff 并行，主测 Diff 窗口 | 本轮 Release | 462 | 1.235 | 2.328 | 4.620 | 11.121 |
+
+暖机 Unified Diff 两版 p99 均约 2.1 ms。初次打开后的 5 秒窗口仍可出现约 8–12 ms 最大值。两种采样都保留正常慢帧，报告分别展示首次启动峰值与稳态尾部。
+
+诊断使用单独 Release 源树与 glyphon 0.12.0 的计数补丁，采集命中、未命中、Atlas 增长、prepare 内顶点 Buffer 扩容、实例数和上传字节。产品继续使用 Cargo.lock 锁定的原发布版依赖。正式样本均关闭该诊断。诊断脚本初次运行时将场景名误用为计数器名，最终 JSON 导出失败。修复采集器后，使用保留的 GUI 逐帧日志，按帧数、p50/p95/p99、最大值、render p95 与帧时长总和唯一匹配原诊断窗口。原日志、补丁和重建脚本一并归档。
+
+冷窗口 Unified Diff 第 51 号诊断帧耗时 **10.382 ms**。CPU render 为 9.370 ms，其中 `prepare_overlay` 8.540 ms。该 prepare 记录 689 次查找命中、75 次未命中、一次 Atlas 增长、零次顶点 Buffer 扩容、542 个实例和 15,176 字节顶点上传。取帧 0.082 ms、提交 0.309 ms、呈现调用 0.145 ms。并行场景另一次慢帧记录 `prepare_overlay` 5.912 ms 与一次 Atlas 增长。现有证据将两次峰值定位到包含 Atlas 增长的叠加层准备，其内部纹理传输成本与系统调度尚未分段。这些观测也无法回溯证明上轮 10.699 ms 样本的具体原因。
+
+终端试验分别直接构造 ASCII 行布局和对统一样式行走快速 spans 路径。直接构造试验中并行 p95 为 3.332 ms，对照为 3.324 ms。组合试验的持续输出 p95 为 3.293 ms，同模式对照为 3.133 ms。两项均撤回。交付实现用上一次匹配的偏移优先查找旧行，随后精确核对文本、属性、行结束和对齐。保留原 Advanced 整形、Buffer 宽高和字体契约，以及既有 Atlas 所有权。滚动样本复用 4891 行布局，905 行未匹配。并行诊断的底层 glyphon 仍准备 207 次，写入约 10.3 MiB 顶点数据，451467 次 Atlas 查询命中。该批次未发生底层 Atlas 增长，热点集中在整形、顶点重建和上传。
+
+原 5 秒并行场景的两轮 p95 从 **3.324、3.333 ms** 变为 **3.261、3.290 ms**。中位从 3.329 降至 3.276 ms（约 1.6%），与上一轮的 3.272 ms 接近，长场景中的同窗口并行 p95 为 3.196 → 3.262 ms。收益未在各种负载下重复出现，原 **2.496 ms** 门槛继续未满足，Linux 单用户 P3 暂未结项。
+
+预算评审建议保留原空载门作为诊断参照，以同一环境、同一轮暖机的持续输出终端 p95 作为并行附加开销的候选基线，沿用 +20% 比例。按本轮 3.151 ms 示例计算约为 3.781 ms。并行主窗口、终端伴随窗口、首次打开最大值和暖机 35 秒 p99 分别保留。提议等待批准，当前验收口径维持原值。
+
+本轮 Release 源码提交 `3358bc9`。同轮 5 秒持续输出 p95 中位 3.164 ms，旧并行场景比它高约 3.5%。原始历史样本与当轮索引见 [基准 JSON](benchmarks/p3-physical-gpu.json)，新增逐帧样本、计数日志、隔离单元命令、P2 日志补丁、诊断补丁脚本及回归输出见 [原始证据归档](benchmarks/p3-physical-gpu-final-raw.tar.gz)。`run-gpu.sh` 的 `standard`、`terminal`、`extended` 和 `profile` 分别对应原采样、暖机持续输出、长窗和独立诊断。真实 Codex 使用本机 SSE。P2 生产后台派发仍默认关闭。
+
+| 本轮回归 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check`、workspace Clippy 及 `runtime-fixture` Clippy，均开启 `-D warnings` | 通过，Cargo 保留已有 manifest 提示 |
+| `cargo test --offline --workspace` | 495 通过、0 失败、4 默认忽略。新增滚动布局用例验证 CJK、emoji、组合字符和异样式同文字行的字形位置与冷布局一致 |
+| `cargo build --offline --release -p wmcterm -p wmcterm-daemon --bin wmcterm --bin wmctermd` | 两个发布版构建通过 |
+| `orchestration-p1-smoke.py`、`orchestration-diff-smoke.py`、`orchestration-runtime-smoke.py --gui` | P1、P3 和 P2 正式本机 Codex 组合通过。两张 Release Diff 截图与原图逐字节相同 |
+| `scripts/ui-smoke.sh`、`scripts/runtime-control-smoke.sh`、`scripts/window-state-smoke.sh` | 通过 |
+| 帧采集器离线回归 | 验证一个帧 ID 关联两次场景构建、累计耗时与 Atlas 计数，场景名保持正确 |
+
 ## P4 多 Agent 工作流及周期计划
 
 | ID | 任务和交付件 | 依赖 | 验收标准 |

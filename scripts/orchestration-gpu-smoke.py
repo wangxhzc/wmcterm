@@ -517,4 +517,4 @@ if __name__ == "__main__":
     parser.add_argument("--terminal-cli", required=True)
     parser.add_argument("--report", required=True)
     options = parser.parse_args()
-    terminal_only(options.terminal_cli, options.report)
+    terminal_only(str(Path(options.terminal_cli).resolve(strict=True)), options.report)
