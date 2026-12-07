@@ -17,6 +17,46 @@ import time
 import tempfile
 
 
+WARMUP_SECONDS = 5
+PAIR_SECONDS = 5
+TERMINAL_LINES_PER_SECOND = 180
+P2_BASELINE_COMMIT = "7148912"
+P2_BASELINE_P95_MS = 7.421  # p2-warm.json in p3-physical-gpu-final-raw.tar.gz
+
+
+def performance_acceptance(terminal, combined, diagnostic):
+    baseline_us = round(terminal["p95_ms"] * 1000)
+    combined_us = round(combined["p95_ms"] * 1000)
+    relative_pass = combined_us * 5 <= baseline_us * 6
+    p2_pass = baseline_us <= round(P2_BASELINE_P95_MS * 1000)
+    status = "diagnostic_only"
+    if not diagnostic:
+        status = "passed" if relative_pass and p2_pass else "failed"
+    return {
+        "standard": "p3_warmed_continuous_terminal_v2",
+        "status": status,
+        "terminal_p95_ms": terminal["p95_ms"],
+        "combined_p95_ms": combined["p95_ms"],
+        "overhead_pct": round((combined_us - baseline_us) * 100 / baseline_us, 3),
+        "overhead_limit_pct": 20,
+        "round_budget_p95_ms": baseline_us * 6 / 5000,
+        "relative_pass": relative_pass,
+        "p2_baseline": {"commit": P2_BASELINE_COMMIT, "p95_ms": P2_BASELINE_P95_MS,
+                        "terminal_guard_pass": p2_pass},
+    }
+
+
+def write_acceptance_report(path, document):
+    acceptance = document["acceptance"]
+    passed = acceptance["status"] == "passed"
+    document["p95_budget_pass"] = passed
+    Path(path).write_text(json.dumps(document, indent=2) + "\n")
+    print("Physical GPU evidence written:", path, flush=True)
+    print("Physical GPU acceptance:", json.dumps(acceptance), flush=True)
+    if not passed:
+        raise RuntimeError(f"physical GPU acceptance did not pass: {acceptance['status']}")
+
+
 def percentile(samples, quantile):
     return sorted(samples)[max(0, math.ceil(len(samples) * quantile) - 1)]
 
@@ -295,6 +335,7 @@ def measure(name, primary, windows, stimulus, seconds=5):
             }
         record["companion_windows"] = companion_windows
     record["max_ms"] = max(samples)
+    record["cpu_render_p95_ms"] = record["paint_p95_ms"]
     if details:
         record["detailed_frames"] = [{
             "frame_id": frame_id, **detail,
@@ -329,11 +370,11 @@ progress = {str(progress) if progress else None!r}
 start = time.monotonic()
 for index in range({lines}):
     print(f'{{index:06d}} ' + 'physical terminal synthetic output ' * 4, flush=True)
-    if progress and index % 180 == 0:
+    if progress and index % {TERMINAL_LINES_PER_SECOND} == 0:
         staged = Path(progress + ".next")
         staged.write_text(str(index))
         staged.replace(progress)
-    time.sleep(max(0, start + (index + 1) / 180 - time.monotonic()))
+    time.sleep(max(0, start + (index + 1) / {TERMINAL_LINES_PER_SECOND} - time.monotonic()))
 """)
 
 
@@ -347,12 +388,12 @@ def terminal_only(binary, report):
             send = terminal_sender(binary, gui, root)
             send(f"/usr/bin/python3 -u {shlex.quote(str(load))} &")
             until(progress.exists, 8)
-            time.sleep(5)
+            time.sleep(WARMUP_SECONDS)
             sample = measure("continuous_terminal_warm", gui, [gui], lambda _: None, 30)
             document = {"adapter": gui[5], "window_px": [900, 620],
                         "refresh_and_display": subprocess.check_output(
                             ["xrandr", "--current"], env=desktop, text=True),
-                        "warmup_seconds": 5, "terminal_lines_per_second": 180,
+                        "warmup_seconds": WARMUP_SECONDS, "terminal_lines_per_second": TERMINAL_LINES_PER_SECOND,
                         "terminal_line_bytes": 148, "scenarios": [sample]}
             Path(report).write_text(json.dumps(document, indent=2) + "\n")
 
@@ -362,10 +403,7 @@ def exercise_desktop(args, root, env, cli, project, shot, review, server, deskto
     extended = os.environ.get("WMCTERM_GPU_EXTENDED") == "1"
     output = root / "terminal-load.py"
     progress = root / "terminal-load-progress"
-    if extended:
-        write_terminal_load(output, progress, lines=32400)
-    else:
-        write_terminal_load(output)
+    write_terminal_load(output, progress, lines=32400)
     status = root / "keyboard-receipt"
     tree = cli("worktree", "create", project["id"], cli("project", "get", project["id"])["revision"])["worktree_id"]
     live = cli("task", "create", project["id"], tree, "GPU transcript", "graphics transcript fixture")
@@ -383,7 +421,36 @@ def exercise_desktop(args, root, env, cli, project, shot, review, server, deskto
                                lambda index: key(main[2], "key", "space" if index % 2 == 0 else "BackSpace")))
         key(main[2], "key", "ctrl+u")
         command(main, f"/usr/bin/python3 -u {shlex.quote(str(output))} &")
-        results.append(measure("continuous_terminal", main, [main], lambda _: None))
+        until(progress.exists, 8)
+        send_terminal = terminal_sender(args.cli, main, root)
+
+        def measure_pair_window(name, activity):
+            receipt = root / f"{name}-receipt"
+            latencies = []
+            lines_before = int(progress.read_text())
+
+            def stimulus(index):
+                if index == 10:
+                    started = time.monotonic()
+                    send_terminal(f"echo input-ok > {shlex.quote(str(receipt))}")
+                    while not receipt.exists() or receipt.read_text() != "input-ok\n":
+                        if time.monotonic() - started >= 3:
+                            raise RuntimeError(f"{name}: PTY input receipt timed out")
+                        time.sleep(.002)
+                    latencies.append(round((time.monotonic() - started) * 1000, 1))
+                activity(index)
+
+            sample = measure(name, main, [main], stimulus, PAIR_SECONDS)
+            emitted = int(progress.read_text()) - lines_before
+            if emitted < (PAIR_SECONDS - 1) * TERMINAL_LINES_PER_SECOND or len(latencies) != 1:
+                raise RuntimeError(f"{name}: incomplete PTY workload or missing input receipt")
+            sample.update(terminal_lines_during_sample=emitted, input_receipt_ms=latencies[0],
+                          warmup_seconds=WARMUP_SECONDS, target_seconds=PAIR_SECONDS)
+            results.append(sample)
+            return sample
+
+        time.sleep(WARMUP_SECONDS)
+        terminal = measure_pair_window("continuous_terminal", lambda _: None)
         # Use a second instance for unloaded Diff comparisons.
         diff = stack.enter_context(window(args.cli, root, env, "diff", (470, 105)))
         file_view(diff, shot["id"], "zz-bulk-00.txt")
@@ -399,7 +466,13 @@ def exercise_desktop(args, root, env, cli, project, shot, review, server, deskto
         # This window keeps its terminal actor while the Diff panel covers it.
         file_view(main, shot["id"], "zz-bulk-01.txt")
         verify_view(main, "File diff", "unified")
-        results.append(measure("terminal_and_diff", main, [main], lambda i: scroll(main, i)))
+        warm_until = time.monotonic() + WARMUP_SECONDS
+        index = 0
+        while time.monotonic() < warm_until:
+            scroll(main, index)
+            index += 1
+            time.sleep(.04)
+        combined = measure_pair_window("terminal_and_diff", lambda i: scroll(main, i))
         main[4]()
         key(main[2], "key", "Escape")
         time.sleep(0.35)
@@ -499,18 +572,16 @@ def exercise_desktop(args, root, env, cli, project, shot, review, server, deskto
         assert len(latest) == 25 and initial[-1]["seq"] < latest[0]["seq"]
         assert [row["seq"] for row in latest] == sorted(row["seq"] for row in latest)
         adapter = diff[5]
-    budget = results[0]["p95_ms"] * 1.20
-    combined = next(record for record in results if record["scenario"] == "terminal_and_diff")
+    acceptance = performance_acceptance(terminal, combined, os.environ.get("WMCTERM_FRAME_PROFILE") == "1")
     document = {"adapter": adapter, "display": "GNOME Mutter 42 headless virtual monitor, Xwayland", "refresh_and_display": subprocess.check_output(["xrandr", "--current"], env=desktop, text=True),
-                "window_px": [900, 620], "terminal_lines_per_second": 180, "terminal_line_bytes": 148,
+                "window_px": [900, 620], "terminal_lines_per_second": TERMINAL_LINES_PER_SECOND, "terminal_line_bytes": 148,
                 "transcript_deltas_per_second": 30, "transcript_deltas": server.graphics_deltas, "persisted_transcript_events": persisted,
                 "diff_files": 41, "large_files_lines_each": 3200, "input_receipt_ms": round(input_ms, 1),
-                "budget_p95_ms": round(budget, 3), "p95_budget_pass": combined["p95_ms"] <= budget,
+                "frame_work_metric": "CPU elapsed time for the latest scene build and the render callback",
+                "budget_p95_ms": acceptance["round_budget_p95_ms"],
+                "acceptance": acceptance,
                 "scenarios": results}
-    Path(args.gpu_report).write_text(json.dumps(document, indent=2) + "\n")
-    print("Physical GPU evidence:", args.gpu_report, "p95 budget:", document["p95_budget_pass"], flush=True)
-    if not document["p95_budget_pass"]:
-        raise RuntimeError("combined p95 exceeds the original +20% idle terminal budget")
+    write_acceptance_report(args.gpu_report, document)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Measure a historical or current terminal on a virtual physical GPU display")

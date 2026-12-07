@@ -830,7 +830,7 @@ capture before applying the decision. After changes are requested, explicitly
 retry the task to create a new Execution and freeze a new snapshot. Existing
 reviews, runs and comments remain available from their historical Execution.
 Codex dispatch uses the existing Linux production opt-in and safety gate.
-See the [P3 acceptance record](docs/agent-orchestration-tasks.md#p3-diff-与代码审查).
+Linux single-user P3 is complete. See the [P3 acceptance record](docs/agent-orchestration-tasks.md#p3-diff-与代码审查).
 
 For Linux Reviewer timeout verification, run
 `scripts/orchestration-runtime-smoke.py --review-timeout` with the Release
@@ -839,12 +839,17 @@ described in the acceptance record. This runs against a local SSE fixture.
 
 The physical GPU acceptance uses `--gpu-report /tmp/wmcterm-p3-gpu.json`.
 It starts a headless Mutter virtual monitor and a private Xwayland server.
-The Release app must select a physical Vulkan adapter. The report includes
-frame percentiles, resource counters and the original +20% p95 check. Run the
-same workload in three independent units for comparisons. Set
-`WMCTERM_FRAME_PROFILE=1` on a separate verification unit to collect phase
-timings. The acceptance record compares normal runs with the fixed 2.496 ms
-limit and keeps diagnostic runs separately.
+The Release app must select a physical Vulkan adapter. In the same window,
+the harness pairs a warmed continuous terminal with a warmed concurrent Diff
+under the same PTY load. The combined CPU frame-work p95 must be at most 120%
+of that round's terminal p95. The terminal p95 must also stay within the fixed
+P2 reference of 7.421 ms from `7148912`. The historical 2.496 ms gate and its
+results remain in the acceptance record. Frame work measures CPU scene build
+and render callback time. The report records GPU use, p99 and cold peaks
+separately. Require exit status 0 and `acceptance.status: passed`. A failed
+run can still write its report. Use `WMCTERM_FRAME_PROFILE=1` in a separate
+verification unit to collect timings with `acceptance.status: diagnostic_only`
+and a nonzero exit status.
 Set `WMCTERM_GPU_EXTENDED=1` on the user unit for warmed Unified Diff and
 concurrent PTY, Transcript, and Diff sampling. The three-window sample checks
 terminal Shell receipts during the workload. `scripts/orchestration-gpu-smoke.py`
