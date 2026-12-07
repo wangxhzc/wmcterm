@@ -217,3 +217,5 @@ mod tests {
         assert_eq!(read_frame(&mut &b"{}\n"[..]).unwrap(), b"{}\n");
     }
 }
+
+pub mod workflow;

@@ -2,6 +2,8 @@
 
 版本 1 使用 TOML 与 Serde。P2 采用内置单节点模板验证完整后台执行闭环；P3 引入快照与人工代码审查；P4 开放用户 DSL、条件、并行和汇合。已有 `.wmcterm.toml` 工作区配置继续独立读取。以下字段及语义均为拟建契约。
 
+Linux 目录层已实现 Workflow TOML 校验、发布、查询、撤销和 `agent_gate` 模板。校验以项目内健康的精确 Agent 版本和 Provider 能力为输入。Agent TOML 导入映射到已有 Agent Revision 及 Runtime 配额。`reasoning_effort` 和按定义设置日志容量当前返回字段诊断。受信检查配方目录和对应执行能力仍待集成。
+
 ## 1. 文件与版本
 
 流程定义在 `.wmcterm/workflows/<key>.toml`。Agent 定义可在 `.wmcterm/agents/<key>.toml` 导入。用户通过 CLI/GUI 预览、校验与显式发布，仓库文件变更自动提示可更新版本。用源 UTF-8 字节计算摘要，保存来源 commit 或显式本地来源和编译器版本。实际执行锚定精确 workflow revision 与 Agent revision；执行快照包含有效策略及基准 OID。源文件可继续编辑，配置有效版本和已运行版本可追溯。权限撤销可冻结旧版本的新派发。

@@ -1,9 +1,24 @@
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
+use std::io::Read;
 use wmcterm_orchestration::call;
 
 fn rpc(method: &str, params: Value) -> Result<Value> {
     call(method, params).map_err(|error| anyhow!(error))
+}
+
+fn definition_source(path: &str) -> Result<String> {
+    let file = std::fs::File::open(path)?;
+    let max = wmcterm_orchestration::workflow::MAX_SOURCE;
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() <= max as u64,
+        "TOML definition must be a regular file up to 256 KiB"
+    );
+    let mut text = String::new();
+    file.take(max as u64 + 1).read_to_string(&mut text)?;
+    anyhow::ensure!(text.len() <= max, "TOML definition exceeds 256 KiB");
+    Ok(text)
 }
 
 pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
@@ -115,6 +130,47 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
             object.insert("idempotency_key".into(), json!(key));
             rpc("agent_definition.publish", input)?
         }
+        ("agent-definition", ["publish-toml", project, revision, file]) => rpc(
+            "agent_definition.publish",
+            json!({"project_id":project,"expected_revision":revision.parse::<i64>()?,
+                "toml":definition_source(file)?,"idempotency_key":key}),
+        )?,
+        ("workflow", ["templates"]) => rpc("workflow.templates", json!({}))?,
+        ("workflow", ["validate", project, file]) => rpc(
+            "workflow.validate",
+            json!({"project_id":project,"toml":definition_source(file)?}),
+        )?,
+        (
+            "workflow",
+            [
+                method @ ("publish" | "publish-template"),
+                project,
+                revision,
+                source,
+            ],
+        ) => {
+            let mut params = json!({"project_id":project,"expected_revision":revision.parse::<i64>()?,
+                "idempotency_key":key});
+            if *method == "publish-template" {
+                params["template"] = (*source).into();
+            } else {
+                params["toml"] = definition_source(source)?.into();
+            }
+            rpc("workflow.publish", params)?
+        }
+        ("workflow", ["get", id]) => rpc("workflow.get", json!({"revision_id":id}))?,
+        ("workflow", ["list", project, ..]) if args.len() <= 3 => {
+            let mut params = json!({"project_id":project});
+            if let Some(after) = args.get(2) {
+                params["page_token"] = (*after).into();
+            }
+            rpc("workflow.list", params)?
+        }
+        ("workflow", ["revoke", project, id, revision]) => rpc(
+            "workflow.revoke",
+            json!({"project_id":project,"revision_id":id,"expected_revision":revision.parse::<i64>()?,
+                "idempotency_key":key}),
+        )?,
         ("agent-definition", ["get", revision]) => {
             rpc("agent_definition.get", json!({"revision_id":revision}))?
         }

@@ -14,6 +14,9 @@ mod review;
 mod tasks;
 
 #[cfg(target_os = "linux")]
+mod workflows;
+
+#[cfg(target_os = "linux")]
 mod store;
 
 #[cfg(target_os = "linux")]

@@ -10,7 +10,8 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use uuid::Uuid;
 use wmcterm_codex::headless::CodexProvider;
-use wmcterm_orchestration::provider::{AgentDefinition, AgentRevision, ProviderRegistry};
+use wmcterm_orchestration::provider::{AgentRevision, ProviderRegistry};
+use wmcterm_orchestration::workflow::{AgentSource, valid_key};
 
 const TASK_COLUMNS: &str =
     "id,project_id,title,spec,requested_worktree_id,priority,state,desired_state,revision";
@@ -96,6 +97,23 @@ fn set_pause(
     Ok(result)
 }
 
+pub(super) fn provider_registry(fixture_provider: Option<&str>) -> Result<ProviderRegistry> {
+    let mut registry = ProviderRegistry::default();
+    registry.register(CodexProvider)?;
+    if fixture_provider == Some("fake") {
+        registry.register(wmcterm_orchestration::provider::FakeProvider::default())?;
+    }
+    Ok(registry)
+}
+
+pub(super) fn provider_version(provider: &str) -> &'static str {
+    if provider == "fake" {
+        "fixture-v1"
+    } else {
+        "0.174.0"
+    }
+}
+
 fn publish(tx: &Transaction<'_>, p: &Value, fixture_provider: Option<&str>) -> Result<Value> {
     let project = uuid(p, "project_id")?;
     let state: String =
@@ -103,18 +121,35 @@ fn publish(tx: &Transaction<'_>, p: &Value, fixture_provider: Option<&str>) -> R
             r.get(0)
         })?;
     ensure!(state != "archived", "invalid_state: archived project");
-    let key = field(p, "key")?;
-    ensure!(
-        key.len() <= 48
-            && key
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
-            && key.as_bytes()[0].is_ascii_lowercase(),
-        "invalid agent definition key"
-    );
-    let name = field(p, "name")?;
+    let parsed = p
+        .get("toml")
+        .map(|source| {
+            AgentSource::parse(
+                source
+                    .as_str()
+                    .context("invalid_params: Agent TOML must be a string")?,
+            )
+        })
+        .transpose()?;
+    let (key, name, input) = if let Some(source) = &parsed {
+        ensure!(
+            p["definition"].is_null() && p["key"].is_null() && p["name"].is_null(),
+            "invalid_params: specify a single Agent definition format"
+        );
+        (
+            source.key.as_str(),
+            source.name.as_str(),
+            source.definition()?,
+        )
+    } else {
+        (
+            field(p, "key")?,
+            field(p, "name")?,
+            serde_json::from_value(p["definition"].clone())?,
+        )
+    };
+    ensure!(valid_key(key), "invalid agent definition key");
     ensure!(name.chars().count() <= 120, "invalid agent definition name");
-    let input: AgentDefinition = serde_json::from_value(p["definition"].clone())?;
     let (id, previous):(String,u32)=tx.query_row(
         "SELECT d.id,COALESCE(MAX(r.version),0) FROM agent_definitions d LEFT JOIN agent_revisions r ON r.definition_id=d.id
          WHERE d.project_id=?1 AND d.key=?2 AND d.archived_ms IS NULL GROUP BY d.id",
@@ -122,16 +157,8 @@ fn publish(tx: &Transaction<'_>, p: &Value, fixture_provider: Option<&str>) -> R
         .unwrap_or_else(||(Uuid::new_v4().to_string(),0));
     revision(p, i64::from(previous))?;
     let next = previous.checked_add(1).context("agent revision overflow")?;
-    let mut registry = ProviderRegistry::default();
-    registry.register(CodexProvider)?;
-    if fixture_provider == Some("fake") {
-        registry.register(wmcterm_orchestration::provider::FakeProvider::default())?;
-    }
-    let version = if input.provider == "fake" {
-        "fixture-v1"
-    } else {
-        "0.174.0"
-    };
+    let registry = provider_registry(fixture_provider)?;
+    let version = provider_version(&input.provider);
     let candidate = AgentRevision::publish(Uuid::parse_str(&id)?, next, input, &registry, version)?;
     let agent_revision_id = Uuid::new_v4().to_string();
     let document = serde_json::to_string(&candidate)?;

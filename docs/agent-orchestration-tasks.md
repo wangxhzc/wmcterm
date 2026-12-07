@@ -234,6 +234,8 @@ P2 `7148912` 在隔离源目录构建，只加帧时间与 AdapterInfo 输出，
 | P4-05 | 定时计划存储、UTC 周期、离线合并与控制入口 | P2-06、P1-03 | 重复 tick、并发唤醒、服务重启及 UTC 时间调整不重复入队；暂停与恢复可追溯；离线至多补跑一次 |
 | P4-06 | 多节点故障注入和压力验收 | P4-03、P4-04、P4-05、P2-10 | 按路线图性能预算运行；100 条未终结操作恢复场景中零重复写者、零重复活跃节点，旧租约未查证时仍隔离 |
 
+P4-01 目录与编译器已进入 Release 集成。复用迁移 `0002` 的版本表，保存 TOML、源摘要、编译器版本及确定性 DAG；精确 Agent Revision ID 和有效资源策略随 IR 存储。`cargo test --offline -p wmcterm-orchestration`、两个 crate 的 Clippy、两个 Release 构建及 `scripts/orchestration-workflow-smoke.py --daemon target/release/wmctermd --cli target/release/wmcterm` 通过。目录测试在宿主 Unix socket 上验证发布冲突、撤销和重启后的历史读取。Execution 冻结和派发在 P4-02 接合，角色模板及受信检查配方待执行器集成。
+
 ## P5 运维、发布与平台扩展
 
 | ID | 任务和交付件 | 依赖 | 验收标准 |
