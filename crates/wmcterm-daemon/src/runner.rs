@@ -863,8 +863,17 @@ pub(super) fn transcript(db: &Connection, p: &Value) -> Result<Value> {
         [&run],
         |r| r.get::<_, i64>(0),
     )?;
-    let mut stmt = db.prepare("SELECT seq,time_ms,event_json FROM events
-        WHERE object_type='run' AND object_id=?1 AND kind IN ('run.output','run.tool') AND seq>?2 ORDER BY seq LIMIT ?3")?;
+    let query = if p["tail"] == true {
+        "SELECT seq,time_ms,event_json FROM (
+         SELECT seq,time_ms,event_json FROM events
+         WHERE object_type='run' AND object_id=?1 AND kind IN ('run.output','run.tool') AND seq>?2
+         ORDER BY seq DESC LIMIT ?3) ORDER BY seq"
+    } else {
+        "SELECT seq,time_ms,event_json FROM events
+         WHERE object_type='run' AND object_id=?1 AND kind IN ('run.output','run.tool') AND seq>?2
+         ORDER BY seq LIMIT ?3"
+    };
+    let mut stmt = db.prepare(query)?;
     let items = stmt
         .query_map(params![run, cursor, limit], |row| {
             Ok((

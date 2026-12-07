@@ -313,6 +313,11 @@ print("WMCTERM_PROBE=" + json.dumps(report))
             else:
                 print("PASS: Fake Provider through actual daemon, scheduler, Session/Turn and release")
             if args.review_only:
+                if args.gpu_report:
+                    for index in range(40):
+                        (work / f"zz-bulk-{index:02d}.txt").write_text(
+                            "".join(f"{line:05d}: synthetic diff comparison {'abc123' * 5}\n" for line in range(3200))
+                        )
                 pending = cli("diff", "snapshot", execution["execution_id"], "base", "--include-untracked")
                 def capture_result():
                     snapshot = cli("diff", "get", pending["id"])
@@ -323,15 +328,62 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 profile_data = json.loads(profile.read_text())
                 profile_data["key"] = "reviewer"
                 profile_data["definition"]["sandbox"] = "read_only"
-                profile_data["definition"]["wall_seconds"] = 40
+                profile_data["definition"]["wall_seconds"] = 8 if args.review_timeout else 40
                 profile.write_text(json.dumps(profile_data))
                 reviewer = cli("agent-definition", "publish", project["id"], 0, profile)
                 current = cli("execution", "get", execution["execution_id"])
+                if args.review_timeout:
+                    server.review_stall = True
+                    server.review_stall_requests = 0
+                    server.review_partial = threading.Event()
+                    server.review_release = threading.Event()
+                    previous_run = cli("run", "get", run)
+                    old_patch = cli("diff", "file", snapshot["id"], 1)
+                    timeout_started = time.monotonic()
                 queued = cli("review", "start", execution["execution_id"], snapshot["id"], current["revision"], reviewer["id"])
                 def reviewed():
                     value=cli("review", "get", queued["id"])
                     return value if value["state"] not in ("queued","running") else None
+                if args.review_timeout:
+                    assert server.review_partial.wait(6) and server.review_child_seen
+                    active = cli("review", "get", queued["id"])
+                    active_scope = scope / f"wmcterm-run-{active['run_id']}"
+                    members = (active_scope / "cgroup.procs").read_text().split()
+                    assert len(members) >= 2, members
                 done=wait_for(reviewed,timeout=45)
+                if args.review_timeout:
+                    try:
+                        elapsed = time.monotonic() - timeout_started
+                        assert server.review_partial.is_set() and server.review_stall_requests == 1
+                        assert 7 <= elapsed < 13, elapsed
+                        assert done["state"] == "uncertain" and done["result"] is None and not done["decisions"], done
+                        failed = cli("run", "get", done["run_id"])
+                        assert (failed["state"], failed["reason_code"]) == ("uncertain", "run_deadline_elapsed"), failed
+                        diagnosis = cli("run", "diagnose", done["run_id"])
+                        assert diagnosis["evidence"]["scope_empty"] and diagnosis["evidence"]["lease"], diagnosis
+                        assert diagnosis["can_release_for_retry"] is False, diagnosis
+                        reconcile = subprocess.run([args.cli, "run", "reconcile", done["run_id"],
+                                                    str(diagnosis["evidence"]["revision"]), "dirty fixture"],
+                                                   env=env, capture_output=True, timeout=5)
+                        assert reconcile.returncode != 0 and b"ambiguous_external_effect" in reconcile.stderr
+                        expected_scope = scope / f"wmcterm-run-{done['run_id']}"
+                        assert not expected_scope.exists()
+                        assert cli("task", "get", task["id"])["state"] == "blocked"
+                        assert cli("execution", "get", execution["execution_id"])["state"] == "blocked"
+                        assert cli("run", "get", run) == previous_run
+                        assert cli("diff", "file", snapshot["id"], 1) == old_patch
+                        assert not (data / "review-scratch" / done["run_id"]).exists()
+                        assert len(cli("run", "list", done["node_id"])["items"]) == 1
+                        result = subprocess.run([args.cli,"review","decide",done["id"],execution["execution_id"],
+                                                 snapshot["id"],str(done["revision"]),str(current["revision"]),
+                                                 "approved","timeout may never approve"], env=env, capture_output=True)
+                        assert result.returncode != 0
+                        print(f"PASS: real Reviewer stalled after partial output, uncertain after {elapsed:.2f}s, scope empty after {len(members)} live processes, lease retained, one Run and no approval")
+                        cli("service", "stop")
+                        assert proc.wait(timeout=6) == 0
+                        return
+                    finally:
+                        server.review_release.set()
                 assert done["state"] == "reviewed" and server.review_readonly, done
                 assert not (work / "reviewer-write").exists()
                 assert done["result"]["snapshot_id"] == snapshot["id"] and done["result"]["run_id"] == done["run_id"]
@@ -357,6 +409,12 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                         choose(key, done["id"][:8])
                         assert cli("review", "get", done["id"])["state"] == "approved"
                     print("PASS: Release native GUI review, approval, fresh validation and GUI reopen")
+                if args.gpu_report:
+                    spec = importlib.util.spec_from_file_location(
+                        "gpu_smoke", Path(__file__).with_name("orchestration-gpu-smoke.py"))
+                    gpu = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(gpu)
+                    gpu.exercise(args, root, env, cli, project, snapshot, done, server)
                 cli("service","stop")
                 assert proc.wait(timeout=6)==0
                 print("PASS: Release daemon, real Codex inline review, readonly mounted frozen commit and validated finding")
@@ -846,10 +904,15 @@ def main():
     parser.add_argument("--gui", action="store_true")
     parser.add_argument("--review-only", action="store_true")
     parser.add_argument("--review-screenshot")
+    parser.add_argument("--review-timeout", action="store_true")
+    parser.add_argument("--gpu-report")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--budget-preflight", action="store_true")
     mode.add_argument("--host-network-preflight", action="store_true")
     args = parser.parse_args()
+    args.review_only |= args.review_timeout or bool(args.gpu_report)
+    if args.gpu_report and args.review_timeout:
+        parser.error("--gpu-report requires a successful synthetic review")
     if args.review_only and (not args.codex or not args.unit or args.gui):
         parser.error("--review-only requires isolated Codex without GUI")
     if args.daemon and (not args.codex or not args.unit or args.budget_preflight or args.host_network_preflight):

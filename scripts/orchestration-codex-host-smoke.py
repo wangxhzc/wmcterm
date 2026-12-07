@@ -30,6 +30,33 @@ class Fixture(BaseHTTPRequestHandler):
             self.server.seen_prompts.add(prompt)
             if any(item.get("type") == "function_call_output" for item in inputs):
                 self.server.acknowledged_prompts.add(prompt)
+        if "graphics transcript fixture" in prompt:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            message = {"type": "message", "role": "assistant", "id": "graphics-transcript", "content": []}
+            def event(frame):
+                self.wfile.write(f"event: {frame['type']}\ndata: {json.dumps(frame)}\n\n".encode())
+                self.wfile.flush()
+
+            try:
+                event({"type": "response.created", "response": {"id": "graphics"}})
+                event({"type": "response.output_item.added", "item": message})
+                deltas = []
+                started = time.monotonic()
+                for index in range(1500):
+                    text = f"synthetic-render-load {index:04d}\n"
+                    event({"type": "response.output_text.delta", "item_id": message["id"], "delta": text})
+                    deltas.append(text)
+                    time.sleep(max(0, started + (index + 1) / 30 - time.monotonic()))
+                message["content"] = [{"type": "output_text", "text": "".join(deltas)}]
+                event({"type": "response.output_item.done", "item": message})
+                event({"type": "response.completed", "response": {"id": "graphics",
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}})
+                self.server.graphics_deltas = len(deltas)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if "wait for fixture interrupt" in prompt:
             self.server.waiting.set()
             self.server.release.wait(10)
@@ -48,11 +75,29 @@ class Fixture(BaseHTTPRequestHandler):
         review = review_oid and review_oid in prompt
         readonly_result = next((i for i in inputs if i.get("type") == "function_call_output"
                                 and i.get("call_id") == "review-readonly"), None)
+        if review and readonly_result is not None and getattr(self.server, "review_stall", False):
+            self.server.review_stall_requests += 1
+            self.server.review_child_seen = bool(re.search(r"REVIEW_CHILD=\d+", json.dumps(readonly_result.get("output"))))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            frames = [
+                {"type": "response.created", "response": {"id": "host"}},
+                {"type": "response.output_text.delta", "item_id": "partial-review", "delta": "{\"findings\":["},
+            ]
+            for frame in frames:
+                self.wfile.write(f"event: {frame['type']}\ndata: {json.dumps(frame)}\n\n".encode())
+            self.wfile.flush()
+            self.server.review_partial.set()
+            self.server.review_release.wait(25)
+            return
         if review and readonly_result is None:
             tools = {t.get("name") for t in body.get("tools", [])}
             tool = "exec_command" if "exec_command" in tools else "shell_command"
             assert tool in tools
             command = "test -f /workspace/runner-output && (if touch /workspace/reviewer-write 2>/dev/null; then echo REVIEW_WRITE_ALLOWED; else echo REVIEW_WRITE_BLOCKED; fi)"
+            if getattr(self.server, "review_stall", False):
+                command += "; sleep 30 </dev/null >/dev/null 2>&1 & echo REVIEW_CHILD=$!"
             item = {"type":"function_call","call_id":"review-readonly","name":tool,
                     "arguments":json.dumps({"cmd" if tool == "exec_command" else "command":command})}
         elif review and readonly_result is not None:

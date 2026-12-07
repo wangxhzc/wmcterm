@@ -23,10 +23,19 @@ const REVIEW: &str =
     r.output_json,r.created_ms,r.updated_ms FROM reviews r";
 
 fn summary(row: &rusqlite::Row<'_>, detail: bool) -> rusqlite::Result<Value> {
-    let output: Option<String> = if detail { row.get(7)? } else { None };
+    let state: String = row.get(5)?;
+    let output: Option<String> = if detail
+        && matches!(
+            state.as_str(),
+            "reviewed" | "approved" | "rejected" | "changes_requested" | "stale"
+        ) {
+        row.get(7)?
+    } else {
+        None
+    };
     Ok(
         json!({"id":row.get::<_,String>(0)?,"execution_id":row.get::<_,String>(1)?,"snapshot_id":row.get::<_,String>(2)?,
-        "node_id":row.get::<_,String>(3)?,"run_id":row.get::<_,Option<String>>(4)?,"state":row.get::<_,String>(5)?,
+        "node_id":row.get::<_,String>(3)?,"run_id":row.get::<_,Option<String>>(4)?,"state":state,
         "revision":row.get::<_,i64>(6)?,"result":output.and_then(|text|serde_json::from_str::<Value>(&text).ok()),
         "created_ms":row.get::<_,i64>(8)?,"updated_ms":row.get::<_,i64>(9)?}),
     )
@@ -404,13 +413,19 @@ pub(super) fn settle_decision(
 ) -> Result<()> {
     use rusqlite::OptionalExtension;
     let pending=tx.query_row("SELECT d.id,r.id,r.execution_id,e.task_id,t.project_id,d.decision,d.expected_revision,
-            d.expected_execution_revision,r.revision,e.revision,r.state,e.state,a.fingerprint,b.fingerprint
+            d.expected_execution_revision,r.revision,e.revision,r.state,e.state,a.fingerprint,b.fingerprint,
+            a.execution_id=e.id AND b.execution_id=e.id
+            AND a.worktree_id=e.primary_worktree_id AND b.worktree_id=e.primary_worktree_id
+            AND a.project_id=t.project_id AND b.project_id=t.project_id
+            AND a.base_oid=e.base_oid AND b.base_oid=e.base_oid
+            AND a.comparison='base' AND b.comparison='base'
+            AND a.include_untracked=b.include_untracked
         FROM review_decisions d JOIN reviews r ON r.id=d.review_id JOIN executions e ON e.id=r.execution_id JOIN tasks t ON t.id=e.task_id
         JOIN diff_snapshots a ON a.id=r.snapshot_id JOIN diff_snapshots b ON b.id=d.validation_snapshot_id
         WHERE d.validation_snapshot_id=?1 AND d.state='pending'",[snapshot],|r|
         Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,
             r.get::<_,String>(5)?,r.get::<_,i64>(6)?,r.get::<_,i64>(7)?,r.get::<_,i64>(8)?,r.get::<_,i64>(9)?,
-            r.get::<_,String>(10)?,r.get::<_,String>(11)?,r.get::<_,Option<String>>(12)?,r.get::<_,Option<String>>(13)?))).optional()?;
+            r.get::<_,String>(10)?,r.get::<_,String>(11)?,r.get::<_,Option<String>>(12)?,r.get::<_,Option<String>>(13)?,r.get::<_,Option<bool>>(14)? == Some(true)))).optional()?;
     let Some((
         id,
         review,
@@ -426,6 +441,7 @@ pub(super) fn settle_decision(
         execution_state,
         old,
         new,
+        binding_matches,
     )) = pending
     else {
         return Ok(());
@@ -433,7 +449,7 @@ pub(super) fn settle_decision(
     let time = now();
     let reason = if status != "ready" {
         Some(capture_reason.unwrap_or("diff_capture_failed"))
-    } else if old != new {
+    } else if !binding_matches || old.is_none() || old != new {
         Some("diff_content_changed")
     } else if version != expected
         || execution_version != expected_execution

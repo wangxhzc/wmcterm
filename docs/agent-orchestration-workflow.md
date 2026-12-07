@@ -145,3 +145,5 @@ snapshot = { ref = "nodes.implement.outputs.snapshot" }
 ### P3 单 Agent 人审
 
 操作者从已结束的执行批次冻结 `base` 快照并为其选择只读 Reviewer。独立审查完成后，Execution 进入 `awaiting_review`。要求修改后，操作者显式重试任务，创建新的 Execution；历史节点、运行、Snapshot 和决定保留。审查步骤使用既有 Scheduler，无需配置 TOML 工作流。
+
+后续工作流消费批准时，沿用 P3 的新鲜采集与条件提交边界，并在消费点同时核验 Snapshot、Execution、Worktree 身份、基准 OID 和批准 revision。历史 `approved` 查询仅提供绑定快照的审计证据。

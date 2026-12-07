@@ -150,7 +150,7 @@ Agent Definition 的可选 `soft_token_budget` 为 1–1,000,000 Token，配置�
 
 Codex Agent Revision 的 `model` 可为 `default` 或精确的 Provider 模型 ID。`default` 在 `thread/start` 省略 `model`，由 Codex 解析。显式 ID 随 Execution 冻结，由 `thread/start` 发送并核对返回值。`session.get.effective_model` 记录 App Server 返回值，旧 Session 可为空。`model/list` 为候选目录，在线任务须以真实推理结果确认账户能力。无法选择模型的运行以 `provider_model_unavailable` 结束，Scheduler 不自动重试或切换模型。
 
-`run.transcript` 保留以事件序号为游标的分页。新增 `output_pruned_through_seq` 表示已裁剪的普通输出序号上界，`0` 表示没有裁剪。客户端仍可能在该序号之前读到保留的工具摘要。每次响应最多 25 项；已结束且没有未决审批的 Run 的普通输出采用 30 天、32,768 条全库目标，由 daemon 分批清理。活动和 uncertain Run 以及审计、审批、用量、Session 元数据保留，可能使实际条数暂时超过目标。
+`run.transcript` 保留以事件序号为游标的分页。新增 `output_pruned_through_seq` 表示已裁剪的普通输出序号上界，`0` 表示没有裁剪。客户端仍可能在该序号之前读到保留的工具摘要。每次响应最多 25 项。`tail=true` 返回匹配游标的最新一页，并按序号升序排列；默认分页仍从旧到新。已结束且没有未决审批的 Run 的普通输出采用 30 天、32,768 条全库目标，由 daemon 分批清理。活动和 uncertain Run 以及审计、审批、用量、Session 元数据保留，可能使实际条数暂时超过目标。
 
 `service.status.execution_block_reason` 和 `scheduler.status.reason_code` 在生产派发不可用时报告 `production_dispatch_disabled`、`production_scope_unverified` 或 `production_storage_unavailable`。正式模式由普通用户服务显式启用。SQLite 写入或结算故障会暂停当前 daemon 的生产派发，排查后重启服务重新核验。未证明已清场的旧进程阻止共用账户，新旧 Worktree 写租约仍独立核实。
 
@@ -164,6 +164,6 @@ Codex Agent Revision 的 `model` 可为 `default` 或精确的 Provider 模型 I
 | `diff.file`、`diff.untracked` | `diff.file` 接受 `file_id` 和 UTF-8 显示文本的字节 `offset`，返回有界 patch、hunk 偏移、行号和摘要。未跟踪清单通过 `next_offset` 分页 |
 | `diff.comment.add/update/list` | 指定快照和文件。行评论需 `side=old\|new` 和 `line`。更新需评论 ID 和 revision，正文上限 2 KiB |
 | `review.get/list` | 详情含最近的人工决定、原 Provider 展示文本及验证过的 Findings，列表返回摘要 |
-| `review.decide`、`review.decision` | 选择 `approved`、`rejected` 或 `changes_requested`。提交返回决定 ID。异步校验为 `pending/applied/failed`，失败附原因 |
+| `review.decide`、`review.decision` | 选择 `approved`、`rejected` 或 `changes_requested`。提交返回决定 ID。异步校验对照两项 revision、Execution、Project、Worktree、base OID、采集策略和内容指纹，结果为 `pending/applied/failed` |
 
 写请求使用现有命名空间幂等机制。旧 revision 为 `revision_conflict`；忙碌 Worktree、未就绪或过期快照为 `invalid_state`。审核结果只对绑定的不可变快照有效。

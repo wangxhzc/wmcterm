@@ -249,6 +249,9 @@ impl GpuRenderer {
             .request_adapter(&RequestAdapterOptions::default())
             .await
             .context("no compatible GPU adapter")?;
+        if std::env::var_os("WMCTERM_FRAME_METRICS").as_deref() == Some("1".as_ref()) {
+            eprintln!("wmcterm_adapter {:?}", adapter.get_info());
+        }
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor::default())
             .await
@@ -473,6 +476,7 @@ impl GpuRenderer {
             &mut self.scene_overlay_blocks,
             &mut self.overlay_blocks,
             overlay_blocks,
+            true,
         );
         if self.scene_overlay_rectangles.as_ref() != Some(&overlay_rectangles) {
             let vertices = rect_vertices(
@@ -502,6 +506,7 @@ impl GpuRenderer {
             &mut self.scene_blocks,
             &mut self.blocks,
             blocks,
+            false,
         );
         if self.scene_rectangles.as_ref() != Some(&rectangles) {
             let vertices = rect_vertices(
@@ -637,81 +642,92 @@ impl GpuRenderer {
     }
 }
 
-fn prepare_text_blocks(
+fn prepare_text_block(
     font_system: &mut FontSystem,
     font_family: &str,
-    blocks: &[TextBlock],
+    block: &TextBlock,
     scale_factor: f64,
-) -> Vec<PreparedBlock> {
+    prior: Option<Buffer>,
+) -> PreparedBlock {
     let scale_factor = normalize_scale_factor(scale_factor) as f32;
-    blocks
-        .iter()
-        .map(|block| {
-            let left = block.left * scale_factor;
-            let top = block.top * scale_factor;
-            let width = block.width * scale_factor;
-            let height = block.height * scale_factor;
-            let font_size = block.font_size * scale_factor;
-            let line_height = block.line_height * scale_factor;
-            let mut buffer = Buffer::new(&mut *font_system, Metrics::new(font_size, line_height));
-            buffer.set_size(Some(width.max(1.0)), Some(height.max(1.0)));
-            buffer.set_monospace_width(Some(font_size * TERMINAL_CELL_WIDTH_FACTOR));
-            let family = if font_family.trim().is_empty() {
-                MAPLE_MONO_FAMILY
-            } else {
-                font_family
-            };
-            let default_attrs = Attrs::new().family(Family::Name(family));
-            if block.spans.is_empty() {
-                buffer.set_text(&block.text, &default_attrs, Shaping::Advanced, None);
-            } else {
-                buffer.set_rich_text(
-                    block.spans.iter().map(|span| {
-                        let attrs = default_attrs
-                            .clone()
-                            .color(Color::rgba(
-                                span.color[0],
-                                span.color[1],
-                                span.color[2],
-                                span.color[3],
-                            ))
-                            .weight(if span.bold {
-                                Weight::BOLD
-                            } else {
-                                Weight::NORMAL
-                            })
-                            .style(if span.italic {
-                                Style::Italic
-                            } else {
-                                Style::Normal
-                            });
-                        (span.text.as_str(), attrs)
-                    }),
-                    &default_attrs,
-                    Shaping::Advanced,
-                    None,
-                );
+    let left = block.left * scale_factor;
+    let top = block.top * scale_factor;
+    let width = block.width * scale_factor;
+    let height = block.height * scale_factor;
+    let font_size = block.font_size * scale_factor;
+    let line_height = block.line_height * scale_factor;
+    let mut buffer = Buffer::new(&mut *font_system, Metrics::new(font_size, line_height));
+    buffer.set_size(Some(width.max(1.0)), Some(height.max(1.0)));
+    buffer.set_monospace_width(Some(font_size * TERMINAL_CELL_WIDTH_FACTOR));
+    let family = if font_family.trim().is_empty() {
+        MAPLE_MONO_FAMILY
+    } else {
+        font_family
+    };
+    let default_attrs = Attrs::new().family(Family::Name(family));
+    if block.spans.is_empty() {
+        buffer.set_text(&block.text, &default_attrs, Shaping::Advanced, None);
+    } else {
+        buffer.set_rich_text(
+            block.spans.iter().map(|span| {
+                let attrs = default_attrs
+                    .clone()
+                    .color(Color::rgba(
+                        span.color[0],
+                        span.color[1],
+                        span.color[2],
+                        span.color[3],
+                    ))
+                    .weight(if span.bold {
+                        Weight::BOLD
+                    } else {
+                        Weight::NORMAL
+                    })
+                    .style(if span.italic {
+                        Style::Italic
+                    } else {
+                        Style::Normal
+                    });
+                (span.text.as_str(), attrs)
+            }),
+            &default_attrs,
+            Shaping::Advanced,
+            None,
+        );
+    }
+    if let Some(mut prior) = prior
+        && buffer.lines.len() > 1
+    {
+        for next_line in &mut buffer.lines {
+            if let Some(previous) = prior.lines.iter_mut().find(|line| {
+                line.layout_opt().is_some()
+                    && line.text() == next_line.text()
+                    && line.attrs_list() == next_line.attrs_list()
+                    && line.ending() == next_line.ending()
+                    && line.align() == next_line.align()
+            }) {
+                std::mem::swap(next_line, previous);
             }
-            buffer.shape_until_scroll(&mut *font_system, false);
-            PreparedBlock {
-                buffer,
-                left,
-                top,
-                bounds: TextBounds {
-                    left: left as i32,
-                    top: top as i32,
-                    right: (left + width) as i32,
-                    bottom: (top + height) as i32,
-                },
-                color: Color::rgba(
-                    block.color[0],
-                    block.color[1],
-                    block.color[2],
-                    block.color[3],
-                ),
-            }
-        })
-        .collect()
+        }
+    }
+    buffer.shape_until_scroll(&mut *font_system, false);
+    PreparedBlock {
+        buffer,
+        left,
+        top,
+        bounds: TextBounds {
+            left: left as i32,
+            top: top as i32,
+            right: (left + width) as i32,
+            bottom: (top + height) as i32,
+        },
+        color: Color::rgba(
+            block.color[0],
+            block.color[1],
+            block.color[2],
+            block.color[3],
+        ),
+    }
 }
 
 fn update_prepared_text_blocks(
@@ -721,27 +737,78 @@ fn update_prepared_text_blocks(
     previous_blocks: &mut Option<Vec<TextBlock>>,
     prepared_blocks: &mut Vec<PreparedBlock>,
     next_blocks: Vec<TextBlock>,
+    reuse_moved: bool,
 ) {
     if previous_blocks.as_ref() == Some(&next_blocks) {
         return;
     }
 
-    let mut previous_specs = previous_blocks.take().unwrap_or_default().into_iter();
-    let mut previous_prepared = std::mem::take(prepared_blocks).into_iter();
+    let mut previous: Vec<_> = previous_blocks
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .zip(std::mem::take(prepared_blocks))
+        .map(Some)
+        .collect();
     let mut next_prepared = Vec::with_capacity(next_blocks.len());
-    for next in &next_blocks {
-        match (previous_specs.next(), previous_prepared.next()) {
-            (Some(previous), Some(prepared)) if previous == *next => {
-                next_prepared.push(prepared);
+    let scale = normalize_scale_factor(scale_factor) as f32;
+    for (index, next) in next_blocks.iter().enumerate() {
+        let same_position = previous
+            .get(index)
+            .and_then(Option::as_ref)
+            .is_some_and(|(old, _)| old == next);
+        let prior = if same_position {
+            Some(index)
+        } else if reuse_moved {
+            // Scrolling moves already shaped rows within the visible overlay.
+            previous.iter().position(|entry| {
+                entry.as_ref().is_some_and(|(old, _)| {
+                    old.width == next.width
+                        && old.height == next.height
+                        && old.font_size == next.font_size
+                        && old.line_height == next.line_height
+                        && old.text == next.text
+                        && old.spans == next.spans
+                })
+            })
+        } else {
+            None
+        };
+        if let Some((_, mut prepared)) = prior.and_then(|index| previous[index].take()) {
+            if !same_position {
+                prepared.left = next.left * scale;
+                prepared.top = next.top * scale;
+                prepared.color =
+                    Color::rgba(next.color[0], next.color[1], next.color[2], next.color[3]);
+                prepared.bounds = TextBounds {
+                    left: prepared.left as i32,
+                    top: prepared.top as i32,
+                    right: (prepared.left + next.width * scale) as i32,
+                    bottom: (prepared.top + next.height * scale) as i32,
+                };
             }
-            _ => {
-                next_prepared.extend(prepare_text_blocks(
-                    font_system,
-                    font_family,
-                    std::slice::from_ref(next),
-                    scale_factor,
-                ));
-            }
+            next_prepared.push(prepared);
+        } else {
+            // Terminal scrolling keeps most visible lines intact. Reuse their
+            // cached layouts when the viewport and shaping metrics match.
+            let prior = previous
+                .get_mut(index)
+                .and_then(Option::take)
+                .filter(|(old, _)| {
+                    !reuse_moved
+                        && old.width == next.width
+                        && old.height == next.height
+                        && old.font_size == next.font_size
+                        && old.line_height == next.line_height
+                })
+                .map(|(_, prepared)| prepared.buffer);
+            next_prepared.push(prepare_text_block(
+                font_system,
+                font_family,
+                next,
+                scale_factor,
+                prior,
+            ));
         }
     }
     *prepared_blocks = next_prepared;
@@ -860,6 +927,38 @@ fn rgba_to_gpu([red, green, blue, alpha]: [u8; 4]) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_text_keeps_new_line_order_and_position() {
+        let mut fonts = FontSystem::new();
+        let spec = TextBlock {
+            text: "alpha\nbeta\ngamma".into(),
+            spans: Vec::new(),
+            left: 12.0,
+            top: 24.0,
+            width: 250.0,
+            height: 100.0,
+            color: [255; 4],
+            font_size: 14.0,
+            line_height: 18.0,
+        };
+        let old = prepare_text_block(&mut fonts, "monospace", &spec, 1.0, None);
+        let next = TextBlock {
+            text: "beta\ngamma\ndelta".into(),
+            ..spec
+        };
+        let reused = prepare_text_block(&mut fonts, "monospace", &next, 1.0, Some(old.buffer));
+        let cold = prepare_text_block(&mut fonts, "monospace", &next, 1.0, None);
+        let positioned = |block: &PreparedBlock| {
+            block
+                .buffer
+                .layout_runs()
+                .map(|run| (run.text.to_owned(), run.line_y, run.line_w))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(positioned(&reused), positioned(&cold));
+        assert_eq!(positioned(&reused).len(), 3);
+    }
 
     #[test]
     fn renderer_defaults_have_a_window_title_and_gpu_backend() {

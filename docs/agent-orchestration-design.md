@@ -182,7 +182,7 @@ Codex 原生子线程通过 provider 事件进入 run 的子树与使用量投�
 - `staged` 比较 HEAD 与 index，`unstaged` 比较 index 与工作目录，`base` 比较 Execution 固定的 `base_oid` 与冻结工作目录。未跟踪路径单列，采集其内容需要显式选择。Gitlink 记录子模块提交变化，子模块内部工作目录与忽略文件留在采集范围外。
 - daemon 通过持久操作意图互斥调度和冻结。受控 Git argv 使用独立 index 和对象目录，复采校验 HEAD、index tree、working tree 及未跟踪清单。事务发布快照、原始路径、patch、摘要和状态；中断后回收采集 scratch 并保留失败原因。从数据库读取的 patch 始终指向固定快照。
 - 独立 Reviewer 使用 SHA-256 校验的 SQLite Git pack。合成提交的父提交持有基准 tree，子提交持有冻结 tree。正式 Runner 将该提交展开到私有 Git checkout，以只读挂载和 deny 审批运行。常规分支、共享 Git 对象目录及 refs 保持原样。
-- 人工决定绑定 Snapshot、Execution、Review revision 和 Execution revision。daemon 另采一份验证快照并比较指纹。后续采集观察到变化后，先前批准进入 `stale`。要求修改通过显式重试建立新的 Execution。代码审查决定保留作审计，Git 合并和推送沿用用户的交互 Git 流程。
+- 人工决定绑定 Snapshot、Execution、Review revision 和 Execution revision。daemon 另采一份验证快照，提交时复核 Project、Worktree、base OID、比较方式及内容指纹。历史批准仅证明绑定快照；以当前内容触发动作时，使用同一新鲜采集与原子条件写入边界。后续采集观察到变化后，先前批准进入 `stale`。要求修改通过显式重试建立新的 Execution。代码审查决定保留作审计，Git 合并和推送沿用用户的交互 Git 流程。
 - 每个快照绑定最多 256 个变化条目，单文件 patch 96 KiB，总 patch 2 MiB。工件上限单份 16 MiB，合计 128 MiB，快照采集可降级为仅供预览。无审查、评论及决策证据引用的内容 30 天后回收，保留快照元数据。Windows 和 macOS 后台部署沿用平台路线图。
 
 ## 7. 持久化、异常恢复与服务运行

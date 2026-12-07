@@ -1,0 +1,354 @@
+"""Physical X11 GPU benchmark for the isolated Runtime smoke repository."""
+
+from contextlib import ExitStack, contextmanager
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import sqlite3
+import shlex
+import subprocess
+import time
+
+
+def percentile(samples, quantile):
+    return sorted(samples)[max(0, math.ceil(len(samples) * quantile) - 1)]
+
+
+def counters(pid):
+    status = Path(f"/proc/{pid}/status").read_text()
+    resident = int(re.search(r"^VmRSS:\s+(\d+)", status, re.M)[1])
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    cpu = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    engines = {}
+    for descriptor in Path(f"/proc/{pid}/fdinfo").iterdir():
+        try:
+            data = descriptor.read_text()
+        except FileNotFoundError:
+            continue
+        client = re.search(r"^drm-client-id:\s+(\d+)", data, re.M)
+        if client:
+            for engine, nanos in re.findall(r"^drm-engine-(\S+):\s+(\d+) ns", data, re.M):
+                engines[(client[1], engine)] = int(nanos)
+    return resident, cpu, engines
+
+
+def key(env, *arguments):
+    return subprocess.check_output(
+        ["xdotool", *map(str, arguments)], env=env, text=True, stderr=subprocess.PIPE,
+    ).strip()
+
+
+def rpc(root, method, params):
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(3)
+        client.connect(str(root / "data" / "daemon.sock"))
+        with client.makefile("rwb") as stream:
+            def exchange(name, arguments):
+                frame = {"jsonrpc": "2.0", "id": name, "method": name, "params": arguments}
+                stream.write(json.dumps(frame).encode() + b"\n")
+                stream.flush()
+                return json.loads(stream.readline())["result"]
+
+            hello = exchange("service.hello", {"protocol": {"major": 1},
+                                               "client": {"namespace": "gpu-fixture"}})
+            assert hello["protocol"]["major"] == 1
+            return exchange(method, params)
+
+
+def until(callback, seconds=8):
+    limit = time.monotonic() + seconds
+    while time.monotonic() < limit:
+        try:
+            result = callback()
+            if result:
+                return result
+        except subprocess.CalledProcessError:
+            pass
+        time.sleep(0.08)
+    raise TimeoutError("physical GPU fixture timed out")
+
+
+@contextmanager
+def virtual_display(root):
+    display = root / "virtual-display"
+    display.mkdir(mode=0o700)
+    home, runtime = display / "home", display / "runtime"
+    for path in (home, runtime):
+        path.mkdir(mode=0o700)
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "XDG_RUNTIME_DIR": str(runtime),
+           "GSETTINGS_BACKEND": "memory", "LC_ALL": "C.UTF-8", "GNOME_SHELL_SESSION_MODE": "gnome"}
+    logfile = display / "mutter.log"
+    try:
+        with logfile.open("w") as output, subprocess.Popen([
+            "dbus-run-session", "--", "gnome-shell", "--headless", "--wayland", "--sm-disable", "--no-x11",
+            "--virtual-monitor", "1680x1050@60", "--wayland-display", "wmcterm-virtual",
+        ], env=env, stdout=output, stderr=output) as compositor:
+            try:
+                def ready():
+                    log = logfile.read_text()
+                    if compositor.poll() is not None:
+                        raise RuntimeError(log[:4000])
+                    return ((runtime / "wmcterm-virtual").is_socket()
+                            and "Created gbm renderer for '/dev/dri/renderD" in log)
+                until(ready, 12)
+                number = next(n for n in range(201 + secrets.randbelow(400), 900)
+                              if not Path(f"/tmp/.X11-unix/X{n}").exists())
+                auth = display / "xauthority"
+                auth.touch(mode=0o600)
+                x11 = dict(env, DISPLAY=f":{number}", XAUTHORITY=str(auth))
+                subprocess.run(["xauth", "-f", auth, "add", x11["DISPLAY"], "MIT-MAGIC-COOKIE-1",
+                                secrets.token_hex(16)], env=env, check=True, stdout=subprocess.DEVNULL)
+                with subprocess.Popen([
+                    "Xwayland", x11["DISPLAY"], "-nolisten", "tcp", "-auth", str(auth), "-noreset",
+                ], env=dict(x11, WAYLAND_DISPLAY="wmcterm-virtual"), stdout=output, stderr=output) as server:
+                    try:
+                        until(lambda: key(x11, "getdisplaygeometry"), 12)
+                        yield x11
+                    finally:
+                        if server.poll() is None:
+                            server.terminate()
+                            server.wait(timeout=5)
+            finally:
+                if compositor.poll() is None:
+                    compositor.terminate()
+                    compositor.wait(timeout=5)
+    except Exception:
+        print(logfile.read_text()[-2500:])
+        raise
+
+
+@contextmanager
+def window(binary, root, base_env, label, position):
+    folder = root / label
+    folder.mkdir()
+    env = dict(base_env, WGPU_BACKEND="vulkan",
+               WMCTERM_UI_LANGUAGE="en", WMCTERM_FRAME_METRICS="1", SHELL="/bin/bash")
+    for variable in ("XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+        path = folder / variable
+        path.mkdir(mode=0o700)
+        env[variable] = str(path)
+    output = folder / "frames.log"
+    with output.open("w") as log, subprocess.Popen(
+        [binary, "gui"], env=env, cwd=root, stdout=log, stderr=log
+    ) as proc:
+        try:
+            def created():
+                if proc.poll() is not None:
+                    raise RuntimeError(output.read_text()[:4000])
+                return key(env, "search", "--onlyvisible", "--pid", proc.pid).splitlines()
+
+            xid = until(created, 15)[-1]
+            key(env, "windowmove", xid, *position)
+            key(env, "windowsize", xid, 900, 620)
+            def focus():
+                key(env, "windowraise", xid)
+                key(env, "windowfocus", "--sync", xid)
+            focus()
+            adapter = until(lambda: next((line for line in output.read_text().splitlines()
+                                         if line.startswith("wmcterm_adapter ")), None))
+            assert "device_type: IntegratedGpu" in adapter or "device_type: DiscreteGpu" in adapter, adapter
+            assert "backend: Vulkan" in adapter, adapter
+            yield proc.pid, output, env, xid, focus, adapter
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
+def choose(gui, label):
+    env = gui[2]
+    key(env, "type", "--clearmodifiers", label)
+    key(env, "key", "Return")
+    time.sleep(0.35)
+
+
+def task_view(gui, title):
+    gui[4]()
+    key(gui[2], "mousemove", "--window", gui[3], "450", "20")
+    key(gui[2], "click", "1")
+    time.sleep(0.3)
+    for label in ("orchestration.tasks", "repo", title):
+        choose(gui, label)
+
+
+def file_view(gui, shot, file):
+    task_view(gui, "Runtime fixture")
+    for label in ("Diff snapshots", shot[:8], file):
+        choose(gui, label)
+
+
+def verify_view(gui, *labels):
+    def observed():
+        views = [line for line in gui[1].read_text().splitlines() if line.startswith("wmcterm_view ")]
+        return views and all(label in views[-1] for label in labels)
+
+    try:
+        until(observed, 5)
+    except TimeoutError as error:
+        views = [line for line in gui[1].read_text().splitlines() if line.startswith("wmcterm_view ")]
+        raise AssertionError(f"expected {labels!r}, got {views[-5:]!r}") from error
+
+
+def command(gui, value):
+    gui[4]()
+    key(gui[2], "type", "--clearmodifiers", value)
+    key(gui[2], "key", "Return")
+
+
+def measure(name, primary, windows, stimulus, seconds=5):
+    before = {gui[0]: counters(gui[0]) for gui in windows}
+    peak = sum(record[0] for record in before.values())
+    first = time.time_ns() // 1000
+    started = time.monotonic()
+    actions = 0
+    while time.monotonic() - started < seconds:
+        stimulus(actions)
+        actions += 1
+        current = sum(counters(gui[0])[0] for gui in windows)
+        peak = max(peak, current)
+        time.sleep(0.04)
+    elapsed = time.monotonic() - started
+    last = time.time_ns() // 1000
+    after = {gui[0]: counters(gui[0]) for gui in windows}
+    gpu = 0
+    gpu_clients = 0
+    for pid, (_, _, engines) in after.items():
+        for key_id, value in engines.items():
+            if key_id in before[pid][2]:
+                gpu += max(0, value - before[pid][2][key_id])
+                gpu_clients += 1
+    cpu = sum(record[1] - before[pid][1] for pid, record in after.items())
+    samples = []
+    render = []
+    for row in primary[1].read_text().splitlines():
+        if row.startswith("wmcterm_frame "):
+            parts = row.split()
+            if len(parts) == 4 and first <= int(parts[1]) <= last:
+                samples.append(float(parts[2]) / 1000)
+                render.append(float(parts[3]) / 1000)
+    assert len(samples) >= (8 if name == "idle_terminal" else 12), (name, len(samples), primary[1].read_text()[-1000:])
+    record = {"scenario": name, "seconds": round(elapsed, 3), "frames": len(samples),
+              "p50_ms": percentile(samples, 0.5), "p95_ms": percentile(samples, 0.95),
+              "p99_ms": percentile(samples, 0.99), "paint_p95_ms": percentile(render, 0.95), "cpu_one_core_pct": round(cpu * 100 / elapsed, 1),
+              "gpu_engine_pct": round(gpu / elapsed / 1e7, 2) if gpu_clients else None,
+              "peak_rss_mib": round(peak / 1024, 1), "windows": len(windows), "driver_actions": actions}
+    print(json.dumps(record), flush=True)
+    return record
+
+
+def exercise(args, root, env, cli, project, shot, review, server):
+    with virtual_display(root) as desktop:
+        exercise_desktop(args, root, dict(env, DISPLAY=desktop["DISPLAY"], XAUTHORITY=desktop["XAUTHORITY"]),
+                         cli, project, shot, review, server, desktop)
+
+
+def exercise_desktop(args, root, env, cli, project, shot, review, server, desktop):
+    results = []
+    output = root / "terminal-load.py"
+    output.write_text("""import time
+start = time.monotonic()
+for index in range(21600):
+    print(f'{index:06d} ' + 'physical terminal synthetic output ' * 4, flush=True)
+    time.sleep(max(0, start + (index + 1) / 180 - time.monotonic()))
+""")
+    status = root / "keyboard-receipt"
+    tree = cli("worktree", "create", project["id"], cli("project", "get", project["id"])["revision"])["worktree_id"]
+    live = cli("task", "create", project["id"], tree, "GPU transcript", "graphics transcript fixture")
+    definition = {"key": "graphics-fixture", "name": "Graphics fixture", "definition":
+                  {"provider": "codex", "model": "default", "role": "fixture", "instructions": "",
+                   "sandbox": "workspace", "approval": "deny", "max_turns": 1, "wall_seconds": 75,
+                   "approval_seconds": 5}}
+    profile = root / "graphics-agent.json"
+    profile.write_text(json.dumps(definition))
+    agent = cli("agent-definition", "publish", project["id"], 0, profile)
+    with ExitStack() as stack:
+        primary_guard = stack.enter_context(ExitStack())
+        main = primary_guard.enter_context(window(args.cli, root, env, "primary", (40, 55)))
+        results.append(measure("idle_terminal", main, [main],
+                               lambda index: key(main[2], "key", "space" if index % 2 == 0 else "BackSpace")))
+        key(main[2], "key", "ctrl+u")
+        command(main, f"/usr/bin/python3 -u {shlex.quote(str(output))} &")
+        results.append(measure("continuous_terminal", main, [main], lambda _: None))
+        # Use a second instance for unloaded Diff comparisons.
+        diff = stack.enter_context(window(args.cli, root, env, "diff", (470, 105)))
+        file_view(diff, shot["id"], "zz-bulk-00.txt")
+        verify_view(diff, "File diff", "unified")
+        scroll = lambda gui, index: key(gui[2], "key", "Down" if index % 24 < 12 else "Up")
+        results.append(measure("large_unified", diff, [diff], lambda i: scroll(diff, i)))
+        choose(diff, "Side-by-side diff")
+        verify_view(diff, "File diff", "side-by-side")
+        results.append(measure("large_side_by_side", diff, [diff], lambda i: scroll(diff, i)))
+        # This window keeps its terminal actor while the Diff panel covers it.
+        file_view(main, shot["id"], "zz-bulk-01.txt")
+        verify_view(main, "File diff", "unified")
+        results.append(measure("terminal_and_diff", main, [main], lambda i: scroll(main, i)))
+        main[4]()
+        key(main[2], "key", "Escape")
+        time.sleep(0.35)
+        key(main[2], "key", "ctrl+u")
+        main[4]()
+        key(main[2], "type", "--clearmodifiers", f"echo input-ok > {shlex.quote(str(status))}")
+        started = time.monotonic()
+        key(main[2], "key", "Return")
+        until(status.exists, 3)
+        input_ms = (time.monotonic() - started) * 1000
+        assert status.read_text() == "input-ok\n"
+        primary_guard.close()
+        task_gui = stack.enter_context(window(args.cli, root, env, "task-view", (40, 55)))
+        task_view(task_gui, "Runtime fixture")
+        verify_view(task_gui, "Task and execution")
+        # Measure background output and the actual Run panel on live SSE.
+        stream = cli("task", "enqueue", live["id"], live["revision"], agent["id"])
+        nodes = cli("execution", "get", stream["execution_id"])["nodes"]
+        run = until(lambda: cli("run", "list", nodes[0]["id"])["items"])[0]
+        transcript = stack.enter_context(window(args.cli, root, env, "transcript", (118, 180)))
+        task_view(transcript, live["title"])
+        choose(transcript, f"Run {run['generation']}")
+        verify_view(transcript, "Run and transcript")
+        until(lambda: any("synthetic-render-load" in str(row) for row in
+                          cli("run", "transcript", run["id"])["items"]), 12)
+        results.append(measure("live_transcript", transcript, [transcript], lambda i: scroll(transcript, i)))
+        reviewer = stack.enter_context(window(args.cli, root, env, "review", (690, 235)))
+        task_view(reviewer, "Runtime fixture")
+        choose(reviewer, "Review history")
+        choose(reviewer, review["id"][:8])
+        verify_view(task_gui, "Task and execution")
+        verify_view(reviewer, "Snapshot review")
+        diff[4]()
+        results.append(measure("four_views_and_output", diff, [task_gui, diff, transcript, reviewer], lambda i: scroll(diff, i)))
+        # A persistent pane can be paged and a new file selected with the same window.
+        def navigate(index):
+            if index % 24 == 0:
+                for label in ("Next patch page", "Changed files", "zz-bulk-01.txt" if index % 48 == 0 else "zz-bulk-00.txt"):
+                    choose(diff, label)
+            else:
+                scroll(diff, index)
+        results.append(measure("page_scroll_switch", diff, [task_gui, diff, transcript, reviewer], navigate, 6))
+        assert re.search(r"wmcterm_view File diff \| (?:unified|side-by-side) \| [1-9]", diff[1].read_text())
+        until(lambda: getattr(server, "graphics_deltas", 0) == 1500, 65)
+        final_run = until(lambda: (row if (row := cli("run", "get", run["id"]))["state"] == "completed" else None))
+        with sqlite3.connect(f"file:{root / 'data' / 'state.db'}?mode=ro", uri=True) as db:
+            persisted = db.execute("SELECT count(*) FROM events WHERE object_id=? AND kind='run.output'",
+                                   (run["id"],)).fetchone()[0]
+        assert final_run["state"] == "completed" and persisted >= 300
+        initial = cli("run", "transcript", run["id"])["items"]
+        latest = rpc(root, "run.transcript", {"run_id": run["id"], "after_seq": 0, "tail": True})["items"]
+        assert len(latest) == 25 and initial[-1]["seq"] < latest[0]["seq"]
+        assert [row["seq"] for row in latest] == sorted(row["seq"] for row in latest)
+        adapter = diff[5]
+    budget = results[0]["p95_ms"] * 1.20
+    combined = next(record for record in results if record["scenario"] == "terminal_and_diff")
+    document = {"adapter": adapter, "display": "GNOME Mutter 42 headless virtual monitor, Xwayland", "refresh_and_display": subprocess.check_output(["xrandr", "--current"], env=desktop, text=True),
+                "window_px": [900, 620], "terminal_lines_per_second": 180, "terminal_line_bytes": 148,
+                "transcript_deltas_per_second": 30, "transcript_deltas": server.graphics_deltas, "persisted_transcript_events": persisted,
+                "diff_files": 41, "large_files_lines_each": 3200, "input_receipt_ms": round(input_ms, 1),
+                "budget_p95_ms": round(budget, 3), "p95_budget_pass": combined["p95_ms"] <= budget,
+                "scenarios": results}
+    Path(args.gpu_report).write_text(json.dumps(document, indent=2) + "\n")
+    print("Physical GPU evidence:", args.gpu_report, "p95 budget:", document["p95_budget_pass"], flush=True)
+    if not document["p95_budget_pass"]:
+        raise RuntimeError("combined p95 exceeds the original +20% idle terminal budget")

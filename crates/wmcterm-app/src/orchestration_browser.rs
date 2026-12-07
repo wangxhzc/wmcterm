@@ -19,6 +19,7 @@ pub(crate) enum View {
         id: String,
         task: String,
         after_seq: i64,
+        follow: bool,
     },
     Snapshots {
         execution: String,
@@ -393,6 +394,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                                 id: text(run, "id"),
                                 task: id.clone(),
                                 after_seq: 0,
+                                follow: true,
                             },
                         ));
                     }
@@ -976,6 +978,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
             id,
             task,
             after_seq,
+            follow,
         } => {
             let run = rpc("run.get", json!({"run_id":id}))?;
             let session = text(&run, "session_id");
@@ -1162,23 +1165,38 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     ));
                 }
             }
-            if *after_seq != 0 {
+            rows.push(show(
+                if *follow {
+                    t("Transcript history", "历史记录")
+                } else {
+                    t("Latest transcript", "最新记录")
+                },
+                View::Run {
+                    id: id.clone(),
+                    task: task.clone(),
+                    after_seq: 0,
+                    follow: !follow,
+                },
+            ));
+            if !follow && *after_seq != 0 {
                 rows.push(show(
                     t("First transcript page", "记录首页"),
                     View::Run {
                         id: id.clone(),
                         task: task.clone(),
                         after_seq: 0,
+                        follow: false,
                     },
                 ));
             }
             let transcript = rpc(
                 "run.transcript",
-                json!({"run_id":id,"after_seq":after_seq,"limit":25}),
+                json!({"run_id":id,"after_seq":after_seq,"limit":25,"tail":follow}),
             )?;
-            if transcript["items"]
-                .as_array()
-                .is_some_and(|list| list.len() == 25)
+            if !follow
+                && transcript["items"]
+                    .as_array()
+                    .is_some_and(|list| list.len() == 25)
             {
                 rows.push(show(
                     t("Next transcript page", "下一页记录"),
@@ -1186,6 +1204,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                         id: id.clone(),
                         task: task.clone(),
                         after_seq: number(&transcript, "after_seq"),
+                        follow: false,
                     },
                 ));
             }

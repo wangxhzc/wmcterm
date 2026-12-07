@@ -185,7 +185,15 @@ def main():
                             return result if result["state"] != "pending" else None
                         return wait_for(conclude)
 
-                    first_review = review(newer)
+                    initial_review = review(newer)
+                    # External edit happens before any explicit refresh. The decision's own
+                    # capture must fail closed even with the original valid revisions.
+                    (work / "both.txt").write_text("edit before decision\n")
+                    denied = review_decide(initial_review, "approved")
+                    assert denied["state"] == "failed" and denied["reason_code"] == "diff_content_changed", denied
+                    assert cli("review", "get", initial_review["id"])["state"] == "stale"
+                    assert cli("task", "get", task["id"])["state"] == "awaiting_review"
+                    first_review = review(snapshot("base", True))
                     assert review_decide(first_review, "changes_requested")["state"] == "applied"
                     rejected = cli("task", "get", task["id"])
                     (work / "both.txt").write_text("requested change\n")

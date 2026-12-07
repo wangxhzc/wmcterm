@@ -831,3 +831,15 @@ retry the task to create a new Execution and freeze a new snapshot. Existing
 reviews, runs and comments remain available from their historical Execution.
 Codex dispatch uses the existing Linux production opt-in and safety gate.
 See the [P3 acceptance record](docs/agent-orchestration-tasks.md#p3-diff-与代码审查).
+
+For Linux Reviewer timeout verification, run
+`scripts/orchestration-runtime-smoke.py --review-timeout` with the Release
+daemon, pinned Codex executable and delegated isolated user-unit arguments
+described in the acceptance record. This runs against a local SSE fixture.
+
+The physical GPU acceptance uses `--gpu-report /tmp/wmcterm-p3-gpu.json`.
+It starts a headless Mutter virtual monitor and a private Xwayland server.
+The Release app must select a physical Vulkan adapter. The report includes
+frame percentiles, resource counters and the original +20% p95 check.
+The Run panel follows the latest 25 transcript entries and provides a separate
+history view. See the [P3 acceptance record](docs/agent-orchestration-tasks.md#p3-diff-与代码审查).

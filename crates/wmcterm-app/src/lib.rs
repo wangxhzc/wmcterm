@@ -1165,6 +1165,7 @@ struct WmctermApplication {
     scene_dirty: bool,
     last_scene_rebuild: Option<std::time::Instant>,
     frame_work_estimate: std::time::Duration,
+    frame_metrics: bool,
     pending_scene_build_duration: std::time::Duration,
     cursor_blink_visible: bool,
     cursor_blink_last_toggle: std::time::Instant,
@@ -1406,6 +1407,8 @@ impl WmctermApplication {
             scene_dirty: true,
             last_scene_rebuild: None,
             frame_work_estimate: std::time::Duration::ZERO,
+            frame_metrics: std::env::var_os("WMCTERM_FRAME_METRICS").as_deref()
+                == Some("1".as_ref()),
             pending_scene_build_duration: std::time::Duration::ZERO,
             cursor_blink_visible: true,
             cursor_blink_last_toggle: std::time::Instant::now(),
@@ -8378,6 +8381,17 @@ impl WmctermApplication {
         let observed = self
             .pending_scene_build_duration
             .saturating_add(render_duration);
+        if self.frame_metrics {
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            eprintln!(
+                "wmcterm_frame {} {} {}",
+                timestamp.as_micros(),
+                observed.as_micros(),
+                render_duration.as_micros()
+            );
+        }
         self.pending_scene_build_duration = std::time::Duration::ZERO;
         self.frame_work_estimate = smooth_frame_work(self.frame_work_estimate, observed);
     }
@@ -9084,6 +9098,7 @@ impl WmctermApplication {
                             .selection
                             .filter(|item| item.pane == pane_id && item.terminal == id)
                             .map(|selection| ordered_cells(selection.start, selection.end));
+                        let mut spans = Vec::new();
                         for (row, cells) in runtime.snapshot.cells.iter().enumerate() {
                             for (col, cell) in cells.iter().enumerate() {
                                 let selected = terminal_selection.is_some_and(|selection| {
@@ -9103,7 +9118,20 @@ impl WmctermApplication {
                                         cell.foreground.b,
                                         255,
                                     ]);
-                                if needs_grid_positioned_glyph(cell.text.as_str()) {
+                                let wide = needs_grid_positioned_glyph(cell.text.as_str());
+                                let text = if wide || cell.text.is_empty() {
+                                    " "
+                                } else {
+                                    cell.text.as_str()
+                                };
+                                push_terminal_span(
+                                    &mut spans,
+                                    text,
+                                    foreground,
+                                    cell.bold,
+                                    cell.italic,
+                                );
+                                if wide {
                                     let (wide_left_offset, wide_top_offset) =
                                         wide_glyph_optical_offset(
                                             cell.text.as_str(),
@@ -9177,6 +9205,9 @@ impl WmctermApplication {
                                         });
                                     }
                                 }
+                            }
+                            if row + 1 < runtime.snapshot.cells.len() {
+                                push_terminal_span(&mut spans, "\n", theme_text, false, false);
                             }
                         }
                         if self.search_visible && !self.search_editor.text().is_empty() {
@@ -9313,35 +9344,6 @@ impl WmctermApplication {
                                     [theme_subtext[0], theme_subtext[1], theme_subtext[2], 150]
                                 },
                             });
-                        }
-                        let mut spans = Vec::new();
-                        for (row_index, row) in runtime.snapshot.cells.iter().enumerate() {
-                            for (col, cell) in row.iter().enumerate() {
-                                let text = if cell.text.is_empty()
-                                    || needs_grid_positioned_glyph(cell.text.as_str())
-                                {
-                                    " "
-                                } else {
-                                    cell.text.as_str()
-                                };
-                                let color = if terminal_selection.is_some_and(|selection| {
-                                    terminal_cell_is_selected(
-                                        col,
-                                        runtime.snapshot.screen_row_origin + row_index,
-                                        selection,
-                                    )
-                                }) {
-                                    contrasting_selection_foreground(terminal_selection_background(
-                                        row, col,
-                                    ))
-                                } else {
-                                    [cell.foreground.r, cell.foreground.g, cell.foreground.b, 255]
-                                };
-                                push_terminal_span(&mut spans, text, color, cell.bold, cell.italic);
-                            }
-                            if row_index + 1 < runtime.snapshot.cells.len() {
-                                push_terminal_span(&mut spans, "\n", theme_text, false, false);
-                            }
                         }
                         (String::new(), spans)
                     })
@@ -11805,9 +11807,18 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 if refresh && (!self.palette_visible || self.orchestration_rows.is_none()) {
                     return;
                 }
+                if self.frame_metrics && result.is_ok() && !refresh {
+                    let title = view.title(Language::English);
+                    if let orchestration_browser::View::Patch { split, offset, .. } = &view {
+                        let layout = if *split { "side-by-side" } else { "unified" };
+                        eprintln!("wmcterm_view {title} | {layout} | {offset}");
+                    } else {
+                        eprintln!("wmcterm_view {title}");
+                    }
+                }
                 self.orchestration_view = Some(view.clone());
                 self.orchestration_refresh =
-                    matches!(view, orchestration_browser::View::Run { after_seq: 0, .. }).then(
+                    matches!(view, orchestration_browser::View::Run { follow: true, .. }).then(
                         || {
                             (
                                 view,
