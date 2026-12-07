@@ -54,6 +54,40 @@ P1 基础准入以 P0-01 和 Git/SQLite 可行性为准。P0-03 的执行隔离�
 | P3-04 | 单 Agent 人工审查门、快照失效、冲突和复审 | P3-02、P3-03 | 新变更使旧通过失效；两个客户端的旧版本决策无法覆盖当前审查；审查通过时确认对应内容，push/merge 留给明确操作 |
 | P3-05 | Diff/审查 E2E 和资源限制 | P3-04 | 大仓库或大文件 fixture 在路线图预算内；超限可见；服务在 checkpoint 或快照引用变更时崩溃可对账 |
 
+### Linux 实施与验收矩阵
+
+基线为 `7148912`，实现与截图提交为 `2993a5e`。使用 Ubuntu、Git 2.34.1、Codex App Server 0.174.0 和发布版原生界面。Codex 测试连接本机 SSE，测试工作目录、SQLite、Socket 及用户服务单元均与实际项目分开。
+
+| ID | 实施范围 | 实测结论 |
+| --- | --- | --- |
+| P3-01 | 受控 Git、三种比较模式、不可变快照、采集意图、容量与保留 | 通过固定版本、暂存与未暂存、重命名、删除、二进制、gitlink、symlink、特殊路径和分块读取。复核普通 index 和分支。并发采集保留完整版本或报冲突，SIGKILL 后恢复失败意图并可重新采集。 |
+| P3-02 | 原生目录浏览、统一及并排 Diff、配置快捷键、hunk、分页、行及文件评论 | Release Xvfb 验证页面、稳定行号、导航和布局切换。Release GUI 提交文件级及新侧行评论，daemon 验证版本编辑、解决及固定锚点。原快照保留历史位置。 |
+| P3-03 | 正式 Scheduler 与 Runner、只读 Reviewer、固定版本 inline review、结构化 Findings | 通过真实 App Server 本机 SSE。分别验证冷启动的独立运行、冻结文件可读、写操作被拒，且无效文件及行号停留在不可信原文。时限沿用 P2 的 Runner，Reviewer 独立超时场景未单列压测。 |
+| P3-04 | 人审决定、旧版本保护、重新验证、请求修改和复审 | Fake E2E 通过并发决定冲突、修改后新批次和复审，以及后续采集使旧批准过时。真实 Reviewer 在 Release GUI 通过人工批准、内容复核和关窗重开。外部工作目录变化由下一次采集观察，批准始终绑定原快照。 |
+| P3-05 | Git 到人审闭环、容量、恢复、客户端与既有终端回归 | 功能闭环通过 Fake 和真实 Codex 本机 SSE 组合验收。覆盖约 14.5 MB 改动文件、257 个额外文件触发容量限制、36 次并发不可变读（最慢 0.030 s）、慢客户端和 SIGKILL。路线图的物理 GPU 帧时间 p95 对照与综合高频输出压测仍待单独测量。 |
+
+#### 实际验证命令和结果
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过；保留工作区已有的未使用依赖 manifest 提示 |
+| `cargo clippy -p wmcterm-daemon --all-targets --features runtime-fixture -- -D warnings` | 通过 |
+| `cargo test --workspace` | 宿主执行通过，492 通过、0 失败、4 忽略。默认执行沙箱下 Claude 的 Unix Socket 用例曾返回 `EPERM`，宿主重跑通过 |
+| `cargo build --release -p wmcterm -p wmcterm-daemon --bin wmcterm --bin wmctermd` | 两个发布版构建通过 |
+| `cargo build -p wmcterm-daemon --features runtime-fixture --example wmctermd-runtime-fixture` | 通过 |
+| `python3 -B scripts/orchestration-p1-smoke.py target/release/wmctermd target/release/wmcterm` | 通过 |
+| `scripts/ui-smoke.sh`、`scripts/runtime-control-smoke.sh`、`scripts/window-state-smoke.sh` | 通过 |
+| `scripts/orchestration-diff-smoke.py --cli target/release/wmcterm --fixture target/debug/examples/wmctermd-runtime-fixture --screenshots docs/screenshots/p3` | Fake 审查、不可变读取、评论、并发决定、复审、保留、容量与采集恢复通过 |
+| `scripts/orchestration-runtime-smoke.py --unit UNIT --cli target/release/wmcterm --daemon target/release/wmctermd --codex CODEX --review-only --review-screenshot docs/screenshots/p3/review.png` | 在委托 cpu、memory、pids 的用户单元和私有网络中通过，使用真实 0.174.0 App Server、正式 daemon/Runner、Release GUI 与本机 SSE |
+| 同一 Runtime smoke 使用 `--gui` | P2 正式 Runner、资源及网络隔离、审批及继续、超时、取消、不确定状态、跨单元恢复和原生 GUI 回归通过 |
+
+运行 P3 Release Codex 验收时提供唯一 `UNIT` 名称及已验证的 Codex 绝对路径，在 `systemd-run --user --slice=-.slice --wait --pipe --collect` 下启用 `Delegate=cpu memory pids`、`KillMode=control-group`、`PrivateUsers=yes`、`PrivateNetwork=yes` 和 `RuntimeMaxSec=95s`。P2 回归使用 175s。
+
+主要源码位于 [Git 冻结](../crates/wmcterm-git/src/diff.rs)、[快照服务](../crates/wmcterm-daemon/src/diff.rs)、[Reviewer](../crates/wmcterm-daemon/src/review.rs)、[Codex 适配](../crates/wmcterm-codex/src/headless.rs)、[原生视图](../crates/wmcterm-app/src/orchestration_browser.rs) 和 [CLI](../src/orchestration_cli.rs)。兼容升级由 [迁移 0004](../crates/wmcterm-daemon/src/0004.sql) 完成，测试从真实 P2 schema 升级并校验旧 migration checksum 和已持久化 Task。截图来自 Release wgpu 原生 GUI 的 Xvfb 软件 GL 会话。[统一 Diff](screenshots/p3/diff.png) · [并排 Diff](screenshots/p3/diff-side-by-side.png) · [真实 Codex 审查](screenshots/p3/review.png)
+
+P3 沿用 P2 的默认关闭及用户显式启用，并采用临时私有 Git pack 代替在用户仓库落审查 ref。受限快照可显示 patch 而缺少 Reviewer 工件。Linux 本机通过协议、工具和产品功能闭环。阶段验收保留表中未测项。本轮未消耗在线模型额度，也未开展 P4。
+
 ## P4 多 Agent 工作流及周期计划
 
 | ID | 任务和交付件 | 依赖 | 验收标准 |
