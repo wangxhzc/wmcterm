@@ -180,3 +180,9 @@ Codex Agent Revision 的 `model` 可为 `default` 或精确的 Provider 模型 I
 `service.hello` 返回 `workflow_artifacts`。 `artifact.list` 接收 `execution_id` 和可选 `node_id`、`page_token`、`limit`，默认 50 条，最多 100 条。分页游标使用 `next_page_token`。条目含 Node ID、别名、Artifact ID、生成时间、生产 Run、媒体类型、字节数和 SHA-256。 `artifact.get` 接收 `execution_id`、`node_id`、`name`，读取校验后的 JSON `value`。查询按 Execution 及该 Execution 所属 Project 校验，源 Run 必须完成且源 Node 成功。
 
 `execution.get` 在工作流响应给出 `reported_tokens`、可选 `soft_token_budget` 和工件投影标记 `verified_artifacts`。Node 继续返回其实际 `worktree_id`。CLI 为 `wmcterm artifact list EXECUTION_UUID [CURSOR]` 和 `wmcterm artifact get EXECUTION_UUID NODE_UUID NAME`。
+
+### 节点暂停和 Integration 投影
+
+`node.pause`、`node.resume` 接受 `execution_id`、`node_id`、`expected_revision` 和幂等键，适用于 `pending` 或 `ready` 节点。活动 Turn 使用现有 Run 控制，待审批节点沿用审批账本和期限。
+
+`execution.get` 返回 `resource_budget`、`reserved_resources` 和每节点的 `paused`。成功的 Integration 结果包含 `candidate.oid`、`tree_oid`、`base_oid` 和 `ref`。阻塞结果提供 `reason_code`，已确认冲突提供路径列表和保留的 checkout。 `service.status.codex_production_parallelism` 给出生产账户并发上限 1 和原因。

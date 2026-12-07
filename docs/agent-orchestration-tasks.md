@@ -243,11 +243,11 @@ Linux 首批实现基于 `a23d6fd`，目录与编译器提交 `b660c8e`，串行
 | 任务 | 实测通过 | 未完成 |
 | --- | --- | --- |
 | P4-01 | TOML 严格校验、确定性拓扑、精确 Agent Revision、受信能力与资源校验、发布、撤销、重启后读取，入队冻结输入、基准和节点配置 | 完整角色模板、受信检查配方目录和所有产物执行器的组合验证 |
-| P4-02 | 正式 Scheduler 并行认领、独立租约、持久 JSON 标量与派发前摘要复核、同图失败时取消兄弟节点并保留租约至结算、累计 Token 软预算、Execution/全局暂停、整批次重试和重启隔离 | 文件、计划、测试、快照及审查工件，选择性重跑，节点独立暂停、聚合 CPU/Memory/PIDs 预算 |
-| P4-03 | Release GUI 选择工作流、入队、查看并行依赖和处理普通操作门，节点显示 Worktree、Artifact SHA-256 和 Run/Transcript 入口 | 完整五角色模板、同一不可变候选的 Tester/Reviewer/Human Gate，以及 GUI 定义管理 |
-| P4-04 | 编译器验证汇合输入类型，分支 Worktree 与 Base OID 冻结，真实 Codex 并行写入各自目录 | 受控提交、固定 OID 的 Git Integration、冲突诊断与协调、汇合重启恢复、最终候选冻结和复审 |
-| P4-05 | UTC interval，计划控制、暂停、错过周期合并、重启与活动批次防重叠、无 Worktree 原子回滚、可控时钟前后跳 | 完整角色工作流与周期计划的组合故障注入 |
-| P4-06 | Release daemon 与固定 Codex 0.174.0 本机 SSE 完成两个串行 Run 和两个同时持有独立租约的并行 Run。实际 SIGKILL 后旧 Run 保持 uncertain。100 条开放 Run 意图在事务测试中两次恢复，产生 100 条审计事件，保留 100 个旧租约且无新认领 | 完整多角色 GUI、汇合和周期事务故障、跨进程混合百条意图、工件完整故障矩阵及物理 GPU 混合压测 |
+| P4-02 | 正式 Runtime 的并行认领、节点暂停、独立写租约、CPU/Memory/PIDs 聚合预留、Token 软预算、JSON 和 Git 提交工件 | 选择性重跑、文件与候选 Snapshot 工件传递 |
+| P4-03 | Release 原生依赖视图、资源及节点控制、显示候选和冲突状态。普通操作门记录已复核的候选 OID | 五角色内置模板、真实 Tester、与 P3 Reviewer 和人工门共享同一 Snapshot |
+| P4-04 | 两路真实写入的固定 OID 汇合、分支内容及 ref 检查、冲突保留、候选 ref 变更拒绝审批、发布后 SIGKILL 持久化边界 | 冲突人工续作、其余 Git 失败边界、最终 P3 Snapshot 与复审闭环 |
+| P4-05 | UTC interval、计划控制、暂停、时钟前后跳、错过周期合并、重启与活动批次防重叠、无 Worktree 原子回滚 | 完整五角色周期组合及调度事务故障注入 |
+| P4-06 | Fake 与真实本机 Codex SSE 在正式 Runtime 验证并行、提交、汇合、冲突和旧 Run 隔离。跨进程真实 Git 发布故障与独立 100 条开放意图测试均有证据 | 完整五角色产品闭环、混合百条跨进程故障、生产并行准入和高频节点迁移压力专项 |
 
 验证使用两个 Release 构建和私有临时 Git 仓库。真实 Workflow 验收单元使用普通用户、cgroup 委托及私有网络，本机运行 `orchestration-workflow-smoke.py --unit UNIT --daemon target/release/wmctermd --cli target/release/wmcterm --codex /usr/local/node/bin/codex`。故障注入单元 `wmcterm-verify-p4-crash-1796642005.service` 退出 0。Fake 与原生 GUI 使用 `xvfb-run -a -s '-screen 0 1280x800x24' python3 -B scripts/orchestration-workflow-smoke.py --daemon target/release/wmctermd --cli target/release/wmcterm --fixture target/debug/examples/wmctermd-runtime-fixture --screenshots SCREENSHOTS`。[依赖截图](screenshots/p4/dag.png) · [操作门截图](screenshots/p4/gate.png)
 
@@ -264,6 +264,15 @@ Linux 首批实现基于 `a23d6fd`，目录与编译器提交 `b660c8e`，串行
 - `orchestration-p1-smoke.py target/release/wmctermd target/release/wmcterm --p2-catalog`、Xvfb 下 `orchestration-diff-smoke.py --cli target/release/wmcterm --fixture target/debug/examples/wmctermd-runtime-fixture --screenshots DIR`、`ui-smoke.sh`、`runtime-control-smoke.sh` 和 `window-state-smoke.sh` 通过。完整 P2 本机 SSE Runtime 回归单元 `wmcterm-verify-p4-p2-regress-1796646994.service` 退出 0。
 - 物理 GPU 回归单元 `wmcterm-verify-p4-gpu-regress-1796647125.service` 退出 0。Intel UHD 730 Vulkan 配对采样的持续终端 p95 为 2.827 ms、终端与大 Diff p95 为 3.378 ms，比同轮持续终端高 19.491%。20% 配对门槛为 3.3924 ms，固定 P2 基线为 7.421 ms。输入回执 15.5 ms，1,500 条 Transcript 全部持久化。[P3 路径的物理 GPU 回归原始数据](benchmarks/p4-physical-gpu-regression.json)。复验使用本节 Release 命令的 `orchestration-runtime-smoke.py` 版本，追加 `--gpu-report FILE` 并以独立 Mutter/Xwayland 会话运行。此轮覆盖原有终端、Diff、Transcript 和 Reviewer，P4 专用 DAG 与多 Agent 高频输出同场压力仍待验收。
 - 生产专用 Codex 账户仍为单 App Server 持有模式，后台派发默认关闭。P4 保持开发中。
+
+### P4 第三批验证
+
+- 源码提交 `a21aa48` 和 `8ecfae0`。新迁移 `0008`；旧迁移 `0001` 至 `0007` 未变。
+- 本机临时单元 `wmcterm-verify-p4-integration-1796652613.service` 退出 0。两个独立 Codex Runner 的提交写入平台私有 ref，汇合候选含双方的实际文件和两条固定父 OID。冲突留存两份源提交和独立 checkout。候选 ref 被替换时操作门拒绝原有批准请求。旧 epoch Run 仍保持 uncertain 和写租约。
+- Xvfb 下 Fake 与 Release GUI 用相同工作流通过资源、节点控制、重启、周期和 Git 场景。真实 Git 更新 ref 后先暂停回执，再 SIGKILL daemon。旧 Git 子进程持锁期间重启被拒；退出后重启保留候选、阻塞审批并保留两个已完成节点。外部 Worktree 文件修改导致汇合阻塞。[Release 并行与 Integration 截图](screenshots/p4/parallel-integration.png)
+- 事务测试分别限制 CPU、Memory、PIDs，观察第二个分支在第一个 Run 完成后才能认领；uncertain 保留租约。宿主 Workspace 测试 504 项通过，四项按原专项条件默认忽略。格式、Clippy、两个 Release 构建、P1/P2 目录、P3 Diff 与 Review、UI、Runtime Control 和 Window State 回归通过。真实 P2 本机 SSE 回归单元 `wmcterm-verify-phase3-p2-1796653758.service` 退出 0。
+- 物理 GPU 单元 `wmcterm-verify-p4-dag-gpu-1796653595.service` 退出 0。使用 `WMCTERM_WORKFLOW_GPU=1` 与 `orchestration-runtime-smoke.py --gpu-report FILE`。同一 Intel UHD 730 Vulkan 后台会话的两个配对窗口中，终端 p95 分别从 3.187 到 3.400 ms 和从 3.269 到 3.387 ms，增幅 6.683% 和 3.610%，两轮均满足 20% 附加开销及 P2 7.421 ms 对照。双 Run 各完整持久化 1,500 条增量，混合窗口各输出 900 行 PTY，输入回执 8.3 和 89.5 ms，窗口总峰值 RSS 655.2 和 657.3 MiB。大 Diff 滚动、DAG 更新和两个 Transcript 均参与采样。Review 窗口已打开，两段采样为静态；独立冷启动和高频节点迁移专项仍待验收。[物理 GPU 原始帧数据](benchmarks/p4-physical-gpu-workflow.json)
+- 生产并发上限维持每专用账户一个 App Server。固定源码显示凭据持久化锁与网络刷新边界不同，详细证据见[安全设计](agent-orchestration-security.md)。本轮使用本机 SSE，未发起在线任务。P4 未结项。
 
 ## P5 运维、发布与平台扩展
 

@@ -434,3 +434,9 @@ P2 的 `scheduler_control` 保存全局暂停与 revision，项目暂停复用 `
 `0007` 增加 `workflow_artifact_payloads`，以 `(node_id,name)` 外键关联原有 `artifact_links`。记录生产 Run、生成时间及长度为 1 到 8192 字节的 SQLite BLOB。触发器核对 Run 到 Node、Execution、Task 和 Project 的归属以及长度。Run 终态、租约释放、工件内容、绑定、事件及 DAG 推进在一个事务提交。迁移使用 checksum 校验，`0001` 至 `0006` 字节保持原样。
 
 `branch_write` 的 Worktree、P1 创建意图和 Node 在入队事务一同写入。外部 Git 创建按照原有意图恢复。终结前未派发的创建意图记录 `node_ended_before_dispatch`，已发出的意图进入原有 Git 对账路径。SQL 继续以 Run 活动唯一索引和 Worktree 主键租约约束排他性。
+
+### 迁移 0008 与写租约资源预留
+
+`0008` 新增 `workflow_node_control(node_id, paused_ms)`。节点暂停与 revision、事件同事务写入。迁移 `0001` 至 `0007` 保留原 checksum。工作流资源随 Execution 冻结，预留由 `worktree_claims` 和 `runs.effective_json.resources` 联合计算，包含仍持有租约的 uncertain Run。
+
+`workflow.commit` 归属 Run，登记 Base、源分支和私有 ref，结算后产生 JSON 工件。`workflow.integrate` 归属 Node，记录两路固定 OID 输入和输出 ref。Git 操作开始前持久化意图。失去结算回执时保留操作意图和外部证据。

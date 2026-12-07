@@ -121,3 +121,7 @@ Diff Snapshot 绑定 Project、Worktree 和 Execution。比较方式及未跟踪
 每个 `branch_write` Node 冻结独立 Worktree ID 与 Execution Base OID。每个运行同时受到项目、Execution 和 Worktree 准入约束。恢复协调逐一核实对应的 Run 与租约，其他旧 Run 仍待核实的 Execution 继续保持隔离。重试创建新的 Execution 并保留历史。
 
 JSON 工件的关联身份由 Execution、Node 和声明别名组成。内容用 SHA-256 标识，实际生产 Run 单独记录。后续节点从平台验证的工件值解析输入。
+
+### 私有提交及 Integration 状态
+
+受控提交记录生产 Run、源 Worktree、Base、源分支、发布 ref、commit OID 和 tree OID。Integration Node 从冻结 DAG 的两路提交工件形成新候选。已确认冲突保留 checkout 并阻塞该节点；未验证的上次执行保留 Git ref、操作证据及历史。

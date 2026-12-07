@@ -322,3 +322,9 @@ Git 采集使用临时 index、私有对象目录、字面路径、固定 Git ar
 分支写节点由正式 Scheduler 认领，Worktree 创建走受信 Git 意图和 Runner 现有基准核验，分支写节点在启动前还验证工作树干净。生产 Codex 的专用账户存储继续由单个 App Server 持有。并行 Codex 验证使用本机 SSE 和各 Runner 的合成 Home。生产后台派发默认关闭。
 
 工件输入限定在冻结 DAG 声明的已验证值内。当前运行路径产生受信的标量 JSON 投影。共享 Git 元数据、受控汇合和最终候选验证须沿用独立的受信执行边界。
+
+### 受控 Git 和生产 Codex 并行复核
+
+受控提交捕获受管分支的已跟踪和未被忽略的新文件，使用私有 index，并限制变更条数及字节数。改动 Gitlink 会阻止发布。Git Worker 关闭外部过滤器配置、hooks、外部 diff、fsmonitor、签名与对象替换。汇合使用新建 Git 配置和隔离 checkout，复核源 Worktree 内容、输入 OID 和基准；私有 ref 发布和源 ref 校验位于同一 Git 事务。冲突目录与原始提交在阻塞后保留。
+
+固定 Codex 0.174.0 的进程内刷新锁保护单个 AuthManager，跨进程文件锁保护凭据 compare-and-save；网络刷新位于文件锁之外。对同一凭据代际同时发起网络刷新缺少生产准入证据。官方外部令牌模式要求 host 承担登录及续期。生产继续由单个 App Server 持有专用 CODEX_HOME，工具进程延续凭据拒绝规则和 scope；本机 SSE 每 Run 使用独立合成 Home 和 cgroup。 [固定版本刷新源码](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/login/src/auth/manager.rs#L3569-L3639) · [固定版本写锁](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/login/src/auth/storage_commit.rs) · [App Server 官方协议](https://learn.chatgpt.com/docs/app-server)

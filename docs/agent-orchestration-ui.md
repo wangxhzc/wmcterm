@@ -94,3 +94,9 @@ Task 面板可选择已发布工作流和输入 JSON。工作流依赖列表显�
 ### P4 并行节点显示
 
 依赖视图沿用有界节点列表，展示同一 Execution 下的独立节点状态及已报告 Token 和软预算。节点详情展示其 Worktree、工件名称、SHA-256 及已有 Run/Transcript 入口。RPC 请求由既有后台视图加载路径处理。并行多 Agent、高频 Transcript 和终端/Diff 同时运行的物理 GPU 数据仍待专项验收。
+
+### 节点控制、资源与汇合状态
+
+依赖视图展示已预留和已配置的 mCPU、MiB 和 PIDs。未派发节点详情提供暂停和恢复。Integration 节点展示候选 OID，冲突时展示保留目录和最多 32 个路径标签。原生审查界面继续使用 P3 Snapshot。
+
+DAG 和节点详情在可见时以一秒间隔加载后台 RPC。结果一致时保持现有渲染场景及选择。混合负载窗口使用两个实际 Codex Transcript、终端与 Diff，可追溯各窗口帧数和 CPU 帧工作耗时。

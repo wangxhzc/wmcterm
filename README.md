@@ -897,11 +897,14 @@ inspect branch Worktrees and reported tokens.
 ```bash
 wmcterm artifact list EXECUTION_UUID
 wmcterm artifact get EXECUTION_UUID NODE_UUID status
+wmcterm node pause EXECUTION_UUID NODE_UUID NODE_REVISION
+wmcterm node resume EXECUTION_UUID NODE_UUID NODE_REVISION
 ```
 
 The artifact interface exposes declared, runtime-produced JSON status values
-with a content digest and producer Run. The parallel TOML example and remaining
-candidate, review-gate, and integration work are tracked in the
+with a content digest and producer Run. A branch writer can declare a Git
+commit artifact and two writers can join in a private Integration checkout.
+The parallel TOML example and candidate review requirements are in the
 [Workflow design](docs/agent-orchestration-workflow.md).
 The production background switch remains off by default. See the
 [P4 acceptance matrix](docs/agent-orchestration-tasks.md#p4-实施与验收矩阵).

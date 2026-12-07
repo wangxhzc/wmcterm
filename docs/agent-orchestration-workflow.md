@@ -196,3 +196,30 @@ left_status = { ref = "nodes.left.outputs.status" }
 ```
 
 可选 `soft_token_budget` 按每个 Session 的已报告累计高水位求和。达到预算会中止后续 Agent 派发，已启动的 Run 保留自己的资源预算及真实终态。缺少用量报告时依赖 Provider 的实际能力。暂停 Execution 停止新派发，既有 Run 及其租约由正式 Runtime 正常结算。新 Execution 的声明式 `result.status`、`result.succeeded` 从持久化工件读取，经 SHA-256 和长度校验后进入绑定。旧 Execution 保留先前的内联输出读法。
+
+### 独立分支提交与双输入汇合
+
+在上一节的左右写节点中分别追加如下声明。Git Worker 在对应 App Server 退出后捕获受管 Worktree，父提交固定为 Execution Base OID。工件值含源分支、私有 ref、提交和树身份。
+
+```toml
+[nodes.outputs.commit]
+type = "git_commit"
+source = "managed.commit"
+```
+
+在操作门前增加 Integration 节点，并将操作门的 `needs` 改为 `["integrate"]`。
+
+```toml
+[[nodes]]
+id = "integrate"
+kind = "integrate"
+workspace = "branch_write"
+needs = ["left", "right"]
+[nodes.inputs]
+left = { ref = "nodes.left.outputs.commit" }
+right = { ref = "nodes.right.outputs.commit" }
+```
+
+Worker 在隔离 checkout 按固定 OID 汇合并发布私有候选 ref。操作门同意时重新验证候选身份并记录 OID 和 ref。用于同一候选的测试报告、P3 Snapshot 与 Reviewer Gate 待接合。
+
+可选的顶层 `[resources]` 接受 `cpu_millicores`、`memory_mib`、`pids`。1000 mCPU、1024 MiB、256 PIDs 允许两个默认资源 Run 同时派发。单节点无法满足预算时发布失败；容量不足时后续派发等待预留释放。各 Runner 的 cgroup 继续执行独立硬限制。汇总 Token 使用各 Session 的累计高水位，已发出的并行请求可能造成软预算超额。

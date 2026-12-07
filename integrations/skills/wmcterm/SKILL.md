@@ -474,6 +474,11 @@ outputs and `wmcterm artifact get EXECUTION_UUID NODE_UUID NAME` for a
 digest-checked value. A branch writer reports its own managed Worktree in
 `wmcterm execution get`.
 
+Use `wmcterm node pause EXECUTION_UUID NODE_UUID NODE_REVISION` before
+dispatch. Use `wmcterm node resume` with the same argument order to clear
+the pause. Inspect Integration candidate and conflict evidence in
+`wmcterm execution get EXECUTION_UUID`.
+
 Use `wmcterm schedule get SCHEDULE_UUID` to inspect its UTC deadline, recent
 occurrences and blocked reason. A newly created schedule is paused by default.
 Enable a recurring schedule only when the user authorizes its timing, inputs,
