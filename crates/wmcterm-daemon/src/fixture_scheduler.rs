@@ -164,6 +164,59 @@ fn dag_claims_distinct_writers_and_keeps_settled_nodes_on_restart() -> Result<()
 }
 
 #[test]
+fn cancel_remaining_preserves_active_sibling_lease_until_shutdown() -> Result<()> {
+    let mut db = seed_scheduler_across_projects(1)?;
+    enqueue_fixture(&db, "graph", "project", "agent-v1", 3)?;
+    db.execute_batch(r#"
+        UPDATE executions SET frozen_json=json_set(frozen_json,'$.workflow_failure','cancel_remaining',
+            '$.workflow_inputs',json('{}'),'$.max_parallel',2);
+        UPDATE nodes SET config_json='{"outputs":{}}';
+        INSERT INTO worktrees SELECT 'branch',project_id,x'1011',x'1011','branch',base_oid,
+            origin,state,revision,created_ms,updated_ms FROM worktrees WHERE id='graph';
+        INSERT INTO nodes(id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
+            VALUES ('writer','graph','branch','branch','agent-v1','agent','ready','{"workspace":"branch_write","outputs":{}}',0);
+    "#)?;
+    let first = claim(&mut db, "epoch", 1, "", "fake")?.expect("first run");
+    let sibling = claim(&mut db, "epoch", 2, "", "fake")?.expect("parallel sibling");
+    finish(
+        &mut db,
+        &first,
+        first.generation,
+        Outcome::Failed("fixture"),
+        3,
+    )?;
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM nodes WHERE id=?1",
+            [&sibling.node],
+            |row| row.get::<_, String>(0)
+        )?,
+        "cancelling"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM worktree_claims WHERE run_id=?1",
+            [&sibling.run],
+            |row| row.get::<_, i64>(0)
+        )?,
+        1
+    );
+    finish(&mut db, &sibling, sibling.generation, Outcome::Cancelled, 4)?;
+    assert_eq!(
+        db.query_row("SELECT state FROM executions WHERE id='graph'", [], |row| {
+            row.get::<_, String>(0)
+        })?,
+        "failed"
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM worktree_claims", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[test]
 fn workflow_budget_stops_future_claims_without_counting_cumulative_turns_twice() -> Result<()> {
     let mut db = seed_scheduler_across_projects(1)?;
     enqueue_fixture(&db, "graph", "project", "agent-v1", 3)?;
@@ -204,6 +257,50 @@ fn workflow_budget_stops_future_claims_without_counting_cumulative_turns_twice()
         db.query_row("SELECT state FROM runs WHERE id=?1", [first.run], |row| row
             .get::<_, String>(0))?,
         "completed"
+    );
+    Ok(())
+}
+
+#[test]
+fn tampered_projection_blocks_claim_after_successor_was_ready() -> Result<()> {
+    let mut db = seed_scheduler_across_projects(1)?;
+    enqueue_fixture(&db, "graph", "project", "agent-v1", 3)?;
+    db.execute_batch(r#"
+        UPDATE executions SET frozen_json=json_set(frozen_json,'$.workflow_failure','stop_dependents',
+            '$.workflow_inputs',json('{}'),'$.verified_outputs',json('true'));
+        UPDATE nodes SET config_json='{"outputs":{"status":{"type":"string","source":"result.status"}}}';
+        INSERT INTO nodes (id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
+          VALUES ('next','graph','next','graph','agent-v1','agent','pending',
+          '{"workflow_v1":true,"outputs":{},"allow_skipped":[],"bindings":{"status":{"ref":"nodes.agent.outputs.status"}},"prompt_template":"From {{ node_inputs.status }}"}',0);
+        INSERT INTO node_edges VALUES ('graph','graph','next');
+    "#)?;
+    let first = claim(&mut db, "epoch", 1, "", "fake")?.expect("first run");
+    finish(&mut db, &first, first.generation, Outcome::Completed, 2)?;
+    assert_eq!(
+        db.query_row("SELECT state FROM nodes WHERE id='next'", [], |row| row
+            .get::<_, String>(
+            0
+        ))?,
+        "ready"
+    );
+    // Corrupt the isolated in-memory fixture behind the normal mutation boundary.
+    db.execute("UPDATE workflow_artifact_payloads SET payload=x'2274616d706572656422' WHERE node_id='graph'", [])?;
+    assert!(claim(&mut db, "epoch", 3, "", "fake")?.is_none());
+    assert_eq!(
+        db.query_row(
+            "SELECT json_extract(result_json,'$.reason_code') FROM nodes WHERE id='next'",
+            [],
+            |row| row.get::<_, String>(0)
+        )?,
+        "workflow_input_integrity_failed"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM runs WHERE node_id='next'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        0
     );
     Ok(())
 }

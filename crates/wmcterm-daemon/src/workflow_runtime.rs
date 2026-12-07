@@ -671,6 +671,10 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
                 && (desired == "cancel" || failed && failure == "cancel_remaining")
             {
                 Some(("cancelled", "dispatch_cancelled"))
+            } else if node.state == "running"
+                && (desired == "cancel" || failed && failure == "cancel_remaining")
+            {
+                Some(("cancelling", "cancellation_requested"))
             } else if exhausted
                 && node.kind == "agent"
                 && matches!(node.state.as_str(), "pending" | "ready")

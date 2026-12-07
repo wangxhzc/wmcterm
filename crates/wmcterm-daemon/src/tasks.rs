@@ -628,6 +628,10 @@ fn read_execution(db: &Connection, id: &str) -> Result<Value> {
             [id],
             |row| row.get::<_, u64>(0),
         )?);
+        value["verified_artifacts"] = json!(db.query_row(
+            "SELECT COALESCE(json_extract(frozen_json,'$.verified_outputs'),0) FROM executions WHERE id=?1",
+            [id], |row|row.get::<_, bool>(0),
+        )?);
         value["soft_token_budget"] = db.query_row(
             "SELECT json_extract(frozen_json,'$.soft_token_budget') FROM executions WHERE id=?1",
             [id], |row|row.get::<_, Option<u64>>(0),

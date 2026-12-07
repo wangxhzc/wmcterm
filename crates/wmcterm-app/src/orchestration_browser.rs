@@ -629,7 +629,10 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     Action::None,
                 ));
             }
-            if node["state"] == "succeeded" && node["kind"] == "agent" {
+            if graph["verified_artifacts"] == true
+                && node["state"] == "succeeded"
+                && node["kind"] == "agent"
+            {
                 let artifacts = rpc(
                     "artifact.list",
                     json!({"execution_id":execution,"node_id":id,"limit":16}),

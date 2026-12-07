@@ -304,6 +304,28 @@ gate = "operator_approval"
                 run("gate", "resolve", gate["id"], execution, gate["revision"], "approve")
             assert state(execution)["state"] == "succeeded"
             print("PASS: branch writers receive separate provisioned Worktrees on the formal scheduler")
+            paused = run("scheduler", "pause", run("scheduler", "status")["revision"])
+            task = run("task", "create", project, tree, "cancel before Git", "keep Git unchanged")
+            cancelled = run("workflow", "enqueue", task["id"], task["revision"], parallel["id"], payload)["execution_id"]
+            reservations = [node(cancelled, key)["worktree_id"] for key in ("left", "right")]
+            run("service", "stop")
+            assert process.wait(timeout=10) == 0
+            process = start()
+            for reserved in reservations:
+                assert run("worktree", "get", reserved)["state"] == "creating"
+                assert not (root / "data" / "worktrees" / reserved).exists()
+            run("task", "cancel", task["id"], cancelled, run("task", "get", task["id"])["revision"])
+            for reserved in reservations:
+                assert run("worktree", "get", reserved)["state"] == "removed"
+                assert not (root / "data" / "worktrees" / reserved).exists()
+            with sqlite3.connect(f"file:{root / 'data' / 'state.db'}?mode=ro", uri=True) as db:
+                assert db.execute("""SELECT COUNT(*) FROM operation_intents WHERE state='failed'
+                    AND json_extract(input_json,'$.execution_id')=?
+                    AND json_extract(outcome_json,'$.reason')='node_ended_before_dispatch'""",
+                    (cancelled,)).fetchone() == (2,)
+            run("scheduler", "resume", paused["revision"])
+            print("PASS: restart preserves paused branch reservations; cancelling settles them without dispatching Git")
+
             if model is not None:
                 output = root / "data" / "worktrees" / tree / "workflow-runs.txt"
                 assert output.read_text().splitlines() == ["synthetic DAG tool"] * 2

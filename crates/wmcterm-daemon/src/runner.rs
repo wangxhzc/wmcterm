@@ -136,8 +136,10 @@ impl Supervisor<'_> {
         let service = self.service.lock().unwrap();
         Ok(service.stop
             || service.db.query_row(
-                "SELECT desired_state='cancel' FROM tasks WHERE id=?1",
-                [&self.claim.task],
+                "SELECT t.desired_state='cancel' OR n.state='cancelling'
+                 FROM nodes n JOIN executions e ON e.id=n.execution_id JOIN tasks t ON t.id=e.task_id
+                 WHERE n.id=?1 AND t.id=?2",
+                params![self.claim.node,self.claim.task],
                 |r| r.get::<_, bool>(0),
             )?)
     }
@@ -167,18 +169,18 @@ impl Supervisor<'_> {
                 && self.claim.path.canonicalize()? == self.claim.path,
             "managed worktree path changed"
         );
-        let (expected_repo, branch, base) = {
+        let (expected_repo, branch, base, new_branch) = {
             let service = self.service.lock().unwrap();
             let repo = crate::service::repository(&service.db, &self.claim.project)?;
-            let (branch, base): (String, String) = service.db.query_row(
-                "SELECT w.branch_ref,e.base_oid FROM worktrees w
+            let (branch, base, new_branch): (String, String, bool) = service.db.query_row(
+                "SELECT w.branch_ref,e.base_oid,COALESCE(json_extract(n.config_json,'$.workspace')='branch_write',0) FROM worktrees w
                  JOIN nodes n ON n.worktree_id=w.id JOIN executions e ON e.id=n.execution_id
                  JOIN tasks t ON t.id=e.task_id AND t.project_id=w.project_id
                  WHERE w.id=?1 AND e.id=?2 AND n.id=?3 AND w.state='ready'",
                 params![self.claim.worktree, self.claim.execution, self.claim.node],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
-            (repo, branch, base)
+            (repo, branch, base, new_branch)
         };
         let linked = wmcterm_git::discover(&self.claim.path)?;
         if linked.identity != expected_repo.identity
@@ -190,6 +192,9 @@ impl Supervisor<'_> {
                 .any(|tree| tree.path == self.claim.path && tree.branch.as_deref() == Some(&branch))
         {
             return Ok(Outcome::Failed("frozen_worktree_changed"));
+        }
+        if new_branch && !wmcterm_git::worktree_clean(&self.claim.path)? {
+            return Ok(Outcome::Failed("branch_worktree_modified_before_dispatch"));
         }
         let launch_evidence = dispatch.launch_evidence(&self.claim.run)?;
         let (launch, session) = self.transaction(|tx| {
