@@ -174,3 +174,9 @@ Codex Agent Revision 的 `model` 可为 `default` 或精确的 Provider 模型 I
 - `agent_definition.publish` 支持原 JSON 与显式 `toml` 两种输入。工作流入队使用 `workflow_revision_id` 和 `inputs`，Agent 版本来自发布的定义。原单 Agent 入队接口沿用。
 - `execution.get` 提供节点、边和控制状态。`execution.pause/resume` 要求执行 revision。`gate.resolve` 要求节点、Execution ID、节点 revision、幂等键和 `approve/reject/changes_requested` 之一。
 - `schedule.create` 接受项目、Workflow Revision、`interval_ms`、`first_due_ms` 和输入。`schedule.update` 接受对应字段的局部修改。`schedule.get/list/pause/resume/disable` 沿用 revision 与幂等协议，详情返回最近 20 次触发。
+
+### P4 并行节点及工件查询
+
+`service.hello` 返回 `workflow_artifacts`。 `artifact.list` 接收 `execution_id` 和可选 `node_id`、`page_token`、`limit`，默认 50 条，最多 100 条。分页游标使用 `next_page_token`。条目含 Node ID、别名、Artifact ID、生成时间、生产 Run、媒体类型、字节数和 SHA-256。 `artifact.get` 接收 `execution_id`、`node_id`、`name`，读取校验后的 JSON `value`。查询按 Execution 及该 Execution 所属 Project 校验，源 Run 必须完成且源 Node 成功。
+
+`execution.get` 在工作流响应给出 `reported_tokens`、可选 `soft_token_budget` 和工件投影标记 `verified_artifacts`。Node 继续返回其实际 `worktree_id`。CLI 为 `wmcterm artifact list EXECUTION_UUID [CURSOR]` 和 `wmcterm artifact get EXECUTION_UUID NODE_UUID NAME`。

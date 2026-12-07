@@ -115,3 +115,9 @@ Diff Snapshot 绑定 Project、Worktree 和 Execution。比较方式及未跟踪
 ### P4 串行 DAG
 
 入队冻结输入、基准 OID、Workflow Revision、Agent Revision、节点配置及同批次边。当前允许主 Worktree 的串行 Agent 和普通操作门。调度在前序满足后计算条件和输入，输出 `result.status` 与 `result.succeeded` 由 Run 终态产生。审批拒绝或要求修改保留决定和历史批次，下游终止，显式重试创建新的 Execution。Execution 暂停影响新派发，正在运行的节点按原策略结算。
+
+### P4 并行节点及工件领域约束
+
+每个 `branch_write` Node 冻结独立 Worktree ID 与 Execution Base OID。每个运行同时受到项目、Execution 和 Worktree 准入约束。恢复协调逐一核实对应的 Run 与租约，其他旧 Run 仍待核实的 Execution 继续保持隔离。重试创建新的 Execution 并保留历史。
+
+JSON 工件的关联身份由 Execution、Node 和声明别名组成。内容用 SHA-256 标识，实际生产 Run 单独记录。后续节点从平台验证的工件值解析输入。

@@ -113,3 +113,7 @@ P2 收口已固定本地基线 `fba22f74f0e59e0bf633ab92a047c702a082d2a4`。当�
 Linux 单用户 P2 已完成。正式 Launcher 的专用 ChatGPT 账户单次在线验收通过，`gpt-6.2-sol` 实报 24,675 Token、预算 50,000。发布版普通用户服务已验证默认关闭与显式启用。旧 online Turn 的未知副作用保留写租约，存储故障与未核实的旧进程阻止新派发。本阶段停在 P2。[最终验收](agent-orchestration-tasks.md#p2-正式生产准入)
 
 P4 已验收工作流目录、主 Worktree 串行 DAG、原生依赖视图和普通人工操作门；UTC 计划复用同一入队路径。冻结候选的完整角色流水线、并行分支汇合、容量与故障专项继续按 [P4 任务矩阵](agent-orchestration-tasks.md#p4-实施与验收矩阵) 跟踪。
+
+### P4 并行实施进度
+
+正式 Scheduler 已支持同一 Execution 的分支写节点同时认领独立 Worktree，并在单一事务中结算标量工件。Workflow 的 Token 软预算限制后续派发，保留既有 Run 结果。P4 结项仍以同候选测试和审查、受信 Git 汇合及冲突恢复、混合负载和完整故障验收为准，见[任务矩阵](agent-orchestration-tasks.md#p4-实施与验收矩阵)。

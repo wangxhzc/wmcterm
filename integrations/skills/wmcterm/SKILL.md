@@ -469,6 +469,11 @@ pause state with `wmcterm execution get EXECUTION_UUID`. Use
 user makes the specific operator decision. A Workflow operator gate and a
 snapshot-bound Review approval have distinct effects.
 
+Use `wmcterm artifact list EXECUTION_UUID [CURSOR]` to list verified JSON
+outputs and `wmcterm artifact get EXECUTION_UUID NODE_UUID NAME` for a
+digest-checked value. A branch writer reports its own managed Worktree in
+`wmcterm execution get`.
+
 Use `wmcterm schedule get SCHEDULE_UUID` to inspect its UTC deadline, recent
 occurrences and blocked reason. A newly created schedule is paused by default.
 Enable a recurring schedule only when the user authorizes its timing, inputs,

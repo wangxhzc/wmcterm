@@ -90,3 +90,7 @@ Run 面板自动跟随最新 25 条 Transcript；进入历史浏览时固定分�
 ### P4 原生依赖视图
 
 Task 面板可选择已发布工作流和输入 JSON。工作流依赖列表显示节点状态和前序，按最多 64 个节点布局。节点明细复用 Run/Transcript，人工 Gate 将决定提交给 daemon，暂停和恢复以 Execution revision 校验。Release Xvfb 已验证选择修订、填写参数、入队、打开依赖视图及人工批准。[依赖视图](screenshots/p4/dag.png) · [人工 Gate](screenshots/p4/gate.png)
+
+### P4 并行节点显示
+
+依赖视图沿用有界节点列表，展示同一 Execution 下的独立节点状态及已报告 Token 和软预算。节点详情展示其 Worktree、工件名称、SHA-256 及已有 Run/Transcript 入口。RPC 请求由既有后台视图加载路径处理。并行多 Agent、高频 Transcript 和终端/Diff 同时运行的物理 GPU 数据仍待专项验收。

@@ -243,15 +243,27 @@ Linux 首批实现基于 `a23d6fd`，目录与编译器提交 `b660c8e`，串行
 | 任务 | 实测通过 | 未完成 |
 | --- | --- | --- |
 | P4-01 | TOML 严格校验、确定性拓扑、精确 Agent Revision、受信能力与资源校验、发布、撤销、重启后读取，入队冻结输入、基准和节点配置 | 完整角色模板、受信检查配方目录和所有产物执行器的组合验证 |
-| P4-02 | 既有 Scheduler/Fake Runner 串行 DAG、依赖、条件跳过、受控标量结果传递、全局及执行暂停、取消、拒绝后新批次、重启不重复运行 | 独立 Worktree 的并行认领、文件与快照产物、选择性重跑、自动退避与全图预算 |
-| P4-03 | Release GUI 中选择工作流、填写输入、入队、打开原生依赖视图和批准人工操作门；节点复用 Run/Transcript | 完整 Planner → Implementer → Tester → Reviewer → Human Gate，测试和审查绑定同一冻结候选，GUI 定义管理 |
-| P4-04 | 编译器校验汇合输入类型为显式 Git commit 产物 | 独立分支派发、生产 Git integration worker、冲突诊断与处理、汇合后的重新冻结和验收 |
-| P4-05 | UTC interval、创建/更新/暂停/恢复/禁用、全局及项目暂停、错过周期合并、重启防重、活动批次防重叠、缺少 Worktree 时原子回滚。时钟前后跳采用可控时钟用例 | 完整角色工作流与周期计划的组合压力和故障注入 |
-| P4-06 | 真实 Release daemon 和 Codex 0.174.0 本机 SSE 跑通两个串行 Run，工具写入和普通人工门；实际 daemon SIGKILL 后旧 Run 进入 uncertain，写租约保留，下游及重试被拒 | 完整多角色 GUI 闭环、汇合故障、工件故障、定时事务故障和 100 条未终结操作恢复专项；新增 DAG 与多 Agent 输出的物理 GPU 压测 |
+| P4-02 | 正式 Scheduler 并行认领、独立租约、持久 JSON 标量与派发前摘要复核、同图失败时取消兄弟节点并保留租约至结算、累计 Token 软预算、Execution/全局暂停、整批次重试和重启隔离 | 文件、计划、测试、快照及审查工件，选择性重跑，节点独立暂停、聚合 CPU/Memory/PIDs 预算 |
+| P4-03 | Release GUI 选择工作流、入队、查看并行依赖和处理普通操作门，节点显示 Worktree、Artifact SHA-256 和 Run/Transcript 入口 | 完整五角色模板、同一不可变候选的 Tester/Reviewer/Human Gate，以及 GUI 定义管理 |
+| P4-04 | 编译器验证汇合输入类型，分支 Worktree 与 Base OID 冻结，真实 Codex 并行写入各自目录 | 受控提交、固定 OID 的 Git Integration、冲突诊断与协调、汇合重启恢复、最终候选冻结和复审 |
+| P4-05 | UTC interval，计划控制、暂停、错过周期合并、重启与活动批次防重叠、无 Worktree 原子回滚、可控时钟前后跳 | 完整角色工作流与周期计划的组合故障注入 |
+| P4-06 | Release daemon 与固定 Codex 0.174.0 本机 SSE 完成两个串行 Run 和两个同时持有独立租约的并行 Run。实际 SIGKILL 后旧 Run 保持 uncertain。100 条开放 Run 意图在事务测试中两次恢复，产生 100 条审计事件，保留 100 个旧租约且无新认领 | 完整多角色 GUI、汇合和周期事务故障、跨进程混合百条意图、工件完整故障矩阵及物理 GPU 混合压测 |
 
 验证使用两个 Release 构建和私有临时 Git 仓库。真实 Workflow 验收单元使用普通用户、cgroup 委托及私有网络，本机运行 `orchestration-workflow-smoke.py --unit UNIT --daemon target/release/wmctermd --cli target/release/wmcterm --codex /usr/local/node/bin/codex`。故障注入单元 `wmcterm-verify-p4-crash-1796642005.service` 退出 0。Fake 与原生 GUI 使用 `xvfb-run -a -s '-screen 0 1280x800x24' python3 -B scripts/orchestration-workflow-smoke.py --daemon target/release/wmctermd --cli target/release/wmcterm --fixture target/debug/examples/wmctermd-runtime-fixture --screenshots SCREENSHOTS`。[依赖截图](screenshots/p4/dag.png) · [操作门截图](screenshots/p4/gate.png)
 
 `cargo fmt --all -- --check`、workspace Clippy、fixture Clippy、两个 Release 构建及 Workspace 测试通过（498 通过、0 失败、4 项默认忽略）。最新迁移后的 P1、P3 与真实 P2 本机 SSE、Release GUI 联合回归通过。UI、Runtime Control、Window State 和隔离的 Agent 集成更新回归通过。既有物理 GPU 数据与 P3 结项沿用。无在线模型请求，生产后台派发保持默认关闭。
+
+### P4 第二批验证
+
+源码阶段提交为 `a4cbc2f` 和 `2e50a76`，基于 `eb6de1e`。
+
+- 宿主 `cargo test --offline --workspace` 通过 503 项，4 项按既有宿主专项条件默认忽略。执行工具沙箱拒绝 Unix Socket 绑定，宿主复跑通过。两项固定 Codex 本机 SSE 专项及两项 cgroup 资源和清理专项本轮均通过，后者单元为 `wmcterm-verify-p4-cgroups-1796646733.service`。
+- `cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、`cargo build --offline --release -p wmcterm -p wmcterm-daemon --bin wmcterm --bin wmctermd` 通过。
+- 本机 SSE 单元 `wmcterm-verify-p4-parallel-1796647295.service` 退出 0。SSE barrier 同时挂起两个请求时，观察到同一 Execution 的两个 running Run 和两个独立写租约。释放后两个分支 Worktree 分别产生一条工具写入，主任务 Worktree 保留先前两条串行写入。暂停后重启保留两个未派发的创建意图，取消后两条意图均以未派发证据结算。
+- Fake Provider 与 Release GUI 使用本节的 Xvfb 命令。普通人工操作门、JSON 工件读取、跨 Execution 的工件查询拒绝、周期恢复和 [并行 DAG 界面](screenshots/p4/parallel-dag.png) 通过。Xvfb 结果用于功能验收。
+- `orchestration-p1-smoke.py target/release/wmctermd target/release/wmcterm --p2-catalog`、Xvfb 下 `orchestration-diff-smoke.py --cli target/release/wmcterm --fixture target/debug/examples/wmctermd-runtime-fixture --screenshots DIR`、`ui-smoke.sh`、`runtime-control-smoke.sh` 和 `window-state-smoke.sh` 通过。完整 P2 本机 SSE Runtime 回归单元 `wmcterm-verify-p4-p2-regress-1796646994.service` 退出 0。
+- 物理 GPU 回归单元 `wmcterm-verify-p4-gpu-regress-1796647125.service` 退出 0。Intel UHD 730 Vulkan 配对采样的持续终端 p95 为 2.827 ms、终端与大 Diff p95 为 3.378 ms，比同轮持续终端高 19.491%。20% 配对门槛为 3.3924 ms，固定 P2 基线为 7.421 ms。输入回执 15.5 ms，1,500 条 Transcript 全部持久化。[P3 路径的物理 GPU 回归原始数据](benchmarks/p4-physical-gpu-regression.json)。复验使用本节 Release 命令的 `orchestration-runtime-smoke.py` 版本，追加 `--gpu-report FILE` 并以独立 Mutter/Xwayland 会话运行。此轮覆盖原有终端、Diff、Transcript 和 Reviewer，P4 专用 DAG 与多 Agent 高频输出同场压力仍待验收。
+- 生产专用 Codex 账户仍为单 App Server 持有模式，后台派发默认关闭。P4 保持开发中。
 
 ## P5 运维、发布与平台扩展
 

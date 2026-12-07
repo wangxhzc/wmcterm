@@ -428,3 +428,9 @@ P2 的 `scheduler_control` 保存全局暂停与 revision，项目暂停复用 `
 ### P4 首批实际迁移
 
 `0005` 新增 `workflow_execution_control`，按 Execution ID 保存暂停时间，冻结数据保持原样。`0006` 增加计划和发生记录，保存首个 UTC 时刻、下次时刻、最近时刻、状态、输入和修订。发生记录以 `(schedule_id,due_at_ms)` 为主键，引用本次 Task 与 Execution。计划生成、控制值推进和事件在同一事务提交，失败的入队通过 savepoint 回滚。旧迁移脚本及其 checksum 沿用，部署以 SQLite 备份作为回退边界。
+
+### P4 并行节点及迁移 0007
+
+`0007` 增加 `workflow_artifact_payloads`，以 `(node_id,name)` 外键关联原有 `artifact_links`。记录生产 Run、生成时间及长度为 1 到 8192 字节的 SQLite BLOB。触发器核对 Run 到 Node、Execution、Task 和 Project 的归属以及长度。Run 终态、租约释放、工件内容、绑定、事件及 DAG 推进在一个事务提交。迁移使用 checksum 校验，`0001` 至 `0006` 字节保持原样。
+
+`branch_write` 的 Worktree、P1 创建意图和 Node 在入队事务一同写入。外部 Git 创建按照原有意图恢复。终结前未派发的创建意图记录 `node_ended_before_dispatch`，已发出的意图进入原有 Git 对账路径。SQL 继续以 Run 活动唯一索引和 Worktree 主键租约约束排他性。

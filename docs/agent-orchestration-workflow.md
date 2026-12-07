@@ -153,3 +153,46 @@ snapshot = { ref = "nodes.implement.outputs.snapshot" }
 ### 当前可派发的 DSL 子集
 
 串行主 Worktree Agent、普通操作门、标量输入和受控 Run 状态输出已接入 Scheduler。条件从冻结输入及成功祖先的结构化输出求值，插入文本按数据处理。尚无执行器的快照、文件、Git commit、独立分支和自动重试配置在入队时返回诊断。周期计划固定 Workflow Revision，使用非重叠执行和 UTC interval。错过多个时刻后合并为一次，向未来推进下一时刻。
+
+### 并行实现节点和已验证的 JSON 工件
+
+`max_parallel` 随 Execution 冻结。下例依赖已发布的 `implementer@1`，入队输入为 `{}`。同轮次中的两个实现节点各自使用从 Execution Base OID 创建的受管分支。普通操作门可记录人工决定，代码候选审查门由后续 P4-03、P4-04 验收覆盖。
+
+```toml
+schema = 1
+key = "two_writers"
+name = "Two writers and operator decision"
+max_parallel = 2
+soft_token_budget = 20000
+
+[[nodes]]
+id = "left"
+kind = "agent"
+agent = "implementer@1"
+workspace = "branch_write"
+prompt = "Implement the first change."
+[nodes.outputs.status]
+type = "string"
+source = "result.status"
+
+[[nodes]]
+id = "right"
+kind = "agent"
+agent = "implementer@1"
+workspace = "branch_write"
+prompt = "Implement the second change."
+[nodes.outputs.status]
+type = "string"
+source = "result.status"
+
+[[nodes]]
+id = "approve"
+kind = "gate"
+workspace = "none"
+gate = "operator_approval"
+needs = ["left", "right"]
+[nodes.inputs]
+left_status = { ref = "nodes.left.outputs.status" }
+```
+
+可选 `soft_token_budget` 按每个 Session 的已报告累计高水位求和。达到预算会中止后续 Agent 派发，已启动的 Run 保留自己的资源预算及真实终态。缺少用量报告时依赖 Provider 的实际能力。暂停 Execution 停止新派发，既有 Run 及其租约由正式 Runtime 正常结算。新 Execution 的声明式 `result.status`、`result.succeeded` 从持久化工件读取，经 SHA-256 和长度校验后进入绑定。旧 Execution 保留先前的内联输出读法。

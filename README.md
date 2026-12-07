@@ -887,8 +887,21 @@ wmcterm schedule resume SCHEDULE_UUID SCHEDULE_REVISION
 wmcterm schedule get SCHEDULE_UUID
 ```
 
-An active Workflow uses the task's managed Worktree and accepts pause and
-resume through the dependency view or CLI. Review-approval graphs, snapshot
-executors and branch integration still require their dedicated executors.
+A `task_write` node uses the task's managed Worktree. Each `branch_write`
+node gets a separate managed branch and Worktree pinned to the Execution base.
+The common Scheduler applies global and project capacity, the frozen
+`max_parallel`, and exclusive Worktree leases. Pause stops new dispatch;
+running nodes keep their leases until settlement. Use the dependency view to
+inspect branch Worktrees and reported tokens.
+
+```bash
+wmcterm artifact list EXECUTION_UUID
+wmcterm artifact get EXECUTION_UUID NODE_UUID status
+```
+
+The artifact interface exposes declared, runtime-produced JSON status values
+with a content digest and producer Run. The parallel TOML example and remaining
+candidate, review-gate, and integration work are tracked in the
+[Workflow design](docs/agent-orchestration-workflow.md).
 The production background switch remains off by default. See the
 [P4 acceptance matrix](docs/agent-orchestration-tasks.md#p4-实施与验收矩阵).
