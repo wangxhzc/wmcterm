@@ -111,7 +111,7 @@ fn evidence(db: &Connection, id: &str) -> Result<RunEvidence> {
                        json_extract(r.process_json,'$.restart_scope_empty')=1,0),
               EXISTS(SELECT 1 FROM operation_intents i WHERE i.resource_id=r.id AND i.resource_type='run'
                 AND i.kind='runner.launch' AND i.daemon_epoch=r.daemon_epoch AND i.generation=r.generation
-                AND json_extract(i.input_json,'$.effect_boundary') IN ('isolated_loopback','in_process_fake')),
+                AND json_extract(i.input_json,'$.effect_boundary') IN ('isolated_loopback','in_process_fake','local_daemon_acceptance')),
               NOT EXISTS(SELECT 1 FROM sessions s WHERE s.run_id=r.id AND s.state IN ('created','attached')),
               NOT EXISTS(SELECT 1 FROM sessions s JOIN agent_requests q ON s.id=q.session_id
                 WHERE s.run_id=r.id AND (q.state IN ('pending','decided','sent','uncertain') OR

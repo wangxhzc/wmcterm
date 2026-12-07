@@ -196,6 +196,7 @@ fn finish(
 #[derive(Clone)]
 pub(super) enum Dispatch {
     Disabled,
+    LocalAcceptance(Arc<runner::codex_launcher::LocalAcceptance>),
     #[cfg(feature = "runtime-fixture")]
     Fixture(Arc<runner::FixtureHost>),
 }
@@ -204,6 +205,7 @@ impl Dispatch {
     pub fn launch_evidence(&self, _run: &str) -> Result<serde_json::Value> {
         match self {
             Self::Disabled => Ok(json!({})),
+            Self::LocalAcceptance(host) => host.launch_evidence(_run),
             #[cfg(feature = "runtime-fixture")]
             Self::Fixture(host) => host.launch_evidence(_run),
         }
@@ -212,6 +214,7 @@ impl Dispatch {
     pub fn recover_scopes(&self, _db: &Connection, _epoch: &str) -> Result<()> {
         match self {
             Self::Disabled => Ok(()),
+            Self::LocalAcceptance(host) => host.recover_scopes(_db, _epoch),
             #[cfg(feature = "runtime-fixture")]
             Self::Fixture(host) => host.recover_scopes(_db, _epoch),
         }
@@ -219,7 +222,7 @@ impl Dispatch {
 
     pub(super) fn single_run(&self) -> bool {
         match self {
-            Self::Disabled => false,
+            Self::Disabled | Self::LocalAcceptance(_) => false,
             #[cfg(feature = "runtime-fixture")]
             Self::Fixture(host) => host.single_run(),
         }
@@ -227,9 +230,16 @@ impl Dispatch {
 
     pub fn fixture_provider(&self) -> Option<&'static str> {
         match self {
-            Self::Disabled => None,
+            Self::Disabled | Self::LocalAcceptance(_) => None,
             #[cfg(feature = "runtime-fixture")]
             Self::Fixture(host) => Some(host.provider()),
+        }
+    }
+
+    fn scheduler_provider(&self) -> Option<&'static str> {
+        match self {
+            Self::LocalAcceptance(_) => Some("codex"),
+            _ => self.fixture_provider(),
         }
     }
 }
@@ -242,7 +252,7 @@ impl Scheduler {
         wake: Receiver<()>,
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
-            let Some(provider) = dispatch.fixture_provider() else {
+            let Some(provider) = dispatch.scheduler_provider() else {
                 return;
             };
             let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();

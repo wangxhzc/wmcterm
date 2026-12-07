@@ -1,5 +1,16 @@
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [run, mode, executable, port] = args.as_slice()
+        && run == "run"
+        && mode == "--verify-local-codex"
+    {
+        let port = port
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid loopback port"))?
+            .parse()?;
+        return wmcterm_daemon::run_local_acceptance(std::path::Path::new(executable), port);
+    }
     match std::env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
             println!(
@@ -12,7 +23,7 @@ fn main() -> anyhow::Result<()> {
             Some("--exercise") => wmcterm_daemon::exercise_host(),
             _ => anyhow::bail!("usage: wmctermd check-host [--exercise]"),
         },
-        Some("run") | None => wmcterm_daemon::run(),
+        Some("run") | None if args.len() <= 1 => wmcterm_daemon::run(),
         Some("check-production") if std::env::args_os().nth(2).is_none() => {
             wmcterm_daemon::check_production()
         }

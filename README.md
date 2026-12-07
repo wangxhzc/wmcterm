@@ -742,8 +742,9 @@ EXECUTION_UUID`, `wmcterm run list NODE_UUID`, and `wmcterm run transcript
 RUN_UUID`. Scheduler and project pause controls are persistent.
 
 The regular service reports the production execution gate in `wmcterm service
-status`. The separate runtime fixture exercises the same service and scheduler
-with synthetic tasks and credentials. See the current verification record in
+status`. The release daemon also supports local Codex acceptance in a disposable
+user service with a private network namespace and a temporary data directory.
+The separate runtime fixture supports Fake Provider tests. See the verification record in
 [Orchestration tasks](docs/agent-orchestration-tasks.md).
 
 Run `wmctermd check-host` from the intended Linux service cgroup to inspect

@@ -151,6 +151,9 @@ def exercise(args, root, scope, server):
     provider_mode = "codex-host-network-probe" if args.host_network_preflight else "codex"
     daemon = [args.fixture, "fake"] if not server else [
         args.fixture, provider_mode, args.codex, str(scope), str(server.server_port)]
+    if args.daemon:
+        daemon = [args.daemon, "run", "--verify-local-codex", args.codex, str(server.server_port)]
+    replacement_unit = None
 
     def git(*params):
         subprocess.run(["git", "-C", repo, *params], env=env, check=True, stdout=subprocess.DEVNULL)
@@ -675,7 +678,17 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 assert old_scope.is_dir() and "populated 1" in (old_scope / "cgroup.events").read_text()
                 proc.kill()
                 assert proc.wait(timeout=5) == -9
-                proc = subprocess.Popen(daemon, env=env, stdout=log, stderr=log)
+                if args.daemon:
+                    replacement_unit = args.unit.removesuffix(".service") + "-recovery.service"
+                    proc = subprocess.Popen([
+                        "systemd-run", "--user", "--collect", "--wait", "--pipe", "--slice=-.slice",
+                        "--unit=" + replacement_unit, "--property=Delegate=cpu memory pids",
+                        "--property=PrivateNetwork=yes", "--property=PrivateUsers=yes",
+                        "--property=KillMode=control-group", "--property=RuntimeMaxSec=25s",
+                        *("--setenv=" + key + "=" + val for key, val in env.items()), *daemon,
+                    ], stdout=log, stderr=log)
+                else:
+                    proc = subprocess.Popen(daemon, env=env, stdout=log, stderr=log)
                 wait_for(lambda: proc.poll() is None and cli("service", "status"), timeout=12)
                 assert cli("task", "get", pending["id"])["state"] == "blocked"
                 assert cli("run", "get", run)["state"] == "uncertain"
@@ -685,6 +698,14 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                     assert json.loads(evidence)["restart_scope_empty"]
                 assert not old_scope.exists()
                 server.release.set()
+                if replacement_unit:
+                    diagnosis = cli("run", "diagnose", run)
+                    assert diagnosis["can_release_for_retry"], diagnosis
+                    decision = cli("run", "reconcile", run, diagnosis["evidence"]["revision"], "reviewed local fixture")
+                    assert decision["state"] == "uncertain"
+                    with sqlite3.connect(data / "state.db") as db:
+                        assert db.execute("SELECT COUNT(*) FROM worktree_claims WHERE run_id=?", (run,)).fetchone() == (0,)
+                    print("PASS: separate release-daemon unit proved scope cleanup, preserved history and explicitly released the lease")
                 print("PASS: SIGKILL of daemon with real Codex in active Turn, scope cleanup, uncertain lease retained")
             if args.gui:
                 gui_create(args, root, env, cli, project["id"])
@@ -697,6 +718,8 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 print(db.execute("SELECT state,reason_code,process_json FROM runs").fetchall())
             raise
         finally:
+            if replacement_unit and proc.poll() is None:
+                subprocess.run(["systemctl", "--user", "stop", replacement_unit], timeout=6, check=False)
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=5)
@@ -705,7 +728,9 @@ print("WMCTERM_PROBE=" + json.dumps(report))
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cli", required=True)
-    parser.add_argument("--fixture", required=True)
+    program = parser.add_mutually_exclusive_group(required=True)
+    program.add_argument("--fixture")
+    program.add_argument("--daemon")
     parser.add_argument("--codex")
     parser.add_argument("--unit")
     parser.add_argument("--gui", action="store_true")
@@ -713,10 +738,15 @@ def main():
     mode.add_argument("--budget-preflight", action="store_true")
     mode.add_argument("--host-network-preflight", action="store_true")
     args = parser.parse_args()
+    if args.daemon and (not args.codex or not args.unit or args.budget_preflight or args.host_network_preflight):
+        parser.error("--daemon requires --codex and --unit in the isolated local acceptance mode")
     if (args.budget_preflight or args.host_network_preflight) and (not args.codex or not args.unit or args.gui):
         parser.error("preflight requires --codex and --unit, without --gui")
     args.cli = str(Path(args.cli).resolve(strict=True))
-    args.fixture = str(Path(args.fixture).resolve(strict=True))
+    if args.daemon:
+        args.daemon = str(Path(args.daemon).resolve(strict=True))
+    else:
+        args.fixture = str(Path(args.fixture).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="wmcterm-runtime-", dir="/tmp") as temp:
         if args.codex:
             scope = prepare_unit(args.unit)

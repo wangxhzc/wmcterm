@@ -1,23 +1,19 @@
 //! Build-time test entry. Only the separate fixture executable can admit these launch plans.
 
+use super::codex_launcher::{CODEX_VERSION, launch_codex};
 use super::{Claim, Endpoint};
-use crate::containment::{ContainedProcess, Limits};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::{
     fs,
-    io::{Read, empty, sink},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    io::{empty, sink},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
 use uuid::Uuid;
-use wmcterm_codex::headless::CodexProvider;
 use wmcterm_orchestration::provider::{
-    AgentProvider, Event, FakeProvider, LaunchPlan, Operation, ProviderIo, Sandbox, TurnStatus,
+    AgentProvider, Event, FakeProvider, LaunchPlan, Operation, ProviderIo, TurnStatus,
 };
-
-const VERSION: &str = "0.174.0";
 
 pub struct FixtureHost {
     config: Config,
@@ -192,7 +188,7 @@ impl FixtureHost {
                 "fixture-v1",
                 claim.path.to_str().context("non-UTF8 worktree")?,
             ),
-            Config::Codex { .. } => (Some("wmcterm-runtime".into()), VERSION, "/workspace"),
+            Config::Codex { .. } => (Some("wmcterm-runtime".into()), CODEX_VERSION, "/workspace"),
         };
         let plan = LaunchPlan {
             expected_permission_profile,
@@ -250,7 +246,7 @@ impl FixtureHost {
                 port,
                 host_network_probe,
                 online_home,
-            } => Self::launch_codex(
+            } => launch_codex(
                 claim,
                 plan,
                 executable,
@@ -260,223 +256,9 @@ impl FixtureHost {
             ),
         }
     }
-
-    fn launch_codex(
-        claim: &Claim,
-        mut plan: LaunchPlan,
-        executable: &Path,
-        cgroup: &Path,
-        port: u16,
-        (host_network_probe, online_home): (bool, Option<&Path>),
-    ) -> Result<Endpoint> {
-        ensure!(
-            !host_network_probe
-                || (plan.approval == wmcterm_orchestration::provider::Approval::Deny
-                    && claim.definition.max_turns == 1),
-            "host-network probe requires one Turn and approval deny"
-        );
-        let id = Uuid::parse_str(&claim.run)?;
-        // Private synthetic provider state. It is outside the managed checkout.
-        let data = claim
-            .path
-            .parent()
-            .and_then(Path::parent)
-            .context("missing data root")?;
-        let home = if let Some(home) = online_home {
-            ensure!(
-                claim.definition.soft_token_budget == Some(20_000)
-                    && claim.definition.wall_seconds <= 180,
-                "online acceptance budget was not frozen"
-            );
-            home.to_owned()
-        } else {
-            let home = data.join(format!("fixture-home-{id}"));
-            fs::DirBuilder::new().mode(0o700).create(&home)?;
-            home
-        };
-        let profile = if plan.sandbox == Sandbox::Workspace {
-            "write"
-        } else {
-            "read"
-        };
-        let model_settings = if online_home.is_some() {
-            r#"model_provider = "openai"
-forced_login_method = "chatgpt"
-cli_auth_credentials_store = "file"
-web_search = "disabled"
-"#
-            .to_owned()
-        } else {
-            "model = \"fixture-model\"\nmodel_provider = \"local\"\n".to_owned()
-        };
-        let local_provider = if online_home.is_some() {
-            String::new()
-        } else {
-            format!(
-                r#"[model_providers.local]
-name = "Synthetic loopback"
-base_url = "http://127.0.0.1:{port}/v1"
-wire_api = "responses"
-requires_openai_auth = false
-request_max_retries = 0
-stream_max_retries = 0
-"#
-            )
-        };
-        let config = format!(
-            r#"{model_settings}default_permissions = "wmcterm-runtime"
-check_for_update_on_startup = false
-[permissions.wmcterm-runtime.filesystem]
-":root" = "read"
-"/workspace" = "{profile}"
-"/home/runner/auth.json" = "deny"
-"/home/runner/credential-probe" = "deny"
-"/proc" = "deny"
-"/home/runner/sessions" = "deny"
-[permissions.wmcterm-runtime.network]
-enabled = false
-[shell_environment_policy]
-inherit = "none"
-[features]
-code_mode = false
-default_mode_request_user_input = true
-request_permissions_tool = true
-multi_agent = false
-multi_agent_v2 = false
-apps = false
-plugins = false
-remote_models = false
-goals = false
-{local_provider}"#
-        );
-        fs::write(
-            home.join("credential-probe"),
-            "synthetic credential boundary fixture",
-        )?;
-        let config_path = data.join(format!("runner-config-{id}.toml"));
-        fs::write(&config_path, config)?;
-        fs::set_permissions(&config_path, fs::Permissions::from_mode(0o400))?;
-        let pointer = claim.path.join(".git");
-        ensure!(
-            fs::symlink_metadata(&pointer)?.is_file(),
-            "expected linked worktree pointer"
-        );
-        let mut command = Command::new("/usr/bin/bwrap");
-        if online_home.is_some() {
-            let proxy = std::env::var("HTTPS_PROXY").context("verified host HTTPS route absent")?;
-            let authority = proxy
-                .strip_prefix("http://127.0.0.1:")
-                .context("expected local HTTP CONNECT proxy")?;
-            let port = authority.trim_end_matches('/').parse::<u16>()?;
-            ensure!(port != 0, "invalid local HTTPS proxy");
-            command
-                .args([
-                    "--ro-bind",
-                    "/etc/ssl/certs",
-                    "/etc/ssl/certs",
-                    "--setenv",
-                    "HTTPS_PROXY",
-                ])
-                .arg(format!("http://127.0.0.1:{port}"));
-        }
-        command
-            .env_clear()
-            .args([
-                "--die-with-parent",
-                "--unshare-pid",
-                "--unshare-ipc",
-                "--unshare-uts",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--symlink",
-                "usr/bin",
-                "/bin",
-                "--symlink",
-                "usr/lib",
-                "/lib",
-                "--symlink",
-                "usr/lib64",
-                "/lib64",
-                "--proc",
-                "/proc",
-                "--dev",
-                "/dev",
-                "--tmpfs",
-                "/tmp",
-                "--dir",
-                "/etc",
-                "--setenv",
-                "HOME",
-                "/home/runner",
-                "--setenv",
-                "CODEX_HOME",
-                "/home/runner",
-                "--setenv",
-                "PATH",
-                "/usr/bin:/usr/local/node/bin",
-                "--setenv",
-                "OTEL_SDK_DISABLED",
-                "true",
-                "--setenv",
-                "RUST_LOG",
-                "warn",
-                "--setenv",
-                "WMCTERM_FIXTURE_PROVIDER_MARKER",
-                "synthetic-provider-env",
-                "--bind",
-            ])
-            .arg(&home)
-            .arg("/home/runner")
-            .arg("--ro-bind")
-            .arg(&config_path)
-            .arg("/home/runner/config.toml")
-            .arg(if plan.sandbox == Sandbox::Workspace {
-                "--bind"
-            } else {
-                "--ro-bind"
-            })
-            .arg(&claim.path)
-            .arg("/workspace")
-            .arg("--ro-bind")
-            .arg(&pointer)
-            .arg("/workspace/.git")
-            .args(["--chdir", "/workspace", "--"])
-            .arg(executable)
-            .args(["app-server", "--listen", "stdio://"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut process = ContainedProcess::spawn_for(
-            cgroup,
-            command,
-            &Limits {
-                memory_bytes: u64::from(claim.definition.resources.memory_mib) * 1024 * 1024,
-                max_processes: claim.definition.resources.pids,
-                cpu_millicores: Some(claim.definition.resources.cpu_millicores),
-            },
-            id,
-        )?;
-        let child = process.child_mut();
-        let stderr = child.stderr.take().context("Codex stderr missing")?;
-        let reader = std::thread::spawn(move || bounded_stderr(stderr));
-        plan.allow_worktree_read_approval = !host_network_probe;
-        let connection = CodexProvider.connect(
-            ProviderIo {
-                reader: Box::new(child.stdout.take().context("Codex stdout missing")?),
-                writer: Box::new(child.stdin.take().context("Codex stdin missing")?),
-            },
-            plan,
-        )?;
-        Ok(Endpoint {
-            connection,
-            process: Some(process),
-            stderr: Some(reader),
-        })
-    }
 }
 
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 
 fn boot_id() -> Result<String> {
     Ok(Uuid::parse_str(fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim())?.to_string())
@@ -487,16 +269,4 @@ fn reply(result: serde_json::Value) -> Event {
         id: 0,
         result: Ok(result),
     }
-}
-
-fn bounded_stderr(mut stream: impl Read) -> (usize, bool) {
-    let mut counted = 0;
-    let mut buffer = [0; 8192];
-    while let Ok(size) = stream.read(&mut buffer) {
-        if size == 0 {
-            break;
-        }
-        counted = usize::saturating_add(counted, size);
-    }
-    (counted.min(64 * 1024), counted > 64 * 1024)
 }

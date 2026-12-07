@@ -45,7 +45,7 @@ pub(crate) fn validate_delegation(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn current_scope() -> Result<PathBuf> {
+pub(super) fn current_scope() -> Result<PathBuf> {
     let membership = fs::read_to_string("/proc/self/cgroup")?;
     let path = membership
         .lines()
@@ -143,7 +143,6 @@ impl Scope {
     }
 }
 
-#[cfg(feature = "runtime-fixture")]
 pub(crate) fn recover_scope(path: &Path, grace: Duration) -> Result<()> {
     Scope::stop_at(path, grace)?;
     fs::remove_dir(path)?;

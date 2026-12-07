@@ -742,9 +742,7 @@ pub(super) fn control(
 
 struct Endpoint {
     connection: Box<dyn ProviderConnection>,
-    #[cfg(feature = "runtime-fixture")]
     process: Option<crate::containment::ContainedProcess>,
-    #[cfg(feature = "runtime-fixture")]
     stderr: Option<std::thread::JoinHandle<(usize, bool)>>,
 }
 
@@ -752,15 +750,13 @@ impl Endpoint {
     fn launch(dispatch: &Dispatch, _claim: &Claim) -> Result<Self> {
         match dispatch {
             Dispatch::Disabled => bail!("production isolation unverified"),
+            Dispatch::LocalAcceptance(host) => host.launch(_claim),
             #[cfg(feature = "runtime-fixture")]
             Dispatch::Fixture(host) => host.launch(_claim),
         }
     }
 
     fn evidence(&mut self) -> Result<Value> {
-        #[cfg(not(feature = "runtime-fixture"))]
-        let _ = self;
-        #[cfg(feature = "runtime-fixture")]
         if let Some(process) = &mut self.process {
             let pid = process.child_mut().id();
             let scope = process.scope_path();
@@ -774,7 +770,6 @@ impl Endpoint {
 
     fn stop(self) -> Result<Value> {
         drop(self.connection);
-        #[cfg(feature = "runtime-fixture")]
         if let Some(mut process) = self.process {
             use std::os::unix::process::ExitStatusExt;
             let status = process.stop(Duration::from_secs(3))?;
@@ -979,3 +974,6 @@ pub use fixture::FixtureHost;
 #[cfg(feature = "runtime-fixture")]
 #[path = "runner_fixture.rs"]
 mod fixture;
+
+#[path = "codex_launcher.rs"]
+pub(super) mod codex_launcher;

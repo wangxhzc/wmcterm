@@ -294,3 +294,7 @@ Token 硬上限已从通用 Provider 准入移除。可报告累计用量的 Pro
 当前部署诊断入口 `wmctermd check-production` 分别报告实时 cgroup 委托、bubblewrap 缺失及专用 `codex-home` 的文件所有权问题。检查使用元数据，要求真实私有目录与普通用户所有、权限私有、单链接的普通 `auth.json`。这是部署前置检查，账户认证及工具权限隔离仍由实际运行验证。生产 Runner 尚未接入可派发入口。
 
 `packaging/linux/wmctermd.service` 提供普通用户目录服务的启动模板，使用私有 umask 和 systemd journal。Runner stderr 仅统计字节数及截断状态。调度与运行错误日志使用操作标识、Run ID 和数值错误码，省去原始错误文本。journal 轮转和保留期继承宿主现有配置。Transcript 仍为独立的业务记录，完整留存策略和生产部署下的日志回归待验证。
+
+重启后，普通用户 transient systemd 服务可由用户管理器获得三个控制器。`wmctermd check-host --exercise` 读回 CPU `20000 100000`、内存 `33554432`、PIDs `8`。独立的内核限制用例实测 CPU 限流计数增长、内存上限计数增长、超过 PID 限额的创建失败和子进程组清空。验证过程中没有手动改写用户管理器的父级 `cgroup.subtree_control`。
+
+正式 daemon 二进制与验收入口共用 Codex Launcher。`run --verify-local-codex` 限定普通用户一次性 systemd 单元、私有无外部路由的网络命名空间、独立临时数据库和本机 SSE。只生成合成凭据。跨单元清理以记录的 boot ID、同一用户管理器下的专用单元路径和 cgroup inode 验证旧范围，未知身份保留租约。清空证明和 Worktree 人工协调各自记录。普通 `wmctermd run` 的生产派发保持关闭。

@@ -344,3 +344,19 @@ Codex Provider 支持 Revision 的 `default` 或显式模型 ID。默认模式�
 `cargo fmt --all -- --check`、workspace 和 `runtime-fixture` Clippy、`cargo test --workspace`（490 通过、0 失败、3 忽略）、两个 Release 构建、P1、Fake + GUI、UI、Runtime、Window State 回归通过。
 
 最终本机 SSE 与 GUI 单元 `wmcterm-verify-user-runtime-1796612098.service` 退出 0。合成用量 5 Token、软预算 4，Run 和 Turn 为 `completed`，预算 `exceeded`、超额 1，无第二个 Turn。前一轮 `wmcterm-verify-user-runtime-1796612021.service` 中 Codex 先确认中断，Run 和 Turn 为 `interrupted`，严格要求自然完成的旧断言因此失败。修正后的用例核对 Provider 终态与预算独立持久化，另有确定性单测覆盖自然完成、中断、用户取消和 Provider 失败。
+
+### 重启后委托与发布 daemon 验收
+
+基线 `9738e48`。系统重启后，`user@1000.service` 加载三个控制器的委托设置。未手动修改用户管理器的 cgroup。普通用户 `systemd-run --user` 启动资源单元后，父级启用了 `cpu memory pids`，并在后续独立单元重复验证。
+
+| 项目 | 实测结果 |
+| --- | --- |
+| `wmctermd check-host --exercise` | `wmcterm-verify-persistent-1796614062.service` 退出 0，UID 1000，确认 CPU 20%、32 MiB 和 8 PIDs |
+| 内核限制 | `wmcterm-verify-kernel-limits-1796614097.service` 以 `--ignored` 执行 containment 的两个宿主测试，CPU 实际限流、Memory 峰值与限额事件、PID 创建拒绝和子进程清场均通过 |
+| `wmctermd check-production` | `wmcterm-verify-gate-1796614099.service` 返回状态 1。三个控制器可用，但探测进程的单元尚未启用子树控制器；专用账户和生产 Runner 准入仍为阻塞项 |
+| 发布版 Launcher | `wmcterm-verify-release-codex-1796614268.service` 使用 `target/release/wmctermd run --verify-local-codex`，退出 0。真实 Codex App Server 的本机 SSE、受限批准、扩大权限拒绝、结构化输入、预算和工具隔离通过 |
+| 原生集成 | `wmcterm-verify-release-codex-1796614361.service` 使用发布 daemon 和调试 GUI 客户端，审批重连及草稿恢复通过，退出 0。首次使用发布 GUI 客户端时窗口启动超时，发布客户端的组合场景仍待复验 |
+| 跨单元恢复 | SIGKILL 前确认原 Runner scope 有进程。独立 systemd 用户单元中的发布版 daemon 查证并清场，继续持有写租约，核实 Git 基线和请求边界后由人工协调释放。原 Run 保留 `uncertain` 及处置记录 |
+| Rust 与既有终端 | fmt、workspace 与 `runtime-fixture` Clippy、工作区测试 490 通过、0 失败、3 个宿主用例忽略，两个 Release 构建及 P1、UI、Runtime、Window State 回归通过 |
+
+P2-00～02 延用先前在线证据，补齐发布二进制共享 Launcher 和实际协议回归。P2-03 持久控制器委托与实际资源限制已通过，专用账户 Launcher 的生产接线仍待完成。P2-04～06 在发布版的隔离运行中复验审批、结构化输入、继续、取消及写认领。P2-07 完成跨用户单元的本机隔离恢复与人工协调，在线副作用待人工核查。P2-08～09 的历史原生 GUI 及在线证据继续有效，预算内在线任务保持待验收。P2-10 日志使用原结构化脱敏与宿主 journal 保留规则，正式上线的保留期与 Transcript 生命周期仍待验收。普通生产派发保持关闭，本轮零在线任务。

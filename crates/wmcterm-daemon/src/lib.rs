@@ -31,6 +31,14 @@ pub fn run() -> anyhow::Result<()> {
     server::run(scheduler::Dispatch::Disabled)
 }
 
+#[cfg(target_os = "linux")]
+pub fn run_local_acceptance(executable: &std::path::Path, port: u16) -> anyhow::Result<()> {
+    let host = runner::codex_launcher::LocalAcceptance::prepare(executable, port)?;
+    server::run(scheduler::Dispatch::LocalAcceptance(std::sync::Arc::new(
+        host,
+    )))
+}
+
 #[cfg(all(target_os = "linux", feature = "runtime-fixture"))]
 pub fn run_fixture() -> anyhow::Result<()> {
     let host = runner::FixtureHost::from_args()?;
