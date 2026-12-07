@@ -62,9 +62,9 @@ P1 基础准入以 P0-01 和 Git/SQLite 可行性为准。P0-03 的执行隔离�
 | --- | --- | --- |
 | P3-01 | 受控 Git、三种比较模式、不可变快照、采集意图、容量与保留 | 通过固定版本、暂存与未暂存、重命名、删除、二进制、gitlink、symlink、特殊路径和分块读取。复核普通 index 和分支。并发采集保留完整版本或报冲突，SIGKILL 后恢复失败意图并可重新采集。 |
 | P3-02 | 原生目录浏览、统一及并排 Diff、配置快捷键、hunk、分页、行及文件评论 | Release Xvfb 验证页面、稳定行号、导航和布局切换。Release GUI 提交文件级及新侧行评论，daemon 验证版本编辑、解决及固定锚点。原快照保留历史位置。 |
-| P3-03 | 正式 Scheduler 与 Runner、只读 Reviewer、固定版本 inline review、结构化 Findings | 通过真实 App Server 本机 SSE。分别验证冷启动的独立运行、冻结文件可读、写操作被拒，且无效文件及行号停留在不可信原文。时限沿用 P2 的 Runner，Reviewer 独立超时场景未单列压测。 |
-| P3-04 | 人审决定、旧版本保护、重新验证、请求修改和复审 | Fake E2E 通过并发决定冲突、修改后新批次和复审，以及后续采集使旧批准过时。真实 Reviewer 在 Release GUI 通过人工批准、内容复核和关窗重开。外部工作目录变化由下一次采集观察，批准始终绑定原快照。 |
-| P3-05 | Git 到人审闭环、容量、恢复、客户端与既有终端回归 | 功能闭环通过 Fake 和真实 Codex 本机 SSE 组合验收。覆盖约 14.5 MB 改动文件、257 个额外文件触发容量限制、36 次并发不可变读（最慢 0.030 s）、慢客户端和 SIGKILL。路线图的物理 GPU 帧时间 p95 对照与综合高频输出压测仍待单独测量。 |
+| P3-03 | 正式 Scheduler 与 Runner、只读 Reviewer、固定版本 inline review、结构化 Findings | 通过真实 App Server 本机 SSE。分别验证冷启动的独立运行、冻结文件可读、写操作被拒，且无效文件及行号停留在不可信原文。专项实测 8 秒时限，部分响应后在 8.07 秒进入 uncertain，旧写租约保留。 |
+| P3-04 | 人审决定、旧版本保护、重新验证、请求修改和复审 | Fake E2E 通过并发决定冲突、修改后新批次和复审，以及后续采集使旧批准过时。真实 Reviewer 在 Release GUI 通过人工批准、内容复核和关窗重开。外部工作目录变化由下一次采集观察。使用仍有效的旧 revision 提交决定时，独立复采拒绝已经变化的内容。批准绑定原快照。 |
+| P3-05 | Git 到人审闭环、容量、恢复、客户端与既有终端回归 | 功能闭环通过 Fake 和真实 Codex 本机 SSE 组合验收。覆盖约 14.5 MB 改动文件、257 个额外文件触发容量限制、36 次并发不可变读（最慢 0.030 s）、慢客户端和 SIGKILL。后台虚拟屏幕已完成物理 GPU 数据采集。功能、容量与恢复通过，原 +20% 帧时间门槛未达到。 |
 
 #### 实际验证命令和结果
 
@@ -86,7 +86,39 @@ P1 基础准入以 P0-01 和 Git/SQLite 可行性为准。P0-03 的执行隔离�
 
 主要源码位于 [Git 冻结](../crates/wmcterm-git/src/diff.rs)、[快照服务](../crates/wmcterm-daemon/src/diff.rs)、[Reviewer](../crates/wmcterm-daemon/src/review.rs)、[Codex 适配](../crates/wmcterm-codex/src/headless.rs)、[原生视图](../crates/wmcterm-app/src/orchestration_browser.rs) 和 [CLI](../src/orchestration_cli.rs)。兼容升级由 [迁移 0004](../crates/wmcterm-daemon/src/0004.sql) 完成，测试从真实 P2 schema 升级并校验旧 migration checksum 和已持久化 Task。截图来自 Release wgpu 原生 GUI 的 Xvfb 软件 GL 会话。[统一 Diff](screenshots/p3/diff.png) · [并排 Diff](screenshots/p3/diff-side-by-side.png) · [真实 Codex 审查](screenshots/p3/review.png)
 
-P3 沿用 P2 的默认关闭及用户显式启用，并采用临时私有 Git pack 代替在用户仓库落审查 ref。受限快照可显示 patch 而缺少 Reviewer 工件。Linux 本机通过协议、工具和产品功能闭环。阶段验收保留表中未测项。本轮未消耗在线模型额度，也未开展 P4。
+P3 沿用 P2 的默认关闭及用户显式启用，并采用临时私有 Git pack 代替在用户仓库落审查 ref。受限快照可显示 patch 而缺少 Reviewer 工件。Linux 本机通过协议、工具和产品功能闭环。阶段验收保留表中的物理 GPU 帧时间门槛。本轮未消耗在线模型额度，也未开展 P4。
+
+### P3 专项复核
+
+专项基线为 `2993a5e` 和 `c1a11bb`，专项源码和测试提交为 `2e3d21b`。保持 Linux 单用户部署、现有 P2 生产 opt-in 和只读 Reviewer 边界。验收使用独立 Git 仓库、SQLite、账户目录、Socket 及本机 SSE，沿用原有三张 Release GUI 截图。
+
+| 复核 | 实测结果 |
+| --- | --- |
+| Reviewer 挂起 | Codex 0.174.0 App Server 接收冻结 commit，工具启动子进程后，SSE 发送部分输出并挂起。8.07 秒进入 `uncertain`；当时观测到 cgroup 内有 3 个进程，结束后 scope 清空。Diff patch 与原 Agent Run 保持一致。未产生完整结果或决定，Task 与 Execution 保持 blocked。写租约保留，脏证据下的 `run.reconcile` 被拒，Reviewer Node 仅包含一次 Run |
+| 决定绑定 | 两客户端并发决定只接受一次。外部写入发生在当前 approval 请求之前，未先刷新快照。daemon 用新鲜冻结内容拒绝旧批准，原 Review 进入 stale。应用决定事务核对 Review/Execution revision、Project、Worktree、Execution、base OID、快照策略及内容指纹 |
+| 默认忽略的四个测试 | `actual_codex_stdio_loopback` 与本轮识别的第四个 `actual_codex_inline_review` 使用固定 Codex 和本机 SSE，均通过。`fixture_process_tree_is_reaped`、`fixture_resource_limits_are_enforced` 在隔离 UID 命名空间及用户委托单元通过。先将测试驱动移到叶 cgroup，再在父单元启用 cpu、memory、pids |
+| 最终构建及回归 | `cargo fmt --all -- --check`、workspace 和 fixture Clippy、`cargo test --workspace`（493 通过、0 失败、4 默认忽略，全部专项补跑通过）、两个 Release 构建、P1 CLI、P2 Release Runtime + GUI、P3 Fake、Release 真 Codex 审查与原生人审、UI、Runtime Control、Window State 通过。Window State 在整组运行中曾未给出断言便退出，隔离单独复跑通过 |
+
+使用上节临时单元命令执行 `--review-timeout` 与 `--gpu-report /tmp/wmcterm-p3-virtual-gpu.json`。GPU 单元使用最长 205 秒，保持私有网络与用户身份。GPU harness 在独立 D-Bus、临时 HOME 和私有 Xauthority 下启动 Mutter 42 无头虚拟屏幕及独立 Xwayland；通过 WGPU AdapterInfo 和 DRM 计数核对物理硬件。无头会话的输入与桌面彼此隔离。
+
+#### 物理 GPU 结果
+
+Ubuntu 22.04.5 LTS、Linux 6.8.0-151-generic、Intel Core i5-13400。Release 客户端选择 Intel UHD Graphics 730，PCI `8086:4682`，i915、Mesa 23.2.1、Vulkan。Mutter 虚拟显示 1680×1050@60，应用窗口 900×620。终端持续输出 180 行/秒，每行 148 字节。Diff 为 40 个各 3,200 行的文件加一个 Runner 文件，合成源文本 8,192,000 字节，服务按既有容量截断和分页。Transcript 以 30 个 SSE 增量/秒完成 1,500 条持久事件，原生 Run 面板与尾页 RPC 保留最近 25 条及历史分页。持续终端输出下，从发送回车到收到本机 Shell 回执耗时 20.8 ms。
+
+帧时间包括场景构建与渲染提交。CPU 为该场景 GUI 进程计数之和相对一个 CPU 核心的百分比，GPU 为相同进程的 DRM engine 时间比例。RSS 为该场景采样期间的 GUI 进程总峰值。四视图由四个独立原生窗口打开。机器可读样本包含采样时长和 GPU 提交 p95。[物理 GPU 原始样本](benchmarks/p3-physical-gpu.json)
+
+| 场景 | 帧数 | p50 ms | p95 ms | p99 ms | CPU % | GPU % | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 空载终端，输入驱动 | 82 | 1.466 | 2.080 | 24.882 | 7.9 | 0.79 | 106.9 |
+| 终端持续输出 | 207 | 2.252 | 3.121 | 3.315 | 18.2 | 2.62 | 108.2 |
+| 大型 Unified Diff | 84 | 2.057 | 3.161 | 3.513 | 4.8 | 1.38 | 107.6 |
+| 大型 Side-by-side Diff | 83 | 2.274 | 3.403 | 3.976 | 5.7 | 1.39 | 107.9 |
+| 终端高频输出与大 Diff | 285 | 2.549 | 3.817 | 4.327 | 23.1 | 4.96 | 113.4 |
+| Agent Transcript | 83 | 2.086 | 4.066 | 6.486 | 6.2 | 1.42 | 107.2 |
+| Task、Run、Diff、Review 同开 | 76 | 2.748 | 4.086 | 4.523 | 10.2 | 1.34 | 429.7 |
+| 大 Diff 分页、滚动和文件切换 | 114 | 2.005 | 3.779 | 4.947 | 8.4 | 1.24 | 429.9 |
+
+原预算为空载 p95 × 1.20，本次上限 2.496 ms，终端和大 Diff 并行实测 3.817 ms，较空载增加 83.5%。文本布局热点已收敛到可见终端行更新及叠加面板工作。先前纯终端高频输出 p95 为 7.720 ms，复用相同内容和样式的布局后为 3.121 ms。滚动时复用已成形的面板行，Run 面板改为跟随最新 25 条记录并保留历史分页。P3-01 至 P3-04 通过。P3-05 的功能、恢复、资源和回归验证通过，原性能门仍开放，Linux 单用户 P3 暂未结项。
 
 ## P4 多 Agent 工作流及周期计划
 
