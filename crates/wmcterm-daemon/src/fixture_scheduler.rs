@@ -310,3 +310,53 @@ fn transcript_retention_preserves_uncertain_output_and_audit_events() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn production_recovery_holds_the_account_until_scope_exit_and_distinguishes_pre_turn() -> Result<()>
+{
+    let mut db = seed_scheduler_across_projects(1)?;
+    enqueue_fixture(&db, "production", "project", "agent-v1", 3)?;
+    let active = claim(&mut db, "epoch", 10, "", "fake")?.unwrap();
+    let run = &active.run;
+    db.execute("INSERT INTO operation_intents (id,kind,resource_type,resource_id,daemon_epoch,generation,state,input_json,created_ms,updated_ms)
+        VALUES('launch','runner.launch','run',?1,'epoch',?2,'done','{\"effect_boundary\":\"production_online\"}',0,0)",
+        params![run,active.generation])?;
+    crate::recovery::quarantine_previous_epoch(&mut db, "next-epoch")?;
+    assert!(!crate::recovery::production_account_available(&db)?);
+    let view = || crate::recovery::inspect(&db, &json!({"run_id":run}));
+    assert_eq!(view()?["evidence"]["production_before_turn"], true);
+    assert_eq!(view()?["can_release_for_retry"], false);
+    db.execute(
+        "UPDATE runs SET process_json='{\"restart_scope_empty\":true}' WHERE id=?1",
+        [run],
+    )?;
+    assert!(crate::recovery::production_account_available(&db)?);
+    db.execute("INSERT INTO operation_intents (id,kind,resource_type,resource_id,daemon_epoch,generation,state,input_json,created_ms,updated_ms)
+        VALUES('turn','turn.start','run',?1,'epoch',?2,'uncertain','{}',0,0)", params![run,active.generation])?;
+    let post_turn = view()?;
+    assert_eq!(post_turn["evidence"]["production_before_turn"], false);
+    assert_eq!(post_turn["can_release_for_retry"], false);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM worktree_claims WHERE run_id=?1",
+            [run],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    let mut service = crate::service::Service {
+        db,
+        epoch: "next-epoch".into(),
+        root: std::path::PathBuf::new(),
+        stop: false,
+        fixture_provider: None,
+        production_dispatch: true,
+        production_dispatch_fault: false,
+    };
+    assert!(service.production_block_reason()?.is_none());
+    service.production_dispatch_fault = true;
+    let status = service.dispatch("fixture", "scheduler.status", &json!({}))?;
+    assert_eq!(status["dispatch_enabled"], false);
+    assert_eq!(status["reason_code"], "production_storage_unavailable");
+    Ok(())
+}

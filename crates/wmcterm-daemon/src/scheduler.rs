@@ -293,13 +293,26 @@ impl Scheduler {
                         }
                     }
                     let epoch = service.epoch.clone();
-                    claim(
-                        &mut service.db,
-                        &epoch,
-                        store::now(),
-                        &last_project,
-                        provider,
-                    )
+                    let can_claim = if dispatch.production() {
+                        service
+                            .production_block_reason()
+                            .map(|reason| reason.is_none())
+                    } else {
+                        Ok(true)
+                    };
+                    can_claim.and_then(|ready| {
+                        if ready {
+                            claim(
+                                &mut service.db,
+                                &epoch,
+                                store::now(),
+                                &last_project,
+                                provider,
+                            )
+                        } else {
+                            Ok(None)
+                        }
+                    })
                 };
                 match result {
                     Ok(Some(claim)) => {
@@ -308,13 +321,17 @@ impl Scheduler {
                         let dispatch = dispatch.clone();
                         workers.push(thread::spawn(move || {
                             let outcome = runner::execute(&service, &claim, &dispatch);
+                            let mut service = service.lock().unwrap();
                             if let Err(error) = finish(
-                                &mut service.lock().unwrap().db,
+                                &mut service.db,
                                 &claim,
                                 claim.generation,
                                 outcome,
                                 store::now(),
                             ) {
+                                if dispatch.production() {
+                                    service.production_dispatch_fault = true;
+                                }
                                 runner::log_runtime_error(
                                     "persist_runner_completion",
                                     Some(&claim.run),
@@ -325,7 +342,12 @@ impl Scheduler {
                         continue;
                     }
                     Ok(None) => {}
-                    Err(error) => runner::log_runtime_error("scheduler_claim", None, &error),
+                    Err(error) => {
+                        if dispatch.production() && store::is_storage_error(&error) {
+                            service.lock().unwrap().production_dispatch_fault = true;
+                        }
+                        runner::log_runtime_error("scheduler_claim", None, &error);
+                    }
                 }
                 let _ = wake.recv_timeout(std::time::Duration::from_millis(250));
             }

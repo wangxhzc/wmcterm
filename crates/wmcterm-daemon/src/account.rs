@@ -82,20 +82,7 @@ pub fn account_command(action: &str, executable: &Path) -> Result<()> {
         home.canonicalize()? == home,
         "expected a canonical Codex home"
     );
-    let mut command = Command::new(codex);
-    command
-        .env_clear()
-        .env("HOME", &home)
-        .env("CODEX_HOME", &home)
-        .env("PATH", "/usr/bin:/bin")
-        .current_dir(&home)
-        .args([
-            "-c",
-            "forced_login_method=\"chatgpt\"",
-            "-c",
-            "cli_auth_credentials_store=\"file\"",
-        ])
-        .stdin(Stdio::null());
+    let mut command = dedicated_command(&codex, &home);
     if action == "login" {
         if let Ok(proxy) = std::env::var("WMCTERMD_CODEX_HTTPS_PROXY") {
             let port = crate::runner::codex_launcher::loopback_proxy_port(&proxy)?;
@@ -130,17 +117,41 @@ pub fn account_command(action: &str, executable: &Path) -> Result<()> {
             "dedicated Codex authentication file remains after logout"
         );
     } else if action == "status" {
-        let result = command.args(["login", "status"]).output()?;
-        let authenticated = result.status.success()
-            && [&result.stdout, &result.stderr].iter().any(|output| {
-                String::from_utf8_lossy(output)
-                    .lines()
-                    .any(|line| line.trim() == "Logged in using ChatGPT")
-            });
+        let authenticated = chatgpt_authenticated(&codex, &home)?;
         println!("{}", json!({"chatgpt_authenticated":authenticated}));
     } else {
         bail!("expected account login, logout, status, or capabilities");
     }
     drop(lock);
     Ok(())
+}
+
+fn dedicated_command(codex: &Path, home: &Path) -> Command {
+    let mut command = Command::new(codex);
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("CODEX_HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(home)
+        .args([
+            "-c",
+            "forced_login_method=\"chatgpt\"",
+            "-c",
+            "cli_auth_credentials_store=\"file\"",
+        ])
+        .stdin(Stdio::null());
+    command
+}
+
+pub(super) fn chatgpt_authenticated(codex: &Path, home: &Path) -> Result<bool> {
+    let result = dedicated_command(codex, home)
+        .args(["login", "status"])
+        .output()?;
+    Ok(result.status.success()
+        && [&result.stdout, &result.stderr].iter().any(|output| {
+            String::from_utf8_lossy(output)
+                .lines()
+                .any(|line| line.trim() == "Logged in using ChatGPT")
+        }))
 }

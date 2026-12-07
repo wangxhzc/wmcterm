@@ -37,15 +37,7 @@ pub fn run() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-const PRODUCTION_RELEASE_BLOCKERS: &[&str] = &["authenticated_production_transport_unverified"];
-
-#[cfg(target_os = "linux")]
 pub fn run_production(executable: &std::path::Path) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        PRODUCTION_RELEASE_BLOCKERS.is_empty(),
-        "production dispatch gated: {}",
-        PRODUCTION_RELEASE_BLOCKERS.join(", ")
-    );
     let host = runner::codex_launcher::ProductionLauncher::prepare(executable, None)?;
     server::run(scheduler::Dispatch::Production(std::sync::Arc::new(host)))
 }
@@ -93,7 +85,7 @@ pub fn check_production() -> anyhow::Result<()> {
     let uid = unsafe { libc::geteuid() };
     let host = containment::current_capabilities();
     let home = wmcterm_orchestration::data_dir()?.join("codex-home");
-    let mut blockers = PRODUCTION_RELEASE_BLOCKERS.to_vec();
+    let mut blockers = Vec::new();
     if uid == 0 {
         blockers.push("ordinary_user_required");
     }
@@ -117,10 +109,14 @@ pub fn check_production() -> anyhow::Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
-            "uid":uid,"dispatch_enabled":false,"blockers":blockers,"host_resources":host
+            "uid":uid,"dispatch_enabled":false,"eligible":blockers.is_empty(),"blockers":blockers,"host_resources":host
         }))?
     );
-    anyhow::bail!("production background execution is gated")
+    anyhow::ensure!(
+        blockers.is_empty(),
+        "production background execution is gated"
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

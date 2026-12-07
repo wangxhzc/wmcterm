@@ -764,18 +764,37 @@ the CLI opens the official browser flow. `codex-account status`, `logout`, and
 or logout. The executable must resolve under `/usr`; the supported release is
 Codex 0.174.0. Task Agent revisions use `default` or a specific provider model ID.
 
-The explicit background execution entry is `wmctermd run --enable-codex
-/absolute/path/to/codex` in the delegated user service. The current release
-blocks that entry until the authenticated production transport passes acceptance.
-The configured model route uses `WMCTERMD_CODEX_HTTPS_PROXY` pointing to an
-existing trusted `http://127.0.0.1:PORT` CONNECT proxy. `wmctermd check-production`
-reports admission blockers without starting a task.
+Background execution is off by default. To opt in, stop `wmctermd.service`, then
+complete the dedicated account login above. Add a user-unit drop-in such as
+`$HOME/.config/systemd/user/wmctermd.service.d/60-codex-dispatch.conf` with the
+following settings. Replace the executable and port with the installed Codex
+0.174.0 executable under `/usr` and the existing trusted loopback CONNECT proxy.
+
+```ini
+[Service]
+Environment=WMCTERMD_CODEX_HTTPS_PROXY=http://127.0.0.1:PORT
+ExecStart=
+ExecStart=%h/.local/bin/wmctermd run --enable-codex /absolute/path/to/codex
+```
+
+Run `systemctl --user daemon-reload` and `systemctl --user start wmctermd.service`.
+Use `wmcterm service status` to confirm admission and `journalctl --user -u
+wmctermd.service` to inspect startup errors. `wmctermd check-production` checks
+delegation in its current cgroup and reports account-directory and route
+configuration without submitting a task. To turn dispatch off again, stop the
+service, remove that specific drop-in, reload systemd, and start the base unit.
+Use `wmcterm service stop` for a graceful stop, or `systemctl --user stop
+wmctermd.service` to stop the service and its cgroup. Stop the daemon before
+changing the dedicated account with `codex-account logout` or `login`.
 
 `wmcterm run diagnose RUN_UUID` reads the
-evidence for an uncertain attempt. A verified offline attempt can be released
-with `wmcterm run reconcile RUN_UUID REVISION OPERATOR_NOTE` and explicitly
-retried as a new Execution. The original attempt and its audit record remain in
-the daemon history.
+evidence for an uncertain attempt. An offline attempt, or an online attempt with
+durable proof that it stopped before Turn dispatch, can be released after the
+scope, Git baseline and request checks pass. Use `wmcterm run reconcile RUN_UUID
+REVISION OPERATOR_NOTE`, then explicitly retry as a new Execution. Unverified
+online effects retain the Worktree lease. Unverified process ownership also
+blocks reuse of the dedicated account. The original attempt and its audit record
+remain in the daemon history.
 
 The native **Open Project Tasks** view presents task, execution, session and
 run history separately from the command palette. Esc returns to the terminal.

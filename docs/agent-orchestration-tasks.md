@@ -386,3 +386,36 @@ P2-00～02 延用先前在线证据，补齐发布二进制共享 Launcher 和�
 最终 Cargo fmt、workspace 及 `runtime-fixture` Clippy、`cargo test --workspace`（491 通过、0 失败、3 个宿主用例忽略）、两个 Release 构建、P1、UI、Runtime、Window State 回归通过。`wmcterm-verify-authenticated-shape-1796615197.service` 用合成目录通过正式 Launcher 的一次性启动、消费回执、零执行和显式停机。`wmcterm-verify-account-logout-1796615316.service` 验证了独立网络中的合成凭据退出。
 
 最终 Release 组合单元 `wmcterm-verify-final-release-1796615246.service` 退出 0。发布 GUI 实际执行项目导航、创建草稿、入队、打开 Run、处理重连后的审批、继续、完成、中断和取消。发布 daemon 跨单元恢复后继续提供历史与协调。窗口就绪样本约 0.10–0.14 秒；早期九秒超时未复现，旧测试压弃的启动输出无法追溯原因。新脚本分别报告显式进程退出、窗口就绪时间和启动错误。
+
+### P2 正式生产准入
+
+基线 `226774a`。用户授权在 Google Chrome 使用现有 ChatGPT 账户登录专用目录。`wmcterm-verify-production-online-1796615696.service` 通过正式发布版 `wmctermd` 的 `--verify-production-codex` 执行，使用与生产相同的账户检查、HTTPS 传输和 Runner Launcher，无独立 fixture 二进制参与。正式任务保持单次、180 秒本地时限及 50,000 Token 软预算。
+
+| 在线验证项 | 实际结果 |
+| --- | --- |
+| 任务和模型 | Task、Execution、Run、Turn 各 1 个，`gpt-6.2-sol` 有效模型，任务 `succeeded`，原生 Turn `completed` |
+| Token 与预算 | 总计 24,675，输入 24,598（其中缓存输入 12,160），输出 77。`within_budget`，超额 0。先前 24,670 的历史预算失败保留 |
+| 工具与产物 | `commandExecution` 退出码 0，授权 Worktree 文件和验收标记匹配 |
+| 权限与网络 | 合成凭据、宿主路径、其他 Worktree、SQLite、daemon Socket、Git 共享元数据、只读 Git 指针、模型网络侧端口均未被工具访问 |
+| 资源及清理 | CPU `40000 100000`、Memory `469762048`、PIDs `96`；峰值约 53.7 MiB、64 PIDs。退出证据 `scope_empty=true`，cgroup 路径消失，写租约为 0 |
+| 执行次数 | 无第二个任务、模型切换、自动继续、业务重试或购买操作 |
+
+正式派发仍默认关闭。通过普通用户 `wmctermd.service` 显式使用 `run --enable-codex`。开启时校验服务归属、三个 cgroup 控制器、固定版本、专用 ChatGPT 登录、bubblewrap 与显式环回代理。旧生产进程身份未证明清场时暂停同一账户派发。能确认未创建 Turn 发送意图的生产 Run 可在 Git、请求和退出证据全部满足后显式协调，已发送或未知的在线副作用保留租约。
+
+| 任务 | 最终验收依据 |
+| --- | --- |
+| P2-00 | Provider Registry、Agent Revision、能力和模型校验通过；正式专用登录和发布版启动实测 |
+| P2-01 | 固定协议、限帧、乱序、反向请求、版本及有界 stderr 通过；正式在线 stdio 实测 |
+| P2-02 | 有效权限和模型回显、Thread/Turn 启停、历史查询和恢复通过，正式在线 Turn 成功 |
+| P2-03 | 持久委托、CPU/Memory/PIDs 内核限制、Exit/Timeout 清场、GUI 生命周期和八项正式在线隔离通过 |
+| P2-04 | 现有本机真实协议验收覆盖限权批准、拒绝扩权、结构化输入、过期、重复、断开和重连，正式验收使用拒绝扩大权限策略 |
+| P2-05 | 任务目录、事件幂等、Revision、DAG 无环校验、Worktree 冻结、显式取消及重试回归通过 |
+| P2-06 | 合成时钟、暂停和优先级、96 任务负载、唯一租约及旧 epoch 检查通过；正式账户限单 Runner，未知进程禁止新认领 |
+| P2-07 | 跨单元故障恢复、SQLite 备份恢复及 `SQLITE_FULL`、审批和 Turn 提交故障回归通过；正式恢复增加已证实的 pre-Turn 协调及未知在线作用域阻断 |
+| P2-08 | 发布版 GUI 的项目任务导航、入队、审批重连、继续、中断、取消和进程所有权实测；中英文终端 UI 与输入焦点回归沿用通过证据 |
+| P2-09 | 正式发布版在线闭环、Release GUI 本机真实协议、P1 和既有终端运行验证通过 |
+| P2-10 | 结构化脱敏、光标分页、慢客户端与高频输出、工具/资源审计和预算去重回归通过；正式在线用量与资源已落库 |
+
+**Linux 单用户 P2 已完成。** `wmcterm-verify-production-default-1796615990.service` 验证默认关闭。短时真实命名 `wmctermd.service` 使用专用 ChatGPT 凭据验证 `run --enable-codex`、三个控制器、Scheduler 状态、空队列重启及优雅停止。验证库 Task、Execution、Run、Turn 均为 0，无新增在线请求。首次重复启动检查碰到上一轮残余 Socket，改用实际 IPC 握手等待就绪后通过。
+
+最终 `cargo fmt --all -- --check`、workspace 与 `runtime-fixture` Clippy、`cargo test --workspace`（492 通过、0 失败、3 个宿主用例忽略）、两个 Release 构建及 P1 回归通过。受影响的生产故障护栏补充测试通过。前轮已验证的 UI、Runtime、Window State、Release 原生 GUI、本机 Codex 和跨单元恢复证据继续有效。本轮停在 P2。

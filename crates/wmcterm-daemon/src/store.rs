@@ -23,6 +23,24 @@ pub fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+pub(super) fn is_storage_error(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode;
+    matches!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(
+            ErrorCode::DiskFull
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::DatabaseCorrupt
+                | ErrorCode::NotADatabase
+                | ErrorCode::ReadOnly
+                | ErrorCode::CannotOpen
+                | ErrorCode::OutOfMemory
+        )
+    )
+}
+
 pub fn open(path: &Path, epoch: &str) -> Result<Connection> {
     open_at(path, epoch, 3)
 }
@@ -324,6 +342,7 @@ mod tests {
             },
         )
         .unwrap_err();
+        assert!(is_storage_error(&full));
         assert_eq!(
             full.downcast_ref::<rusqlite::Error>()
                 .and_then(rusqlite::Error::sqlite_error_code),

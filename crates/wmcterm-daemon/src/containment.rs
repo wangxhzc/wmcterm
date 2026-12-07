@@ -56,7 +56,15 @@ pub(super) fn current_scope() -> Result<PathBuf> {
 
 pub(crate) fn current_capabilities() -> serde_json::Value {
     current_scope()
-        .and_then(|path| controller_status(&path))
+        .and_then(|path| {
+            let delegated = path.parent().filter(|parent| {
+                path.ends_with("supervisor")
+                    && parent
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().ends_with(".service"))
+            });
+            controller_status(delegated.unwrap_or(&path))
+        })
         .unwrap_or_else(
             |error| serde_json::json!({"cgroup_v2":false,"probe_error":error.to_string()}),
         )

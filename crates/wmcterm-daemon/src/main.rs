@@ -38,7 +38,7 @@ fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
             println!(
-                "wmctermd run | check-host [--exercise] | check-production | codex-account ACTION CODEX_EXECUTABLE\nWMCTERMD_DATA_DIR selects an absolute private data directory."
+                "wmctermd run [--enable-codex CODEX_EXECUTABLE]\nwmctermd check-host [--exercise] | check-production\nwmctermd codex-account login|logout|status|capabilities CODEX_EXECUTABLE\nWMCTERMD_DATA_DIR selects an absolute private data directory."
             );
             Ok(())
         }

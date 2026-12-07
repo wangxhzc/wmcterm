@@ -85,6 +85,7 @@ struct RunEvidence {
     lease: bool,
     scope_empty: bool,
     offline_boundary: bool,
+    production_before_turn: bool,
     git_baseline_clean: bool,
     connections_closed: bool,
     side_effects_bounded: bool,
@@ -95,7 +96,7 @@ impl RunEvidence {
         self.state == "uncertain"
             && self.lease
             && self.scope_empty
-            && self.offline_boundary
+            && (self.offline_boundary || self.production_before_turn)
             && self.git_baseline_clean
             && self.connections_closed
             && self.side_effects_bounded
@@ -118,6 +119,11 @@ fn evidence(db: &Connection, id: &str) -> Result<RunEvidence> {
                   COALESCE(json_extract(q.decision_json,'$.kind'),'decline') NOT IN ('decline','timed_out')))
                 AND NOT EXISTS(SELECT 1 FROM operation_intents i WHERE i.resource_id=r.id AND i.resource_type='run'
                   AND (i.state IN ('planned','dispatching') OR i.kind NOT IN ('runner.launch','turn.start','run.continue','run.finish','run.interrupt','run.reconcile'))),
+              EXISTS(SELECT 1 FROM operation_intents i WHERE i.resource_id=r.id AND i.resource_type='run'
+                AND i.kind='runner.launch' AND i.daemon_epoch=r.daemon_epoch AND i.generation=r.generation
+                AND json_extract(i.input_json,'$.effect_boundary')='production_online')
+                AND NOT EXISTS(SELECT 1 FROM operation_intents i WHERE i.resource_id=r.id AND i.resource_type='run' AND i.kind='turn.start')
+                AND NOT EXISTS(SELECT 1 FROM sessions s JOIN turns u ON u.session_id=s.id WHERE s.run_id=r.id),
               w.path,w.branch_ref,e.base_oid
          FROM runs r JOIN nodes n ON n.id=r.node_id JOIN executions e ON e.id=n.execution_id
          JOIN tasks t ON t.id=e.task_id JOIN worktrees w ON w.id=r.worktree_id AND w.id=e.primary_worktree_id
@@ -126,8 +132,8 @@ fn evidence(db: &Connection, id: &str) -> Result<RunEvidence> {
              execution:row.get(4)?,node:row.get(5)?,project:row.get(6)?,worktree:row.get(7)?,
              epoch:row.get(8)?,generation:row.get(9)?,lease:row.get(10)?,scope_empty:row.get(11)?,
              offline_boundary:row.get(12)?,git_baseline_clean:false,connections_closed:row.get(13)?,
-             side_effects_bounded:row.get(14)?,
-         },row.get(15)?,row.get(16)?,row.get(17)?)))?;
+             side_effects_bounded:row.get(14)?,production_before_turn:row.get(15)?,
+         },row.get(16)?,row.get(17)?,row.get(18)?)))?;
     let path = PathBuf::from(OsString::from_vec(raw_path));
     let git_check = || -> Result<bool> {
         let repo = crate::service::repository(db, &result.project)?;
@@ -142,6 +148,17 @@ fn evidence(db: &Connection, id: &str) -> Result<RunEvidence> {
     };
     result.git_baseline_clean = git_check().unwrap_or(false);
     Ok(result)
+}
+
+pub(super) fn production_account_available(db: &Connection) -> Result<bool> {
+    // An unresolved worktree effect retains its own lease. Unresolved process
+    // ownership also blocks reuse of the shared, writable provider home.
+    Ok(db.query_row("SELECT NOT EXISTS(SELECT 1 FROM runs r JOIN operation_intents i
+        ON i.resource_id=r.id AND i.resource_type='run' AND i.kind='runner.launch'
+        AND i.daemon_epoch=r.daemon_epoch AND i.generation=r.generation
+        WHERE r.state='uncertain' AND json_extract(i.input_json,'$.effect_boundary')='production_online'
+        AND COALESCE(json_extract(r.process_json,'$.exit.scope_empty')=1
+          OR json_extract(r.process_json,'$.restart_scope_empty')=1,0)=0)", [], |r| r.get(0))?)
 }
 
 pub(super) fn inspect(db: &Connection, params: &serde_json::Value) -> Result<serde_json::Value> {

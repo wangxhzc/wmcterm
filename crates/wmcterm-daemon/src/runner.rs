@@ -78,6 +78,9 @@ pub(super) fn execute(
     match result {
         Ok(outcome) => outcome,
         Err(error) => {
+            if dispatch.production() && store::is_storage_error(&error) {
+                service.lock().unwrap().production_dispatch_fault = true;
+            }
             log_runtime_error("runner", Some(&claim.run), &error);
             if runner.turn_dispatched {
                 Outcome::Uncertain("turn_outcome_unverified")

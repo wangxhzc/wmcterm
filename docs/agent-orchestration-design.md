@@ -2,6 +2,8 @@
 
 本阶段为详细设计与架构评审。既有源码、已执行探针与拟建控制分别见下文。保留 Rust 原生 GPU 终端、独立 `wmctermd`、SQLite、Git Worktree 与 Codex App Server。P2 先验收单 Agent 后台闭环，P3 引入代码审查，P4 再开放多节点编排。
 
+当前 Linux 单用户 P2 已通过正式 Launcher 的认证、在线运行和安全验收。普通用户服务默认关闭后台派发，显式启用才进入生产模式。Windows、macOS 仍按原平台计划。正式安装、账户与运行方式见 [README](../README.md#linux-task-catalog-and-runtime-previews)，实际证据见 [P2 生产准入](agent-orchestration-tasks.md#p2-正式生产准入)。
+
 | 契约 | 详细设计 |
 | --- | --- |
 | 领域术语、状态和 Provider | [领域模型](agent-orchestration-domain.md) |

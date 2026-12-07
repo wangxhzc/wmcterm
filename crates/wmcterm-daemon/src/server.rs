@@ -73,6 +73,7 @@ fn serve(root: std::path::PathBuf, uid: u32, dispatch: Dispatch) -> Result<()> {
         stop: false,
         fixture_provider: dispatch.fixture_provider(),
         production_dispatch: dispatch.production(),
+        production_dispatch_fault: false,
     };
     service.recover()?;
     dispatch.recover_scopes(&service.db, &service.epoch)?;
@@ -201,7 +202,11 @@ fn handle(mut stream: UnixStream, service: Arc<Mutex<Service>>) -> Result<()> {
         if service.stop {
             Err(anyhow::anyhow!("invalid_state: daemon is stopping"))
         } else {
-            service.dispatch(namespace, &request.method, &request.params)
+            let result = service.dispatch(namespace, &request.method, &request.params);
+            if service.production_dispatch && result.as_ref().is_err_and(store::is_storage_error) {
+                service.production_dispatch_fault = true;
+            }
+            result
         }
     } else {
         Err(anyhow::anyhow!("invalid_request"))

@@ -209,6 +209,12 @@ impl ProductionLauncher {
             "dedicated_codex_home_unverified"
         );
         let executable = crate::account::pinned_codex(executable)?;
+        if !verify {
+            ensure!(
+                crate::account::chatgpt_authenticated(&executable, &home)?,
+                "dedicated_chatgpt_login_required"
+            );
+        }
         let proxy = std::env::var("WMCTERMD_CODEX_HTTPS_PROXY")
             .context("production_model_route_unconfigured")?;
         let proxy_port = loopback_proxy_port(&proxy)?;

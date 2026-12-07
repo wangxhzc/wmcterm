@@ -22,14 +22,15 @@ pub(super) fn dispatch(
     params: &Value,
 ) -> Result<Value> {
     let fixture_provider = service.fixture_provider;
+    let production_block = if method.starts_with("scheduler.") {
+        service.production_block_reason()?
+    } else {
+        None
+    };
     let db = &mut service.db;
     match method {
         "scheduler.status" => {
-            let mut status = scheduler_status(db)?;
-            if service.production_dispatch {
-                status["dispatch_enabled"] = json!(true);
-                status["reason_code"] = Value::Null;
-            }
+            let mut status = scheduler_status(db, production_block)?;
             if let Some(provider) = fixture_provider {
                 status["fixture_provider"] = json!(provider);
             }
@@ -37,7 +38,7 @@ pub(super) fn dispatch(
         }
         "scheduler.pause" | "scheduler.resume" => {
             store::mutate(db, namespace, method, params, |tx| {
-                set_pause(tx, params, method == "scheduler.pause")
+                set_pause(tx, params, method == "scheduler.pause", production_block)
             })
         }
         "agent_definition.publish" => store::mutate(db, namespace, method, params, |tx| {
@@ -58,21 +59,26 @@ pub(super) fn dispatch(
     }
 }
 
-fn scheduler_status(db: &Connection) -> Result<Value> {
+fn scheduler_status(db: &Connection, production_block: Option<&str>) -> Result<Value> {
     Ok(db.query_row("SELECT paused,revision,updated_ms FROM scheduler_control WHERE singleton=1",[],|r|
         Ok(json!({"paused":r.get::<_,bool>(0)?,"revision":r.get::<_,i64>(1)?,"updated_ms":r.get::<_,i64>(2)?,
-            "dispatch_enabled":false,"reason_code":"production_isolation_unverified"})))?)
+            "dispatch_enabled":production_block.is_none(),"reason_code":production_block})))?)
 }
 
-fn set_pause(tx: &Transaction<'_>, p: &Value, paused: bool) -> Result<Value> {
-    let current = scheduler_status(tx)?;
+fn set_pause(
+    tx: &Transaction<'_>,
+    p: &Value,
+    paused: bool,
+    production_block: Option<&str>,
+) -> Result<Value> {
+    let current = scheduler_status(tx, production_block)?;
     let rev = current["revision"]
         .as_i64()
         .context("missing scheduler revision")?;
     revision(p, rev)?;
     tx.execute("UPDATE scheduler_control SET paused=?1,revision=revision+1,updated_ms=?2 WHERE singleton=1",
         params![paused, now()])?;
-    let mut result = scheduler_status(tx)?;
+    let mut result = scheduler_status(tx, production_block)?;
     result["event_seq"] = store::event(
         tx,
         if paused {

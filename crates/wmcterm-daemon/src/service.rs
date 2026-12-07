@@ -16,6 +16,7 @@ pub struct Service {
     pub stop: bool,
     pub fixture_provider: Option<&'static str>,
     pub production_dispatch: bool,
+    pub production_dispatch_fault: bool,
 }
 
 pub(super) fn field<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
@@ -108,6 +109,18 @@ fn paged(
 }
 
 impl Service {
+    pub fn production_block_reason(&self) -> Result<Option<&'static str>> {
+        if !self.production_dispatch {
+            Ok(Some("production_dispatch_disabled"))
+        } else if self.production_dispatch_fault {
+            Ok(Some("production_storage_unavailable"))
+        } else if !crate::recovery::production_account_available(&self.db)? {
+            Ok(Some("production_scope_unverified"))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn dispatch(&mut self, namespace: &str, method: &str, p: &Value) -> Result<Value> {
         match method {
             "service.hello" => Ok(
@@ -115,11 +128,14 @@ impl Service {
                 "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests"],
                 "limits":{"frame_bytes":wmcterm_orchestration::MAX_FRAME}}),
             ),
-            "service.status" => Ok(
-                json!({"instance_id":self.epoch,"phase":"ready","agent_execution_enabled":self.production_dispatch,
-                    "execution_block_reason":(!self.production_dispatch).then_some("production_isolation_unverified"),"fixture_provider":self.fixture_provider,
+            "service.status" => {
+                let reason = self.production_block_reason()?;
+                Ok(
+                    json!({"instance_id":self.epoch,"phase":"ready","agent_execution_enabled":reason.is_none(),
+                    "execution_block_reason":reason,"fixture_provider":self.fixture_provider,
                     "host_resources":crate::containment::current_capabilities()}),
-            ),
+                )
+            }
             "service.stop" => {
                 ensure!(
                     p["instance_id"] == self.epoch,
