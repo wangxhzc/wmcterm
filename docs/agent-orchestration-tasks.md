@@ -120,6 +120,44 @@ Ubuntu 22.04.5 LTS、Linux 6.8.0-151-generic、Intel Core i5-13400。Release 客
 
 原预算为空载 p95 × 1.20，本次上限 2.496 ms，终端和大 Diff 并行实测 3.817 ms，较空载增加 83.5%。文本布局热点已收敛到可见终端行更新及叠加面板工作。先前纯终端高频输出 p95 为 7.720 ms，复用相同内容和样式的布局后为 3.121 ms。滚动时复用已成形的面板行，Run 面板改为跟随最新 25 条记录并保留历史分页。P3-01 至 P3-04 通过。P3-05 的功能、恢复、资源和回归验证通过，原性能门仍开放，Linux 单用户 P3 暂未结项。
 
+#### P3-05 固定负载优化复测
+
+以 `2e3d21b`、`e8da1b1` 为基线，保留历史 3.817 ms 样本及 **2.496 ms** 固定上限。三轮未优化的并行 p95 为 **3.956、3.970、3.788 ms**，中位数 3.956 ms，范围 3.788–3.970 ms。所有轮次沿用同一 Release 驱动、Intel UHD 730 Vulkan、1680×1050@60 的后台 Mutter/Xwayland、900×620 窗口、41 个文件、180 行/秒的 PTY 和 30 条/秒的 SSE。每轮保留原采样窗口、加载动作和全部正常帧。
+
+独立分段诊断的并行场景采集了 287 帧，共 789.253 ms 帧内耗时。场景布局和上传占 27.6%，底层 glyphon 准备占 20.5%，叠加层准备占 8.8%，面板行模型和布局占 5.8%。绘制编码、队列提交、CPU 端呈现和取帧分别占 6.4%、8.7%、4.9%、3.0%。PTY 事件分派另有 208 次，p95 为 0.268 ms，包含取队列锁和快照分派。静态 Diff 滚动阶段无需再次调用 RPC。分页和切换的 9 次 RPC worker 调用 p95 为 38.76 ms，主线程通过现有事件投递取得结果。GPU 执行用 DRM 引擎累计计数衡量，提交与呈现数值是 CPU 侧调用时间，二者不作同一指标使用。宿主 `perf_event_paranoid=4` 使普通用户调用栈采样不可用，分段证据来自应用计时和 DRM；系统策略保持原样。
+
+第一组优化将底层和叠加层的布局、字形顶点和 atlas 分开失效。并行场景叠加层准备从 287 次降至 83 次（282 帧），面板构造总时间从 46.156 降至 5.212 ms；独立诊断中的并行 p95 为 3.347 ms。随后对 ASCII 分行和不透明覆盖区裁剪分别做了试验，诊断并行 p95 为 3.666 和 3.718 ms。这两项未显示稳定收益，最终实现移除了这两个试验分支。最终保留可见行投影、独立 atlas 顶点缓存和有界选中态行布局缓存。重绘节奏、终端快照、呈现模式及可见内容沿用原契约。
+
+正式采样使用上节 `systemd-run` 与 `--gpu-report` 命令。每轮用新的临时用户单元和不同 JSON 路径，串行运行 Release 客户端和 daemon。诊断单元额外传入 `--setenv=WMCTERM_FRAME_PROFILE=1`，其时间不纳入三轮正式统计。后处理对各轮的场景 p95 取中位及最小、最大值，并独立用固定上限比较，不采纳单轮最优结果。
+
+最终实现提交为 `33f047b`。关闭诊断的三轮正式并行 p95 分别为 **3.215、3.272、3.354 ms**，中位 **3.272 ms**，范围 **3.215–3.354 ms**。中位 p95 降低 **17.3%**，仍高于原上限 **0.776 ms**。Linux 单用户 P3-05 维持性能未通过，P3 暂未结项。
+
+以下为各组三轮指标的中位值，单位及统计方法沿用物理 GPU 原始验收。
+
+| 场景 | p50 ms | p95 ms | p99 ms | CPU % | GPU % | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 空载终端 | 1.455 → 0.985 | 2.032 → 1.410 | 22.753 → 21.327 | 7.8 → 7.1 | 0.79 → 0.88 | 106.6 → 106.6 |
+| 终端持续输出 | 2.298 → 2.293 | 3.254 → 3.142 | 3.620 → 3.334 | 18.4 → 17.7 | 2.57 → 2.60 | 108.0 → 107.9 |
+| 大型 Unified Diff | 2.327 → 1.504 | 3.400 → 2.713 | 4.349 → 10.699 | 6.1 → 4.8 | 1.40 → 1.63 | 107.7 → 108.0 |
+| 大型 Side-by-side Diff | 2.353 → 1.224 | 3.414 → 1.669 | 3.584 → 1.856 | 6.0 → 4.2 | 1.39 → 1.30 | 108.0 → 108.6 |
+| 终端与大 Diff | 2.669 → 2.263 | 3.956 → 3.272 | 4.184 → 4.229 | 24.8 → 21.6 | 5.35 → 5.54 | 113.7 → 113.5 |
+| Agent Transcript | 2.287 → 1.353 | 3.365 → 2.130 | 12.861 → 3.303 | 6.4 → 4.6 | 1.36 → 1.26 | 107.1 → 107.8 |
+| Task、Run、Diff、Review | 2.936 → 1.381 | 4.017 → 2.075 | 4.260 → 2.478 | 10.2 → 7.0 | 1.26 → 1.22 | 429.5 → 431.6 |
+| 分页、滚动和切换 | 2.241 → 1.686 | 4.737 → 3.986 | 6.177 → 5.276 | 9.7 → 8.3 | 1.32 → 1.26 | 429.8 → 432.4 |
+
+三轮终端输入回执从 19.1、19.9、21.1 ms 变为 20.9、14.6、19.3 ms，每轮的 1,500 条 Transcript 均完整持久化。纯终端 p95 由 3.254 降至 3.142 ms。Unified Diff 的尾部仍需关注，三个优化轮的 p99 为 10.959、9.238、10.699 ms。对应峰值中有 8.867–10.298 ms 落在渲染回调内，现有阶段统计未将单个峰值归因到具体 Vulkan 调用。并行场景的剩余耗时主要来自底层文字变化后的整形与字形准备。最终诊断中每窗口整形调用为 219 次，裁剪和 ASCII 试验分别为 363、372 次。保留全部采样及尾部峰值。[原始各轮和分段数据](benchmarks/p3-physical-gpu.json)
+
+| 本轮回归命令 | 实际结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 通过 |
+| `cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p wmcterm-daemon --all-targets --features runtime-fixture -- -D warnings` | 通过，保留已有 manifest 未使用依赖提示 |
+| `cargo test --workspace` | 494 通过、0 失败、4 默认忽略。专项用例沿用上一轮宿主结果 |
+| `cargo build --release -p wmcterm -p wmcterm-daemon --bin wmcterm --bin wmctermd` | 两个 Release 构建通过 |
+| `python3 -B scripts/orchestration-p1-smoke.py target/release/wmctermd target/release/wmcterm` | P1 CLI 与服务回归通过 |
+| `scripts/orchestration-runtime-smoke.py --unit UNIT --cli target/release/wmcterm --daemon target/release/wmctermd --codex CODEX --gui` | 委托用户单元内真实 Codex 与本机 SSE 通过。覆盖审批、继续、取消、超时、跨单元恢复及 Release GUI 重连 |
+| `scripts/orchestration-diff-smoke.py --cli target/release/wmcterm --fixture target/debug/examples/wmctermd-runtime-fixture --screenshots SCREENSHOTS` | Release 原生双模式 Diff、评论和审查闭环通过。两张新 Diff 截图与原图逐字节相同，沿用原有截图及真实 Codex Review 截图 |
+| `scripts/ui-smoke.sh`、`scripts/runtime-control-smoke.sh`、`scripts/window-state-smoke.sh` | 隔离显示会话内均通过 |
+
 ## P4 多 Agent 工作流及周期计划
 
 | ID | 任务和交付件 | 依赖 | 验收标准 |
