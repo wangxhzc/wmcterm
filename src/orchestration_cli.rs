@@ -249,6 +249,14 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
             json!({
             "task_id":task,"execution_id":execution,"expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
         )?,
+        ("node", [action @ ("pause" | "resume"), execution, node, revision]) => rpc(
+            if *action == "pause" {
+                "node.pause"
+            } else {
+                "node.resume"
+            },
+            json!({"execution_id":execution,"node_id":node,"expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
+        )?,
         ("execution", [action @ ("pause" | "resume"), id, revision]) => rpc(
             &format!("execution.{action}"),
             json!({"execution_id":id,"expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),

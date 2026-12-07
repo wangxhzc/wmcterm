@@ -52,6 +52,19 @@ fn claim(
             OR e.state='running' AND json_extract(e.frozen_json,'$.workflow_failure') IS NOT NULL)
           AND e.desired_state='run' AND t.desired_state='run'
           AND NOT EXISTS(SELECT 1 FROM workflow_execution_control c WHERE c.execution_id=e.id)
+          AND NOT EXISTS(SELECT 1 FROM workflow_node_control c WHERE c.node_id=n.id)
+          AND NOT EXISTS (
+              SELECT 1 FROM json_each(e.frozen_json,'$.resources') budget
+              WHERE budget.key IN ('cpu_millicores','memory_mib','pids')
+                AND COALESCE(json_extract(a.definition_json,'$.definition.resources.'||budget.key),
+                      CASE budget.key WHEN 'cpu_millicores' THEN 500 WHEN 'memory_mib' THEN 512 ELSE 128 END)
+                    + COALESCE((
+                        SELECT SUM(COALESCE(json_extract(rr.effective_json,'$.resources.'||budget.key), budget.value))
+                        FROM worktree_claims lease
+                        JOIN runs rr ON rr.id=lease.run_id JOIN nodes nn ON nn.id=rr.node_id
+                        WHERE nn.execution_id=e.id
+                    ),0) > budget.value
+          )
           AND wr.revoked_ms IS NULL AND n.ready_at_ms<=?1 AND e.not_before_ms<=?1 AND p.state='enabled'
           AND w.state='ready' AND w.origin='managed' AND w.project_id=p.id
           AND (w.id=e.primary_worktree_id OR json_extract(n.config_json,'$.workspace')='branch_write')
@@ -324,7 +337,7 @@ impl Dispatch {
         }
     }
 
-    fn scheduler_provider(&self) -> Option<&'static str> {
+    pub(super) fn scheduler_provider(&self) -> Option<&'static str> {
         match self {
             Self::LocalAcceptance(_) | Self::Production(_) => Some("codex"),
             _ => self.fixture_provider(),

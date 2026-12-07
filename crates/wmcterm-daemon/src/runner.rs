@@ -251,6 +251,43 @@ impl Supervisor<'_> {
             })?;
         }
         exit.context("verify runner exit and empty scope")?;
+        if matches!(
+            outcome,
+            Ok(Outcome::Completed | Outcome::CompletedAtTokenBudget)
+        ) && new_branch
+        {
+            let reference = format!("refs/wmcterm/commits/{}", self.claim.run);
+            let operation = self.transaction(|tx| {
+                let publish: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM nodes JOIN json_each(config_json,'$.outputs') output
+                    WHERE nodes.id=?1 AND json_extract(output.value,'$.source')='managed.commit')",
+                    [&self.claim.node], |row| row.get(0),
+                )?;
+                publish.then(|| self.intent(tx,"workflow.commit",
+                    &json!({"base_oid":base,"source_ref":branch,"publication_ref":reference,
+                        "worktree_id":self.claim.worktree}))).transpose()
+            })?;
+            if let Some(operation) = operation {
+                let area = root.join("workflow-scratch");
+                crate::server::private_directory(&area, unsafe { libc::geteuid() })?;
+                let directory = ReviewCheckout(area.join(&operation));
+                crate::server::private_directory(&directory.0, unsafe { libc::geteuid() })?;
+                let commit = wmcterm_git::publish_workflow_commit(
+                    &linked,
+                    &base,
+                    &branch,
+                    &reference,
+                    &directory.0,
+                )?;
+                self.transaction(|tx| {
+                    let evidence = json!({"kind":"git_commit","oid":commit.oid,"tree_oid":commit.tree,
+                        "base_oid":base,"ref":reference,"source_ref":branch,"worktree_id":self.claim.worktree});
+                    tx.execute("UPDATE operation_intents SET state='done',outcome_json=?1,updated_ms=?2
+                        WHERE id=?3 AND state='dispatching'",params![evidence.to_string(),now(),operation])?;
+                    Ok(())
+                })?;
+            }
+        }
         match outcome {
             Err(error)
                 if error.downcast_ref::<ProviderError>()

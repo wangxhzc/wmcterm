@@ -76,6 +76,7 @@ fn serve(root: std::path::PathBuf, uid: u32, dispatch: Dispatch) -> Result<()> {
         production_dispatch_fault: false,
     };
     service.recover()?;
+    crate::workflow_integration::recover(&mut service.db)?;
     crate::diff::recover(&mut service)?;
     dispatch.recover_scopes(&service.db, &service.epoch)?;
     crate::review::cleanup_closed_checkouts(&service)?;
@@ -93,6 +94,8 @@ fn serve(root: std::path::PathBuf, uid: u32, dispatch: Dispatch) -> Result<()> {
     listener.set_nonblocking(true)?;
     let service = Arc::new(Mutex::new(service));
     let (wakeup, events) = std::sync::mpsc::sync_channel(1);
+    let integration = (dispatch.scheduler_provider().is_some() && !dispatch.single_run())
+        .then(|| crate::workflow_integration::start(Arc::clone(&service)));
     let scheduler = Scheduler::start(Arc::clone(&service), dispatch, events);
     let diff = crate::diff::start(Arc::clone(&service));
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
@@ -137,6 +140,11 @@ fn serve(root: std::path::PathBuf, uid: u32, dispatch: Dispatch) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("scheduler thread panicked"))?;
     diff.join()
         .map_err(|_| anyhow::anyhow!("Diff worker panicked"))?;
+    if let Some(integration) = integration {
+        integration
+            .join()
+            .map_err(|_| anyhow::anyhow!("Integration worker panicked"))?;
+    }
     drop(listener);
     fs::remove_file(endpoint)?;
     Ok(())

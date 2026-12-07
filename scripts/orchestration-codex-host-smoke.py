@@ -134,7 +134,7 @@ class Fixture(BaseHTTPRequestHandler):
             name = "exec_command" if "exec_command" in tools else "shell_command"
             assert name in tools
             args = {"cmd" if name == "exec_command" else "command":
-                    "printf synthetic-approval" if approval else self.server.command}
+                    "printf synthetic-approval" if approval else getattr(self.server, "command_for_prompt", lambda _: self.server.command)(prompt)}
             if approval:
                 args.update(sandbox_permissions="require_escalated",
                             justification="Synthetic approval fixture. The client declines.")

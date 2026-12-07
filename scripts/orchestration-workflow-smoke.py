@@ -102,6 +102,33 @@ def exercise(options, root, model=None):
     env = {"PATH": os.environ["PATH"], "HOME": str(home), "WMCTERMD_DATA_DIR": str(root / "data"),
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
+    if options.fixture:
+        helper = root / "git-fixture"
+        helper.mkdir()
+        wrapper = helper / "git"
+        wrapper.write_text("""#!/usr/bin/python3
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+root = Path(__file__).parent
+git = ["/usr/bin/git", *sys.argv[1:]]
+if sys.argv[-3:] == ["update-ref", "--no-deref", "--stdin"] and (root / "armed").exists():
+    transaction = sys.stdin.buffer.read()
+    result = subprocess.run(git, input=transaction)
+    if result.returncode == 0 and b"create refs/wmcterm/integrations/" in transaction:
+        (root / "published").write_bytes(transaction)
+        deadline = time.monotonic() + 8
+        while not (root / "released").exists() and time.monotonic() < deadline:
+            time.sleep(.025)
+    sys.exit(result.returncode)
+os.execv(git[0], git)
+""")
+        wrapper.chmod(0o700)
+        env["PATH"] = str(helper) + ":" + env["PATH"]
+
     def git(*arguments):
         subprocess.run(["git", "-C", repo, *arguments], env=env, check=True, capture_output=True)
 
@@ -255,12 +282,21 @@ key = "parallel_fixture"
 name = "Two independent writers"
 max_parallel = 2
 
+[resources]
+cpu_millicores = 1000
+memory_mib = 1024
+pids = 256
+
 [[nodes]]
 id = "left"
 kind = "agent"
 agent = "implementer@2"
 workspace = "branch_write"
 prompt = "parallel writer left: measure fixture isolation"
+
+[nodes.outputs.commit]
+type = "git_commit"
+source = "managed.commit"
 
 [[nodes]]
 id = "right"
@@ -269,10 +305,23 @@ agent = "implementer@2"
 workspace = "branch_write"
 prompt = "parallel writer right: measure fixture isolation"
 
+[nodes.outputs.commit]
+type = "git_commit"
+source = "managed.commit"
+
+[[nodes]]
+id = "integrate"
+kind = "integrate"
+workspace = "branch_write"
+needs = ["left", "right"]
+[nodes.inputs]
+left = { ref = "nodes.left.outputs.commit" }
+right = { ref = "nodes.right.outputs.commit" }
+
 [[nodes]]
 id = "approve"
 kind = "gate"
-needs = ["left", "right"]
+needs = ["integrate"]
 workspace = "none"
 gate = "operator_approval"
 """)
@@ -287,30 +336,64 @@ gate = "operator_approval"
                         FROM worktree_claims c JOIN runs r ON r.id=c.run_id JOIN nodes n ON n.id=r.node_id
                         WHERE n.execution_id=? AND r.state='running'""",(execution,)).fetchone()
                     assert active == (2, 2), active
+                assert state(execution)["reserved_resources"] == {"cpu_millicores": 1000, "memory_mib": 1024, "pids": 256}
                 model.parallel_release.set()
             gate = wait_for(lambda: (item if (item := node(execution, "approve"))["state"] == "waiting_input" else None), seconds=20)
             writers = [node(execution, key) for key in ("left", "right")]
             assert len({item["worktree_id"] for item in writers} | {tree}) == 3
+            commit_oids = []
             for writer in writers:
                 assert writer["state"] == "succeeded"
                 assert len(run("run", "list", writer["id"])["items"]) == 1
                 location = root / "data" / "worktrees" / writer["worktree_id"]
                 assert location.is_dir()
+                commit = run("artifact", "get", execution, writer["id"], "commit")["value"]
+                def resolve(*args):
+                    return subprocess.check_output(["git", "-C", repo, *args], env=env, text=True).strip()
+                assert commit["kind"] == "git_commit"
+                commit_oids.append(commit["oid"])
+                assert resolve("rev-parse", commit["ref"]) == commit["oid"]
+                assert resolve("rev-parse", commit["oid"] + "^") == commit["base_oid"]
+                assert resolve("rev-parse", commit["source_ref"]) == commit["base_oid"]
+                assert resolve("rev-parse", "HEAD") == commit["base_oid"]
+                assert state(execution)["reserved_resources"] == {"cpu_millicores": 0, "memory_mib": 0, "pids": 0}
+
                 if model:
-                    assert (location / "workflow-runs.txt").read_text().splitlines() == ["synthetic DAG tool"]
+                    assert (location / f'{writer["key"]}.txt').read_text().strip() == writer["key"]
+            merged = node(execution, "integrate")
+            assert merged["state"] == "succeeded"
+            candidate = merged["result"]["candidate"]
+            assert resolve("rev-parse", candidate["ref"]) == candidate["oid"]
+            parents = resolve("rev-list", "--parents", "-n1", candidate["oid"]).split()[1:]
+            assert parents == list(dict.fromkeys(commit_oids))
+            if model:
+                assert resolve("show", candidate["oid"] + ":left.txt") == "left"
+                assert resolve("show", candidate["oid"] + ":right.txt") == "right"
+            print("PASS: trusted Integration produced a fixed-OID candidate without changing source refs")
+            git("update-ref", candidate["ref"], candidate["base_oid"], candidate["oid"])
+            run("gate","resolve",gate["id"],execution,gate["revision"],"approve",
+                error="Integration candidate ref changed")
+            git("update-ref", candidate["ref"], candidate["oid"], candidate["base_oid"])
             if options.screenshots:
                 workflow_in_gui(options, env, root, "parallel")
             else:
                 run("gate", "resolve", gate["id"], execution, gate["revision"], "approve")
             assert state(execution)["state"] == "succeeded"
+            assert node(execution,"approve")["result"]["candidates"] == [{"oid":candidate["oid"],"ref":candidate["ref"]}]
             print("PASS: branch writers receive separate provisioned Worktrees on the formal scheduler")
             paused = run("scheduler", "pause", run("scheduler", "status")["revision"])
             task = run("task", "create", project, tree, "cancel before Git", "keep Git unchanged")
             cancelled = run("workflow", "enqueue", task["id"], task["revision"], parallel["id"], payload)["execution_id"]
             reservations = [node(cancelled, key)["worktree_id"] for key in ("left", "right")]
+            left = node(cancelled, "left")
+            run("node", "pause", cancelled, left["id"], left["revision"])
+
             run("service", "stop")
             assert process.wait(timeout=10) == 0
             process = start()
+            assert node(cancelled, "left")["paused"] is True
+            left = node(cancelled, "left")
+            run("node", "resume", cancelled, left["id"], left["revision"])
             for reserved in reservations:
                 assert run("worktree", "get", reserved)["state"] == "creating"
                 assert not (root / "data" / "worktrees" / reserved).exists()
@@ -331,6 +414,24 @@ gate = "operator_approval"
                 assert output.read_text().splitlines() == ["synthetic DAG tool"] * 2
                 assert len(model.acknowledged_prompts) == 4
                 print("PASS: Release daemon, four real Codex Runs including two simultaneous writers, scoped tools, durable gate across restart and local SSE")
+                workflow.write_text(workflow.read_text().replace("parallel_fixture", "conflict_fixture")
+                    .replace("parallel writer ", "conflict writer "))
+                conflict_workflow = run("workflow","publish",project,0,workflow)
+                disposable_tree = run("worktree","create",project,run("project","get",project)["revision"])["worktree_id"]
+                task = run("task","create",project,disposable_tree,"conflict","conflicting edits")
+                conflicting = run("workflow","enqueue",task["id"],task["revision"],conflict_workflow["id"],payload)["execution_id"]
+                wait_for(lambda: state(conflicting)["state"] == "blocked", seconds=20)
+                blocked = node(conflicting,"integrate")
+                assert blocked["result"]["reason_code"] == "integration_conflict"
+                evidence = blocked["result"]["candidate"]
+                assert evidence["paths"] == ["conflict.txt"]
+                assert (Path(evidence["checkout"]) / "conflict.txt").is_file()
+                assert node(conflicting,"approve")["state"] == "pending"
+                for key in ("left","right"):
+                    item = node(conflicting,key)
+                    record = run("artifact","get",conflicting,item["id"],"commit")["value"]
+                    assert resolve("rev-parse",record["ref"]) == record["oid"]
+                print("PASS: conflicting Git changes block the gate and preserve both source commits and Integration checkout")
                 payload.write_text(json.dumps({"spec":"wait for fixture interrupt"}))
                 task, interrupted = enqueue("interrupted")
                 wait_for(model.waiting.is_set)
@@ -415,6 +516,48 @@ gate = "operator_approval"
             assert no_tree["occurrences"] == [] and len(run("task","list",project)["items"]) == count
             run("schedule","disable",blocked["id"],no_tree["revision"])
             print("PASS: schedule default pause, project/global gates, UTC catch-up, restart, overlap and rollback")
+            crash_tree = run("worktree","create",project,run("project","get",project)["revision"])["worktree_id"]
+            task = run("task","create",project,crash_tree,"merge lost acknowledgement","restart fixture")
+            payload.write_text("{}")
+            (helper / "armed").touch()
+            crashed_execution = run("workflow","enqueue",task["id"],task["revision"],parallel["id"],payload)["execution_id"]
+            wait_for(lambda: (helper / "published").exists())
+            integrate = node(crashed_execution,"integrate")
+            assert integrate["state"] == "running"
+            first_candidate = next(line.split()[1] for line in (helper / "published").read_text().splitlines()
+                                   if line.startswith("create refs/wmcterm/integrations/"))
+            assert resolve("rev-parse", first_candidate)
+            process.kill()
+            process.wait(timeout=5)
+            locked = subprocess.run([options.fixture,"fake"],env=env,capture_output=True,timeout=3)
+            assert locked.returncode != 0 and b"already in use" in locked.stderr
+            (helper / "released").touch()
+            (helper / "armed").unlink()
+            time.sleep(.2)
+            process = start()
+            assert node(crashed_execution,"integrate")["result"]["reason_code"] == "integration_restart_unverified"
+            assert state(crashed_execution)["state"] == "blocked"
+            assert node(crashed_execution,"approve")["state"] == "pending"
+            assert resolve("rev-parse", first_candidate)
+            for key in ("left", "right"):
+                assert len(run("run","list",node(crashed_execution,key)["id"])["items"]) == 1
+            print("PASS: SIGKILL after actual Git ref publication retains the old lock and quarantines Integration without re-running completed writers")
+            edited_tree = run("worktree","create",project,run("project","get",project)["revision"])["worktree_id"]
+            task = run("task","create",project,edited_tree,"source edited","reject external edit")
+            pause = run("scheduler","pause",run("scheduler","status")["revision"])
+            edited = run("workflow","enqueue",task["id"],task["revision"],parallel["id"],payload)["execution_id"]
+            integration = node(edited,"integrate")
+            run("node","pause",edited,integration["id"],integration["revision"])
+            run("scheduler","resume",pause["revision"])
+            wait_for(lambda: all(node(edited,key)["state"] == "succeeded" for key in ("left","right")))
+            left = node(edited,"left")
+            (root / "data" / "worktrees" / left["worktree_id"] / "external.txt").write_text("fixture edit")
+            integration = node(edited,"integrate")
+            run("node","resume",edited,integration["id"],integration["revision"])
+            wait_for(lambda: state(edited)["state"] == "blocked")
+            assert node(edited,"integrate")["result"]["reason_code"] == "integration_unverified"
+            assert node(edited,"approve")["state"] == "pending"
+            print("PASS: external Worktree edits after commit capture block Integration")
             print("PASS: Fake Runner DAG, root inputs, pause, revision binding, gate restart, structured output, skip, cancellation and explicit retry")
     finally:
         if process.poll() is None:
@@ -470,6 +613,14 @@ if __name__ == "__main__":
                 server.parallel_arrived = threading.Event()
                 server.parallel_release = threading.Event()
                 server.command = "printf 'synthetic DAG tool\\n' >> /workspace/workflow-runs.txt"
+                def command_for_prompt(prompt):
+                    for side in ("left", "right"):
+                        if f"parallel writer {side}:" in prompt:
+                            return f"printf '%s\\n' {side} > /workspace/{side}.txt"
+                        if f"conflict writer {side}:" in prompt:
+                            return f"printf '%s\\n' {side} > /workspace/conflict.txt"
+                    return server.command
+                server.command_for_prompt = command_for_prompt
                 server.waiting = threading.Event()
                 server.release = threading.Event()
                 server.seen_prompts = set()

@@ -131,7 +131,7 @@ fn evidence(db: &Connection, id: &str) -> Result<RunEvidence> {
                 AND NOT EXISTS(SELECT 1 FROM sessions s JOIN turns u ON u.session_id=s.id WHERE s.run_id=r.id),
               w.path,w.branch_ref,e.base_oid
          FROM runs r JOIN nodes n ON n.id=r.node_id JOIN executions e ON e.id=n.execution_id
-         JOIN tasks t ON t.id=e.task_id JOIN worktrees w ON w.id=r.worktree_id AND w.id=e.primary_worktree_id
+         JOIN tasks t ON t.id=e.task_id JOIN worktrees w ON w.id=r.worktree_id AND w.id=n.worktree_id AND w.project_id=t.project_id
          WHERE r.id=?1", [id], |row| Ok((RunEvidence {
              run:id.into(),revision:row.get(0)?,state:row.get(1)?,reason:row.get(2)?,task:row.get(3)?,
              execution:row.get(4)?,node:row.get(5)?,project:row.get(6)?,worktree:row.get(7)?,

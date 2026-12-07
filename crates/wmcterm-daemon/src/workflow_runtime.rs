@@ -19,6 +19,7 @@ pub(super) struct Plan {
     pub failure: Failure,
     pub max_parallel: u32,
     pub soft_token_budget: Option<u64>,
+    pub resources: Option<wmcterm_orchestration::provider::ResourceLimits>,
     pub inputs: BTreeMap<String, Scalar>,
     pub nodes: Vec<PlannedNode>,
 }
@@ -26,6 +27,7 @@ pub(super) struct Plan {
 pub(super) struct PlannedNode {
     pub id: String,
     key: String,
+    kind: Kind,
     agent: Option<Uuid>,
     config: Value,
     parents: Vec<String>,
@@ -147,7 +149,12 @@ pub(super) fn plan(
                     node.workspace,
                     Workspace::TaskWrite | Workspace::BranchWrite
                 ))
-                || (node.kind == Kind::Gate && node.gate == Some(Gate::OperatorApproval)),
+                || (node.kind == Kind::Gate && node.gate == Some(Gate::OperatorApproval))
+                || (node.kind == Kind::Integrate
+                    && node.inputs.len() == 2
+                    && node.outputs.is_empty()
+                    && node.when.is_none()
+                    && node.timeout_seconds.is_none()),
             "invalid_state: nodes.{} executor is unavailable",
             node.id
         );
@@ -160,7 +167,9 @@ pub(super) fn plan(
             node.outputs.values().all(|output| {
                 matches!(
                     (output.source.as_str(), output.kind),
-                    ("result.status", ValueType::String) | ("result.succeeded", ValueType::Bool)
+                    ("result.status", ValueType::String)
+                        | ("result.succeeded", ValueType::Bool)
+                        | ("managed.commit", ValueType::GitCommit)
                 )
             }),
             "invalid_state: nodes.{} requires an unsupported artifact executor",
@@ -192,7 +201,7 @@ pub(super) fn plan(
             .collect::<Result<Vec<_>>>()?;
         ids.insert(node.id.clone(), id.clone());
         nodes.push(PlannedNode {
-            id, key: node.id, agent, parents,
+            id, key: node.id, kind: node.kind, agent, parents,
             config: json!({"workflow_v1":true,"workspace":node.workspace,"when":node.when,"prompt_template":node.prompt,
                            "timeout_seconds":node.timeout_seconds,"allow_skipped":allowed,"bindings":node.inputs,"outputs":node.outputs}),
         });
@@ -205,6 +214,7 @@ pub(super) fn plan(
         failure: workflow.failure,
         max_parallel: workflow.max_parallel,
         soft_token_budget: workflow.soft_token_budget,
+        resources: workflow.resources,
         inputs,
         nodes,
     }))
@@ -226,12 +236,12 @@ impl Plan {
             [execution], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         )?;
         for node in &self.nodes {
-            let kind = if node.agent.is_some() {
-                "agent"
-            } else {
-                "gate"
+            let kind = match node.kind {
+                Kind::Agent => "agent",
+                Kind::Integrate => "integrate",
+                _ => "gate",
             };
-            let branch = if node.config["workspace"] == "branch_write" {
+            let branch = if node.kind == Kind::Agent && node.config["workspace"] == "branch_write" {
                 let id = Uuid::new_v4().to_string();
                 let tree = managed.join(&id);
                 let branch_ref = format!("refs/heads/wmcterm/{id}");
@@ -289,7 +299,9 @@ struct RuntimeNode {
     config: Value,
     result: Value,
     prepared_prompt: Option<String>,
+    prepared_integration: Option<Value>,
     worktree_uncertain: bool,
+    paused: bool,
     due: i64,
 }
 
@@ -299,6 +311,34 @@ fn prepare_node(node: &mut RuntimeNode, inputs: &Inputs<'_>) -> Result<bool> {
     }
     let bindings: BTreeMap<String, Binding> =
         serde_json::from_value(node.config["bindings"].clone())?;
+    if node.kind == "integrate" {
+        let commits = bindings
+            .values()
+            .map(|binding| {
+                let reference = binding
+                    .reference
+                    .as_deref()
+                    .context("missing Integration input reference")?;
+                let ["nodes", source, "outputs", alias] =
+                    reference.split('.').collect::<Vec<_>>()[..]
+                else {
+                    bail!("invalid Integration input reference");
+                };
+                let value = inputs
+                    .outputs
+                    .get(source)
+                    .and_then(|result| result.get(alias))
+                    .context("missing commit artifact")?;
+                ensure!(
+                    value["kind"] == "git_commit",
+                    "Integration input must be a verified commit"
+                );
+                Ok(value.clone())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        node.prepared_integration = Some(json!(commits));
+        return Ok(true);
+    }
     let arguments = bindings
         .iter()
         .map(|(key, binding)| Ok((key.clone(), inputs.resolve(binding)?)))
@@ -337,6 +377,13 @@ pub(super) fn complete_agent(
             let value = match declaration.source.as_str() {
                 "result.status" => json!(state),
                 "result.succeeded" => json!(true),
+                "managed.commit" => {
+                    let evidence: String = tx.query_row(
+                        "SELECT outcome_json FROM operation_intents WHERE resource_id=?1 AND resource_type='run'
+                         AND kind='workflow.commit' AND state='done'", [run], |row| row.get(0),
+                    )?;
+                    serde_json::from_str(&evidence)?
+                }
                 _ => bail!("unknown verified result projection"),
             };
             outputs.insert(alias, value);
@@ -405,6 +452,11 @@ fn set_node(
     let mut result = updated.clone();
     if let Some(prompt) = node.prepared_prompt.take() {
         result["dispatch_prompt"] = json!(prompt);
+    }
+    if state == "ready"
+        && let Some(commits) = node.prepared_integration.take()
+    {
+        result["integration_inputs"] = commits;
     }
     let revision: i64 = tx.query_row(
         "UPDATE nodes SET state=?1,revision=revision+1,result_json=?2,finished_ms=?3,ready_at_ms=?4 WHERE id=?5 RETURNING revision",
@@ -599,7 +651,8 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
     let root = serde_json::from_value(frozen["workflow_inputs"].clone())?;
     let mut statement = tx.prepare(
         "SELECT id,kind,state,config_json,ready_at_ms,node_key,COALESCE(result_json,'null'),
-        EXISTS(SELECT 1 FROM worktrees w WHERE w.id=nodes.worktree_id AND w.state='needs_attention')
+        EXISTS(SELECT 1 FROM worktrees w WHERE w.id=nodes.worktree_id AND w.state='needs_attention'),
+        EXISTS(SELECT 1 FROM workflow_node_control c WHERE c.node_id=nodes.id)
         FROM nodes WHERE execution_id=?1 ORDER BY node_key",
     )?;
     let mut nodes = statement
@@ -626,7 +679,9 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
                     )
                 })?,
                 prepared_prompt: None,
+                prepared_integration: None,
                 worktree_uncertain: row.get(7)?,
+                paused: row.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -711,6 +766,7 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
                 }) {
                     Some(("cancelled", "dependency_failed"))
                 } else if control
+                    && !node.paused
                     && time >= not_before
                     && parents.iter().all(|id| {
                         states[id] == "succeeded" || states[id] == "skipped" && allowed_skip(id)
@@ -801,6 +857,7 @@ pub(super) fn sweep(db: &mut Connection, time: i64) -> Result<()> {
               (e.not_before_ms<=?1 AND p.state='enabled' AND (SELECT paused FROM scheduler_control WHERE singleton=1)=0
                 AND NOT EXISTS(SELECT 1 FROM workflow_execution_control c WHERE c.execution_id=e.id)
                 AND EXISTS(SELECT 1 FROM nodes n WHERE n.execution_id=e.id AND n.state='pending'
+                 AND NOT EXISTS(SELECT 1 FROM workflow_node_control c WHERE c.node_id=n.id)
                  AND NOT EXISTS(SELECT 1 FROM node_edges d JOIN nodes a ON a.id=d.parent_id WHERE d.child_id=n.id
                   AND a.state IN ('pending','ready','running','cancelling','waiting_input','retry_wait')))))
          ORDER BY e.created_ms,e.id LIMIT 32"))?;
@@ -859,7 +916,37 @@ pub(super) fn dispatch(service: &mut Service, ns: &str, method: &str, p: &Value)
             let execution = previous["execution_id"]
                 .as_str()
                 .context("gate execution missing")?;
-            let decision = json!({"decision":action,"decided_ms":time,"execution_id":execution});
+            let mut decision =
+                json!({"decision":action,"decided_ms":time,"execution_id":execution});
+            if action == "approve" {
+                let mut stmt = tx.prepare("WITH RECURSIVE ancestors(id) AS (
+                    SELECT parent_id FROM node_edges WHERE execution_id=?1 AND child_id=?2
+                    UNION SELECT e.parent_id FROM node_edges e JOIN ancestors a ON a.id=e.child_id WHERE e.execution_id=?1)
+                    SELECT n.result_json FROM ancestors a JOIN nodes n ON n.id=a.id
+                    WHERE n.kind='integrate' ORDER BY n.node_key")?;
+                let candidates = stmt
+                    .query_map(params![execution, id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if !candidates.is_empty() {
+                    let repo = crate::service::repository(tx, project)?;
+                    let candidates = candidates
+                        .iter()
+                        .map(|row| {
+                            let result: Value = serde_json::from_str(row)?;
+                            let candidate = &result["candidate"];
+                            let oid = crate::service::field(candidate, "oid")?;
+                            let reference = crate::service::field(candidate, "ref")?;
+                            ensure!(
+                                wmcterm_git::resolve_commit(&repo.root, reference)
+                                    .is_ok_and(|current| current == oid),
+                                "invalid_state: Integration candidate ref changed"
+                            );
+                            Ok(json!({"oid":oid,"ref":reference}))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    decision["candidates"] = json!(candidates);
+                }
+            }
             let rev: i64 = tx.query_row(
                 "UPDATE nodes SET state=?1,revision=revision+1,result_json=?2,finished_ms=?3 WHERE id=?4 RETURNING revision",
                 params![state,decision.to_string(),time,id],|row| row.get(0),
@@ -953,5 +1040,67 @@ pub(super) fn control(service: &mut Service, ns: &str, method: &str, p: &Value) 
             |row| row.get(0),
         )?;
         Ok(json!({"id":execution,"paused":pause,"revision":current}))
+    })
+}
+
+pub(super) fn node_control(
+    service: &mut Service,
+    ns: &str,
+    method: &str,
+    p: &Value,
+) -> Result<Value> {
+    let node = uuid(p, "node_id")?;
+    let execution = uuid(p, "execution_id")?;
+    let pause = method == "node.pause";
+    store::mutate(&mut service.db, ns, method, p, |tx| {
+        let (current, project, state): (i64, String, String) = tx.query_row(
+            "SELECT n.revision,t.project_id,n.state FROM nodes n JOIN executions e ON n.execution_id=e.id
+             JOIN tasks t ON t.id=e.task_id WHERE n.id=?1 AND e.id=?2
+             AND json_extract(n.config_json,'$.workflow_v1')=1",
+            params![node,execution], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).context("invalid_state: expected a Workflow Node in this Execution")?;
+        revision(p, current)?;
+        ensure!(
+            matches!(state.as_str(), "pending" | "ready"),
+            "invalid_state: node pause applies before dispatch or an actionable gate"
+        );
+        let time = now();
+        let changed = if pause {
+            tx.execute(
+                "INSERT INTO workflow_node_control VALUES (?1,?2) ON CONFLICT DO NOTHING",
+                params![node, time],
+            )?
+        } else {
+            tx.execute(
+                "DELETE FROM workflow_node_control WHERE node_id=?1",
+                [&node],
+            )?
+        };
+        ensure!(
+            changed == 1,
+            "invalid_state: node already has requested pause state"
+        );
+        tx.execute("UPDATE nodes SET revision=revision+1 WHERE id=?1", [&node])?;
+        store::event(
+            tx,
+            if pause {
+                "workflow.node_paused"
+            } else {
+                "workflow.node_resumed"
+            },
+            "node",
+            &node,
+            current + 1,
+            &project,
+            &json!({"execution_id":execution,"paused":pause}),
+        )?;
+        if !pause {
+            advance(tx, &execution, time)?;
+        }
+        let revision: i64 =
+            tx.query_row("SELECT revision FROM nodes WHERE id=?1", [&node], |r| {
+                r.get(0)
+            })?;
+        Ok(json!({"id":node,"execution_id":execution,"paused":pause,"revision":revision}))
     })
 }

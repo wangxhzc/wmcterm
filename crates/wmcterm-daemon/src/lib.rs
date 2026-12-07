@@ -16,6 +16,8 @@ mod tasks;
 #[cfg(target_os = "linux")]
 mod schedules;
 #[cfg(target_os = "linux")]
+mod workflow_integration;
+#[cfg(target_os = "linux")]
 mod workflow_runtime;
 #[cfg(target_os = "linux")]
 mod workflows;

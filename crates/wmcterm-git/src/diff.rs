@@ -548,3 +548,325 @@ fn stats(raw: &[u8]) -> Result<Counts> {
     }
     Ok(output)
 }
+
+/// Capture the tracked working tree and non-ignored new files. Import only
+/// the objects reachable from this commit and absent from the frozen base.
+pub fn publish_workflow_commit(
+    repo: &Repository,
+    base: &str,
+    branch: &str,
+    private_ref: &str,
+    scratch: &Path,
+) -> Result<WorkflowCommit> {
+    validate_workflow_ref(private_ref, "refs/wmcterm/commits/")?;
+    validate_workflow_ref(branch, "refs/heads/wmcterm/")?;
+    ensure!(
+        resolve_commit(&repo.root, base)? == base,
+        "expected frozen Base OID"
+    );
+    let registered = || -> Result<bool> {
+        Ok(super::worktrees(&repo.root)?.iter().any(|entry| {
+            entry.path == repo.root && entry.head == base && entry.branch.as_deref() == Some(branch)
+        }))
+    };
+    ensure!(registered()?, "Workflow branch identity changed");
+    let frozen = freeze(repo, base, Comparison::Base, true, false, scratch)?;
+    ensure!(
+        frozen.head_oid == base && registered()?,
+        "Workflow branch identity changed"
+    );
+    ensure!(
+        frozen
+            .files
+            .iter()
+            .all(|file| file.new_mode != "160000" && file.old_mode != "160000"),
+        "Workflow commits require separate handling of submodule edits"
+    );
+
+    let objects = scratch.join("objects");
+    let alternate = alternate(&repo.common.join("objects"));
+    let mut env = workflow_identity();
+    env.extend([
+        ("GIT_OBJECT_DIRECTORY", objects.as_os_str()),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate.as_os_str()),
+    ]);
+    let commit = oid(run_with(
+        &repo.root,
+        &[
+            OsStr::new("-c"),
+            OsStr::new("commit.gpgSign=false"),
+            OsStr::new("commit-tree"),
+            OsStr::new(&frozen.working_oid),
+            OsStr::new("-p"),
+            OsStr::new(base),
+            OsStr::new("-m"),
+            OsStr::new("wmcterm Workflow candidate"),
+        ],
+        &env,
+        super::MAX_OUTPUT,
+        false,
+    )?
+    .0)?;
+    import_workflow_objects(repo, &repo.root, &env, base, &commit)?;
+    ensure!(
+        registered()?,
+        "Workflow branch identity changed before publication"
+    );
+    publish_private_ref(repo, private_ref, &commit, [(branch, base)])?;
+    Ok(WorkflowCommit {
+        oid: commit,
+        tree: frozen.working_oid,
+    })
+}
+
+pub struct WorkflowCommit {
+    pub oid: String,
+    pub tree: String,
+}
+
+fn workflow_identity() -> Vec<(&'static str, &'static OsStr)> {
+    [
+        ("GIT_AUTHOR_NAME", "wmcterm"),
+        ("GIT_AUTHOR_EMAIL", "workflow@wmcterm.invalid"),
+        ("GIT_COMMITTER_NAME", "wmcterm"),
+        ("GIT_COMMITTER_EMAIL", "workflow@wmcterm.invalid"),
+        ("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z"),
+        ("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z"),
+    ]
+    .map(|(key, value)| (key, OsStr::new(value)))
+    .into()
+}
+
+fn import_workflow_objects(
+    repo: &Repository,
+    source: &Path,
+    env: &[(&str, &OsStr)],
+    base: &str,
+    commit: &str,
+) -> Result<()> {
+    let pack = run_io(
+        source,
+        &[
+            "pack-objects",
+            "--stdout",
+            "--revs",
+            "--threads=1",
+            "--no-reuse-delta",
+        ]
+        .map(OsStr::new),
+        env,
+        MAX_REVIEW_PACK,
+        false,
+        Some(format!("{commit}\n^{base}\n").into_bytes()),
+    )?
+    .0;
+    ensure!(pack.starts_with(b"PACK"), "invalid Workflow pack");
+    super::validate_config(&repo.root)?;
+    run_io(
+        &repo.root,
+        &["index-pack", "--stdin", "--strict"].map(OsStr::new),
+        &[],
+        super::MAX_OUTPUT,
+        false,
+        Some(pack),
+    )?;
+    Ok(())
+}
+
+fn validate_workflow_ref(private_ref: &str, prefix: &str) -> Result<()> {
+    let run = private_ref
+        .strip_prefix(prefix)
+        .context("invalid Workflow commit ref")?;
+    ensure!(
+        run.len() == 36
+            && run
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-'),
+        "invalid Workflow run identity"
+    );
+    Ok(())
+}
+
+pub struct WorkflowMergeInput<'a> {
+    pub reference: &'a str,
+    pub oid: &'a str,
+    pub source_branch: &'a str,
+}
+
+pub enum WorkflowMerge {
+    Merged(WorkflowCommit),
+    Conflict(Vec<Vec<u8>>),
+}
+
+/// Merge two attested branch candidates in a fresh checkout with its own
+/// index, Git configuration and HEAD. Retain that checkout on conflict.
+pub fn merge_workflow_commits(
+    repo: &Repository,
+    base: &str,
+    inputs: [WorkflowMergeInput<'_>; 2],
+    private_ref: &str,
+    checkout: &Path,
+) -> Result<WorkflowMerge> {
+    validate_workflow_ref(private_ref, "refs/wmcterm/integrations/")?;
+    ensure!(
+        resolve_commit(&repo.root, base)? == base,
+        "expected frozen Integration Base OID"
+    );
+    let check_inputs = || -> Result<()> {
+        for input in &inputs {
+            validate_workflow_ref(input.reference, "refs/wmcterm/commits/")?;
+            validate_workflow_ref(input.source_branch, "refs/heads/wmcterm/")?;
+            ensure!(
+                resolve_commit(&repo.root, input.source_branch)? == base,
+                "source branch advanced after capture"
+            );
+            ensure!(
+                resolve_commit(&repo.root, input.reference)? == input.oid,
+                "Workflow commit ref changed"
+            );
+            let ancestry = git(
+                &repo.root,
+                &["rev-list", "--parents", "-n1", input.oid, "--"],
+            )?;
+            ensure!(
+                line(ancestry)? == format!("{} {base}", input.oid).as_bytes(),
+                "Workflow commit parent differs from Integration base"
+            );
+        }
+        Ok(())
+    };
+    check_inputs()?;
+    for identity in [base, inputs[0].oid, inputs[1].oid] {
+        let raw = git(&repo.root, &["ls-tree", "-rlz", identity])?;
+        let mut size = 0u64;
+        for (entry, record) in raw.split_inclusive(|byte| *byte == 0).enumerate() {
+            let header = record
+                .split(|byte| *byte == b'\t')
+                .next()
+                .context("missing tree header")?;
+            let fields: Vec<_> = std::str::from_utf8(header)?
+                .split_ascii_whitespace()
+                .collect();
+            ensure!(
+                fields.len() == 4 && fields[1] == "blob",
+                "Integration checkout requires ordinary Git blobs"
+            );
+            size = size.saturating_add(fields[3].parse::<u64>()?);
+            ensure!(
+                entry < 8192 && size <= MAX_CHANGED_BYTES,
+                "Integration checkout exceeds tree bounds"
+            );
+        }
+    }
+    fs::DirBuilder::new().mode(0o700).create(checkout)?;
+    git(
+        checkout,
+        &[
+            "init",
+            "--quiet",
+            "--template=",
+            &format!("--object-format={}", repo.object_format),
+        ],
+    )?;
+    let alternate = alternate(&repo.common.join("objects"));
+    let mut env = workflow_identity();
+    env.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate.as_os_str()));
+    let invoke = |args: &[&str]| -> Result<Vec<u8>> {
+        Ok(run_with(
+            checkout,
+            &args.iter().map(OsStr::new).collect::<Vec<_>>(),
+            &env,
+            super::MAX_OUTPUT,
+            false,
+        )?
+        .0)
+    };
+    invoke(&["checkout", "--quiet", "--detach", inputs[0].oid, "--"])?;
+    let merge = invoke(&[
+        "-c",
+        "commit.gpgSign=false",
+        "merge",
+        "--no-autostash",
+        "--no-commit",
+        "--no-ff",
+        "--no-edit",
+        "--no-gpg-sign",
+        "-s",
+        "ort",
+        "--",
+        inputs[1].oid,
+    ]);
+    if let Err(error) = merge {
+        let records = invoke(&["ls-files", "--unmerged", "-z"])?;
+        let mut conflicts = std::collections::BTreeSet::new();
+        for entry in records.split_inclusive(|byte| *byte == 0) {
+            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+                bail!("invalid Git conflict entry");
+            };
+            ensure!(entry.ends_with(&[0]), "invalid Git conflict terminator");
+            let name = &entry[tab + 1..entry.len() - 1];
+            path(name)?;
+            conflicts.insert(name.to_vec());
+            ensure!(
+                conflicts.len() <= MAX_FILES,
+                "Workflow conflict list exceeds capacity"
+            );
+        }
+        if conflicts.is_empty() {
+            return Err(error);
+        }
+        let merge_head = fs::read(checkout.join(".git/MERGE_HEAD"))?;
+        ensure!(
+            line(merge_head)? == inputs[1].oid.as_bytes(),
+            "unexpected merge conflict identity"
+        );
+        check_inputs()?;
+        return Ok(WorkflowMerge::Conflict(conflicts.into_iter().collect()));
+    }
+    let tree = oid(invoke(&["write-tree"])?)?;
+    let mut args = vec![
+        "-c",
+        "commit.gpgSign=false",
+        "commit-tree",
+        &tree,
+        "-p",
+        inputs[0].oid,
+    ];
+    if inputs[1].oid != inputs[0].oid {
+        args.extend(["-p", inputs[1].oid]);
+    }
+    args.extend(["-m", "wmcterm Workflow integration"]);
+    let commit = oid(invoke(&args)?)?;
+    import_workflow_objects(repo, checkout, &env, base, &commit)?;
+    check_inputs()?;
+    let checks = inputs
+        .into_iter()
+        .flat_map(|input| [(input.reference, input.oid), (input.source_branch, base)]);
+    publish_private_ref(repo, private_ref, &commit, checks)?;
+    Ok(WorkflowMerge::Merged(WorkflowCommit { oid: commit, tree }))
+}
+
+fn publish_private_ref<'a>(
+    repo: &Repository,
+    reference: &str,
+    commit: &str,
+    checks: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<()> {
+    let mut transaction = String::from("start\n");
+    for (current, expected) in checks
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>()
+    {
+        transaction.push_str(&format!("verify {current} {expected}\n"));
+    }
+    transaction.push_str(&format!("create {reference} {commit}\nprepare\ncommit\n"));
+    run_io(
+        &repo.root,
+        &["update-ref", "--no-deref", "--stdin"].map(OsStr::new),
+        &[],
+        super::MAX_OUTPUT,
+        false,
+        Some(transaction.into_bytes()),
+    )?;
+    Ok(())
+}

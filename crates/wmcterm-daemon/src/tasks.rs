@@ -508,6 +508,7 @@ pub(super) fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Va
         input["max_parallel"] = json!(plan.max_parallel);
         input["verified_outputs"] = json!(true);
         input["soft_token_budget"] = json!(plan.soft_token_budget);
+        input["resources"] = json!(plan.resources);
     }
     tx.execute("INSERT INTO executions (id,task_id,workflow_revision_id,execution_no,primary_worktree_id,parent_execution_id,base_oid,frozen_json,
           state,desired_state,not_before_ms,created_ms)
@@ -621,8 +622,21 @@ fn read_execution(db: &Connection, id: &str) -> Result<Value> {
             "workflow_revision_id":r.get::<_,String>(1)?,"primary_worktree_id":r.get::<_,Option<String>>(2)?,
             "base_oid":r.get::<_,String>(3)?,"state":r.get::<_,String>(4)?,"revision":r.get::<_,i64>(5)?,
             "not_before_ms":r.get::<_,i64>(6)?,"workflow":r.get::<_,bool>(7)?,"paused":r.get::<_,bool>(8)?})))?;
-    let mut stmt=db.prepare("SELECT id,node_key,worktree_id,agent_revision_id,state,kind,revision,COALESCE(result_json,'null') FROM nodes WHERE execution_id=?1 ORDER BY node_key")?;
+    let mut stmt=db.prepare("SELECT id,node_key,worktree_id,agent_revision_id,state,kind,revision,COALESCE(result_json,'null'),EXISTS(SELECT 1 FROM workflow_node_control c WHERE c.node_id=nodes.id) FROM nodes WHERE execution_id=?1 ORDER BY node_key")?;
     if value["workflow"] == true {
+        value["resource_budget"] = db.query_row(
+            "SELECT COALESCE(json_extract(frozen_json,'$.resources'),'null') FROM executions WHERE id=?1",
+            [id], |row|row.get::<_, String>(0),
+        ).and_then(|text| serde_json::from_str::<Value>(&text).map_err(|error|
+            rusqlite::Error::FromSqlConversionFailure(0,rusqlite::types::Type::Text,Box::new(error))))?;
+        value["reserved_resources"] = db.query_row(
+            "SELECT COALESCE(SUM(json_extract(r.effective_json,'$.resources.cpu_millicores')),0),
+                    COALESCE(SUM(json_extract(r.effective_json,'$.resources.memory_mib')),0),
+                    COALESCE(SUM(json_extract(r.effective_json,'$.resources.pids')),0)
+             FROM worktree_claims c JOIN runs r ON r.id=c.run_id
+             JOIN nodes n ON n.id=r.node_id WHERE n.execution_id=?1",[id],
+            |row| Ok(json!({"cpu_millicores":row.get::<_,i64>(0)?,"memory_mib":row.get::<_,i64>(1)?,"pids":row.get::<_,i64>(2)?})),
+        )?;
         value["reported_tokens"] = json!(db.query_row(
             &format!("{}?1", crate::workflow_runtime::EXECUTION_TOKENS),
             [id],
@@ -640,6 +654,7 @@ fn read_execution(db: &Connection, id: &str) -> Result<Value> {
     value["nodes"]=json!(stmt.query_map([id],|r| Ok(json!({"id":r.get::<_,String>(0)?,"key":r.get::<_,String>(1)?,
         "worktree_id":r.get::<_,Option<String>>(2)?,"agent_revision_id":r.get::<_,Option<String>>(3)?,
         "state":r.get::<_,String>(4)?,"kind":r.get::<_,String>(5)?,"revision":r.get::<_,i64>(6)?,
+        "paused":r.get::<_,bool>(8)?,
         "result": serde_json::from_str::<Value>(&r.get::<_,String>(7)?).map_err(|error|
             rusqlite::Error::FromSqlConversionFailure(7,rusqlite::types::Type::Text,Box::new(error)))?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
     let mut stmt = db.prepare("SELECT parent_id,child_id FROM node_edges WHERE execution_id=?1 ORDER BY parent_id,child_id")?;

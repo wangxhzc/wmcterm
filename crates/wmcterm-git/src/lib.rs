@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 mod diff;
-pub use diff::{Comparison, FrozenDiff, ReviewArtifact, freeze, materialize_review};
+pub use diff::{
+    Comparison, FrozenDiff, ReviewArtifact, WorkflowCommit, WorkflowMerge, WorkflowMergeInput,
+    freeze, materialize_review, merge_workflow_commits, publish_workflow_commit,
+};
 
 const MAX_OUTPUT: u64 = 2 * 1024 * 1024;
 
@@ -51,6 +54,7 @@ fn run_io(
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args([

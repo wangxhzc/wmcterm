@@ -29,6 +29,7 @@ fn seed_scheduler_across_projects(projects: usize) -> Result<Connection> {
     db.execute_batch(include_str!("0004.sql"))?;
     db.execute_batch(include_str!("0005.sql"))?;
     db.execute_batch(include_str!("0007.sql"))?;
+    db.execute_batch(include_str!("0008.sql"))?;
     db.execute(
         "INSERT INTO service_meta VALUES (1,'fixture-db','epoch',0)",
         [],
@@ -160,6 +161,44 @@ fn dag_claims_distinct_writers_and_keeps_settled_nodes_on_restart() -> Result<()
         )?,
         interrupted.run
     );
+    Ok(())
+}
+
+#[test]
+fn workflow_resource_budget_serializes_each_limited_dimension() -> Result<()> {
+    for (cpu, memory, pids) in [(500, 1024, 256), (1000, 512, 256), (1000, 1024, 128)] {
+        let mut db = seed_scheduler_across_projects(1)?;
+        enqueue_fixture(&db, "graph", "project", "agent-v1", 3)?;
+        db.execute(
+            "UPDATE executions SET frozen_json=json_set(frozen_json,'$.workflow_failure','stop_dependents',
+             '$.workflow_inputs',json('{}'),'$.max_parallel',2,'$.resources',json_object(
+             'cpu_millicores',?1,'memory_mib',?2,'pids',?3))",params![cpu,memory,pids],
+        )?;
+        db.execute_batch(r#"
+            UPDATE nodes SET config_json='{"outputs":{}}';
+            INSERT INTO worktrees SELECT 'branch',project_id,x'0405',x'0405','branch',base_oid,
+              origin,state,revision,created_ms,updated_ms FROM worktrees WHERE id='graph';
+            INSERT INTO nodes (id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
+              VALUES ('sibling','graph','branch','branch','agent-v1','agent','ready','{"workspace":"branch_write","outputs":{}}',0);
+        "#)?;
+        let first = claim(&mut db, "epoch", 1, "", "fake")?.expect("first reservation");
+        assert!(claim(&mut db, "epoch", 2, "", "fake")?.is_none());
+        finish(&mut db, &first, first.generation, Outcome::Completed, 3)?;
+        let second = claim(&mut db, "epoch", 4, "", "fake")?.expect("completion freed capacity");
+        assert_ne!(first.worktree, second.worktree);
+        finish(
+            &mut db,
+            &second,
+            second.generation,
+            Outcome::Uncertain("fixture"),
+            5,
+        )?;
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM worktree_claims", [], |r| r
+                .get::<_, u32>(0))?,
+            1
+        );
+    }
     Ok(())
 }
 

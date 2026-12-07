@@ -341,6 +341,7 @@ struct WorkflowSource {
     #[serde(default = "parallelism")]
     max_parallel: u32,
     soft_token_budget: Option<u64>,
+    resources: Option<crate::provider::ResourceLimits>,
     #[serde(default)]
     inputs: BTreeMap<String, Input>,
     nodes: Vec<Node>,
@@ -373,6 +374,8 @@ pub struct Workflow {
     pub max_parallel: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soft_token_budget: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<crate::provider::ResourceLimits>,
     pub inputs: BTreeMap<String, Input>,
     /// Deterministic topological order with ties sorted by node key.
     pub nodes: Vec<CompiledNode>,
@@ -594,6 +597,26 @@ pub fn compile(
             .is_none_or(|budget| (1..=100_000_000).contains(&budget)),
         "soft_token_budget must be between 1 and 100000000"
     );
+    if let Some(resources) = &raw.resources {
+        ensure!(
+            (50..=1000 * raw.max_parallel).contains(&resources.cpu_millicores)
+                && (128..=1024 * raw.max_parallel).contains(&resources.memory_mib)
+                && (16..=128 * raw.max_parallel).contains(&resources.pids),
+            "resources: Execution budget exceeds the allowed capacity"
+        );
+        for entry in &ordered {
+            if let Some(agent) = &entry.agent {
+                let needs = &agent.definition.resources;
+                ensure!(
+                    needs.cpu_millicores <= resources.cpu_millicores
+                        && needs.memory_mib <= resources.memory_mib
+                        && needs.pids <= resources.pids,
+                    "nodes.{}: Agent resources cannot fit the Execution budget",
+                    entry.node.id
+                );
+            }
+        }
+    }
     Ok(Workflow {
         schema: raw.schema,
         compiler_version: 1,
@@ -602,6 +625,7 @@ pub fn compile(
         failure: raw.failure,
         max_parallel: raw.max_parallel,
         soft_token_budget: raw.soft_token_budget,
+        resources: raw.resources,
         inputs: raw.inputs,
         nodes: ordered,
     })

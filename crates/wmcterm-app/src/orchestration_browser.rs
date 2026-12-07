@@ -549,6 +549,37 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     Action::None,
                 ));
             }
+            if let Some(reserved) = graph["reserved_resources"].as_object() {
+                let budget = graph["resource_budget"].as_object();
+                let limits: Vec<_> = [
+                    ("cpu_millicores", "mCPU"),
+                    ("memory_mib", "MiB"),
+                    ("pids", "PIDs"),
+                ]
+                .into_iter()
+                .map(|(key, unit)| {
+                    let used = reserved
+                        .get(key)
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default();
+                    budget
+                        .and_then(|budget| budget.get(key))
+                        .and_then(Value::as_u64)
+                        .map_or_else(
+                            || format!("{used} {unit}"),
+                            |limit| format!("{used}/{limit} {unit}"),
+                        )
+                })
+                .collect();
+                rows.push(item(
+                    format!(
+                        "{} · {}",
+                        t("Reserved resources", "已预留资源"),
+                        limits.join(" · ")
+                    ),
+                    Action::None,
+                ));
+            }
             if matches!(
                 text(&graph, "state").as_str(),
                 "queued" | "running" | "awaiting_review"
@@ -623,6 +654,17 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 format!("{} · {}", text(node, "key"), text(node, "state")),
                 Action::None,
             ));
+            if node["paused"].is_boolean()
+                && matches!(node["state"].as_str(), Some("pending" | "ready"))
+            {
+                let (method, label) = if node["paused"] == true {
+                    ("node.resume", t("Resume node", "恢复节点"))
+                } else {
+                    ("node.pause", t("Pause node", "暂停节点"))
+                };
+                rows.push(item(label,command(method,
+                    json!({"node_id":id,"execution_id":execution,"expected_revision":node["revision"]}),view.clone())));
+            }
             if let Some(worktree) = node["worktree_id"].as_str() {
                 rows.push(item(
                     format!("{} · {worktree}", t("Worktree", "工作树")),
@@ -683,6 +725,33 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                             after_seq: 0,
                             follow: true,
                         },
+                    ));
+                }
+            }
+            if node["kind"] == "integrate" {
+                let candidate = &node["result"]["candidate"];
+                if let Some(oid) = candidate["oid"].as_str() {
+                    rows.push(item(
+                        format!("{} · {oid}", t("Candidate commit", "候选提交")),
+                        Action::None,
+                    ));
+                }
+                if let Some(checkout) = candidate["checkout"].as_str() {
+                    rows.push(item(
+                        format!("{} · {checkout}", t("Conflict checkout", "冲突工作目录")),
+                        Action::None,
+                    ));
+                }
+                for path in candidate["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .take(32)
+                {
+                    rows.push(item(
+                        format!("{} · {path}", t("Conflict", "冲突")),
+                        Action::None,
                     ));
                 }
             }

@@ -126,6 +126,9 @@ impl Service {
             "artifact.list" | "artifact.get" => {
                 crate::workflow_runtime::artifact_query(&self.db, method, p)
             }
+            "node.pause" | "node.resume" => {
+                crate::workflow_runtime::node_control(self, namespace, method, p)
+            }
             "execution.pause" | "execution.resume" => {
                 crate::workflow_runtime::control(self, namespace, method, p)
             }
@@ -141,7 +144,7 @@ impl Service {
 
             "service.hello" => Ok(
                 json!({"protocol":{"major":1,"minor":0}, "instance_id":self.epoch,
-                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests","diff_snapshots","workflow_catalog","workflow_schedules","workflow_artifacts"],
+                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests","diff_snapshots","workflow_catalog","workflow_schedules","workflow_artifacts","workflow_node_control","workflow_resource_budget"],
                 "limits":{"frame_bytes":wmcterm_orchestration::MAX_FRAME}}),
             ),
             "service.status" => {
@@ -149,6 +152,8 @@ impl Service {
                 Ok(
                     json!({"instance_id":self.epoch,"phase":"ready","agent_execution_enabled":reason.is_none(),
                     "execution_block_reason":reason,"fixture_provider":self.fixture_provider,
+                    "codex_production_parallelism":{"max_app_servers_per_account":1,
+                      "reason_code":"dedicated_codex_home_single_owner"},
                     "host_resources":crate::containment::current_capabilities()}),
                 )
             }
@@ -358,6 +363,7 @@ impl Service {
                   AND json_extract(ar.definition_json,'$.definition.provider')=?1
                   AND NOT EXISTS(SELECT 1 FROM nodes b WHERE b.execution_id=e.id AND b.state='blocked')
                   AND NOT EXISTS(SELECT 1 FROM workflow_execution_control WHERE execution_id=e.id)
+                  AND NOT EXISTS(SELECT 1 FROM workflow_node_control c WHERE c.node_id=n.id)
                   AND (SELECT paused FROM scheduler_control WHERE singleton=1)=0
                   AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks a ON a.id=d.requires_task_id
                     WHERE d.task_id=t.id AND a.state!='succeeded')
