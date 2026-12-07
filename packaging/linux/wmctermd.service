@@ -1,0 +1,15 @@
+[Unit]
+Description=wmcterm local orchestration daemon
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/wmctermd run
+Delegate=cpu memory pids
+KillMode=control-group
+Restart=on-failure
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

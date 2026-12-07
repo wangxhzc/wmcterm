@@ -288,13 +288,17 @@ impl Scheduler {
                                 outcome,
                                 store::now(),
                             ) {
-                                eprintln!("persist runner completion {}: {error}", claim.run);
+                                runner::log_runtime_error(
+                                    "persist_runner_completion",
+                                    Some(&claim.run),
+                                    &error,
+                                );
                             }
                         }));
                         continue;
                     }
                     Ok(None) => {}
-                    Err(error) => eprintln!("scheduler claim: {error}"),
+                    Err(error) => runner::log_runtime_error("scheduler_claim", None, &error),
                 }
                 let _ = wake.recv_timeout(std::time::Duration::from_millis(250));
             }

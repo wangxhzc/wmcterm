@@ -460,6 +460,22 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     Action::None,
                 ));
             }
+            let budget = &run["token_budget"];
+            if let Some(limit) = budget["limit_tokens"].as_i64() {
+                let usage = budget["reported_tokens"].as_i64().map_or_else(
+                    || t("unknown", "未知").to_owned(),
+                    |tokens| tokens.to_string(),
+                );
+                let mut summary =
+                    format!("{} {usage}/{limit}", t("Soft Token budget", "Token 软预算"));
+                if let Some(excess) = budget["overshoot_tokens"]
+                    .as_i64()
+                    .filter(|value| *value > 0)
+                {
+                    summary.push_str(&format!(" · {} {excess}", t("Over budget by", "超额")));
+                }
+                rows.push(item(summary, Action::None));
+            }
             if !session.is_empty() {
                 let attached = rpc("session.get", json!({"session_id":session}))?;
                 rows.push(item(

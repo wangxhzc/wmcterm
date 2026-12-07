@@ -14,7 +14,15 @@ use wmcterm_orchestration::provider::{
 
 #[test]
 fn paused_dependencies_priority_and_stale_callbacks_are_transactional() -> Result<()> {
-    let mut db = Connection::open_in_memory()?;
+    let mut db = seed_scheduler_across_projects(1)?;
+    for (id, priority) in [("first", 1), ("second", 3), ("third", 4), ("fourth", 5)] {
+        enqueue_fixture(&db, id, "project", "agent-v1", priority)?;
+    }
+    check_dependencies_and_recovery(&mut db)
+}
+
+fn seed_scheduler_across_projects(projects: usize) -> Result<Connection> {
+    let db = Connection::open_in_memory()?;
     db.execute_batch("PRAGMA foreign_keys=ON;")?;
     db.execute_batch(include_str!("0001.sql"))?;
     db.execute_batch(include_str!("0002.sql"))?;
@@ -34,32 +42,57 @@ fn paused_dependencies_priority_and_stale_callbacks_are_transactional() -> Resul
         "provider":"fake","role":"worker","model":"default","instructions":"","sandbox":"read_only",
         "approval":"deny","max_turns":1,"wall_seconds":60,"approval_seconds":30
     }}).to_string()])?;
-    for (id, priority) in [("first", 1), ("second", 3), ("third", 4), ("fourth", 5)] {
-        db.execute("INSERT INTO worktrees VALUES (?1,'project',CAST(?1 AS BLOB),CAST(?1 AS BLOB),?1,'base','managed','ready',1,0,0)",[id])?;
-        db.execute("INSERT INTO tasks (id,project_id,title,spec,priority,state,desired_state,created_ms,updated_ms)
-            VALUES (?1,'project',?1,'fixture',?2,'queued','run',0,0)",params![id,priority])?;
-        db.execute("INSERT INTO executions (id,task_id,workflow_revision_id,execution_no,primary_worktree_id,base_oid,frozen_json,
+    for number in 1..projects {
+        let project = format!("project-{number}");
+        let repo = format!("repo-{number}");
+        let agent = format!("agent-{number}");
+        let revision = format!("agent-v1-{number}");
+        db.execute("INSERT INTO repositories VALUES (?1,CAST(?1 AS BLOB),CAST(?1 AS BLOB),'unix_bytes','sha1',0)",[&repo])?;
+        db.execute("INSERT INTO projects SELECT ?1,?2,name,CAST(?1 AS BLOB),base_ref,state,policy_json,revision,created_ms,updated_ms FROM projects WHERE id='project'",params![project,repo])?;
+        db.execute(
+            "INSERT INTO agent_definitions VALUES (?1,?2,'fixture','Fixture',NULL)",
+            params![agent, project],
+        )?;
+        db.execute("INSERT INTO agent_revisions SELECT ?1,?2,version,schema_version,digest,source_commit,definition_json,created_ms,published_ms,revoked_ms FROM agent_revisions WHERE id='agent-v1'",params![revision,agent])?;
+    }
+    Ok(db)
+}
+
+fn enqueue_fixture(
+    db: &Connection,
+    id: &str,
+    project: &str,
+    agent: &str,
+    priority: i32,
+) -> Result<()> {
+    db.execute("INSERT INTO worktrees VALUES (?1,?2,CAST(?1 AS BLOB),CAST(?1 AS BLOB),?1,'base','managed','ready',1,0,0)",params![id,project])?;
+    db.execute("INSERT INTO tasks (id,project_id,title,spec,priority,state,desired_state,created_ms,updated_ms)
+            VALUES (?1,?3,?1,'fixture',?2,'queued','run',0,0)",params![id,priority,project])?;
+    db.execute("INSERT INTO executions (id,task_id,workflow_revision_id,execution_no,primary_worktree_id,base_oid,frozen_json,
             state,desired_state,not_before_ms,created_ms)
             VALUES (?1,?1,'flow-v1',1,?1,'base',json_object('spec','fixture'),'queued','run',0,0)",[id])?;
-        db.execute("INSERT INTO nodes (id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
-            VALUES (?1,?1,'agent',?1,'agent-v1','agent','ready','{}',0)",[id])?;
-    }
+    db.execute("INSERT INTO nodes (id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
+            VALUES (?1,?1,'agent',?1,?2,'agent','ready','{}',0)",params![id,agent])?;
+    Ok(())
+}
+
+fn check_dependencies_and_recovery(db: &mut Connection) -> Result<()> {
     db.execute(
         "INSERT INTO task_dependencies VALUES ('fourth','second')",
         [],
     )?;
     db.execute("UPDATE scheduler_control SET paused=1", [])?;
-    assert!(claim(&mut db, "epoch", 10, "", "fake")?.is_none());
+    assert!(claim(db, "epoch", 10, "", "fake")?.is_none());
     db.execute("UPDATE scheduler_control SET paused=0", [])?;
     db.execute("UPDATE projects SET state='paused'", [])?;
-    assert!(claim(&mut db, "epoch", 10, "", "fake")?.is_none());
+    assert!(claim(db, "epoch", 10, "", "fake")?.is_none());
     db.execute("UPDATE projects SET state='enabled'", [])?;
-    let a = claim(&mut db, "epoch", 10, "", "fake")?.unwrap();
+    let a = claim(db, "epoch", 10, "", "fake")?.unwrap();
     assert_eq!(a.task, "third");
-    let b = claim(&mut db, "epoch", 10, &a.project, "fake")?.unwrap();
+    let b = claim(db, "epoch", 10, &a.project, "fake")?.unwrap();
     assert_eq!(b.task, "second");
-    assert!(claim(&mut db, "epoch", 10, "", "fake")?.is_none());
-    assert!(finish(&mut db, &b, b.generation + 1, Outcome::Completed, 12).is_err());
+    assert!(claim(db, "epoch", 10, "", "fake")?.is_none());
+    assert!(finish(db, &b, b.generation + 1, Outcome::Completed, 12).is_err());
 
     let command = Operation::TurnStart {
         thread: "fixture".into(),
@@ -93,9 +126,9 @@ fn paused_dependencies_priority_and_stale_callbacks_are_transactional() -> Resul
         anyhow::bail!("fixture did not finish");
     };
     assert_eq!(status, TurnStatus::Completed);
-    finish(&mut db, &b, b.generation, Outcome::Completed, 13)?;
-    assert!(finish(&mut db, &b, b.generation, Outcome::Completed, 14).is_err());
-    let unlocked = claim(&mut db, "epoch", 14, &b.project, "fake")?.unwrap();
+    finish(db, &b, b.generation, Outcome::Completed, 13)?;
+    assert!(finish(db, &b, b.generation, Outcome::Completed, 14).is_err());
+    let unlocked = claim(db, "epoch", 14, &b.project, "fake")?.unwrap();
     assert_eq!(unlocked.task, "fourth");
     db.execute("INSERT INTO sessions (id,run_id,provider_key,provider_profile,state,capability_json,created_ms,updated_ms)
         VALUES ('fixture-session',?1,'fake','fixture','attached','{}',0,0)",[&a.run])?;
@@ -107,7 +140,7 @@ fn paused_dependencies_priority_and_stale_callbacks_are_transactional() -> Resul
     db.execute("INSERT INTO agent_requests (id,session_id,turn_id,connection_epoch,wire_id_type,wire_id,method,state,summary_json,deadline_ms,updated_ms)
         VALUES ('pending','fixture-session','fixture-turn','epoch','n','8','fixture','pending','{}',10,0),
           ('sent','fixture-session','fixture-turn','epoch','s','8','fixture','sent','{}',10,0)",[])?;
-    crate::recovery::quarantine_previous_epoch(&mut db, "next-epoch")?;
+    crate::recovery::quarantine_previous_epoch(db, "next-epoch")?;
     let (state,lease):(String,bool)=db.query_row("SELECT state,EXISTS(SELECT 1 FROM worktree_claims WHERE run_id=runs.id) FROM runs WHERE id=?1",[&a.run],|r|Ok((r.get(0)?,r.get(1)?)))?;
     assert_eq!(state, "uncertain");
     assert!(lease);
@@ -123,6 +156,88 @@ fn paused_dependencies_priority_and_stale_callbacks_are_transactional() -> Resul
             .get::<_, String>(0))?,
         "uncertain"
     );
-    assert!(finish(&mut db, &a, a.generation, Outcome::Completed, 15).is_err());
+    assert!(finish(db, &a, a.generation, Outcome::Completed, 15).is_err());
+    Ok(())
+}
+
+#[test]
+fn scheduler_drains_burst_without_overlapping_worktree_leases() -> Result<()> {
+    let mut db = seed_scheduler_across_projects(3)?;
+    for (project, agent) in [
+        ("project", "agent-v1"),
+        ("project-1", "agent-v1-1"),
+        ("project-2", "agent-v1-2"),
+    ] {
+        for number in 0..32 {
+            enqueue_fixture(
+                &db,
+                &format!("{project}-task-{number}"),
+                project,
+                agent,
+                number % 5 + 1,
+            )?;
+        }
+    }
+    let mut last_project = String::new();
+    let mut selected = std::collections::HashSet::new();
+    for _ in 0..24 {
+        let mut active = Vec::new();
+        let mut by_project = std::collections::HashMap::new();
+        while let Some(claim) = claim(&mut db, "epoch", 10, &last_project, "fake")? {
+            assert!(selected.insert(claim.worktree.clone()));
+            last_project.clone_from(&claim.project);
+            let count = by_project.entry(claim.project.clone()).or_insert(0);
+            *count += 1;
+            assert!(*count <= 2);
+            active.push(claim);
+            assert!(active.len() <= 4);
+        }
+        assert_eq!(active.len(), 4);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM worktree_claims", [], |r| r
+                .get::<_, i64>(0))?,
+            4
+        );
+        for claim in active {
+            finish(&mut db, &claim, claim.generation, Outcome::Completed, 11)?;
+        }
+    }
+    assert_eq!(selected.len(), 96);
+    assert!(claim(&mut db, "epoch", 12, &last_project, "fake")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn sqlite_full_during_completion_preserves_the_claim() -> Result<()> {
+    let mut db = seed_scheduler_across_projects(1)?;
+    enqueue_fixture(&db, "disk-full", "project", "agent-v1", 1)?;
+    let active = claim(&mut db, "epoch", 10, "", "fake")?.unwrap();
+    db.execute_batch(
+        "CREATE TABLE fill_pages (payload BLOB); CREATE TRIGGER fill_on_completion
+        BEFORE INSERT ON events WHEN NEW.kind='run.ended' BEGIN
+            INSERT INTO fill_pages VALUES(zeroblob(1048576)); END;",
+    )?;
+    let pages: i64 = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+    db.pragma_update(None, "max_page_count", pages)?;
+    let error = finish(&mut db, &active, active.generation, Outcome::Completed, 11).unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::DiskFull)
+    );
+    let (state, leases): (String, i64) = db.query_row(
+        "SELECT state,(SELECT count(*) FROM worktree_claims WHERE run_id=?1) FROM runs WHERE id=?1",
+        [&active.run],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!((state.as_str(), leases), ("claimed", 1));
+    crate::recovery::quarantine_previous_epoch(&mut db, "new-epoch")?;
+    assert_eq!(
+        db.query_row("SELECT state FROM runs WHERE id=?1", [&active.run], |r| {
+            r.get::<_, String>(0)
+        })?,
+        "uncertain"
+    );
     Ok(())
 }

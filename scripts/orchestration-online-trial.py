@@ -119,23 +119,28 @@ def exercise(args, root, scope, canary):
                 counts = [db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
                           for table in ("tasks", "executions", "runs", "turns")]
                 run, evidence, reason = db.execute("SELECT id,process_json,reason_code FROM runs").fetchone()
+                leases = db.execute("SELECT COUNT(*) FROM worktree_claims WHERE run_id=?", (run,)).fetchone()[0]
             assert counts[:3] == [1, 1, 1] and counts[3] <= 1, counts
             proof = json.loads(evidence or "{}")
             print("ONLINE_RESULT " + json.dumps({"state": state, "counts": counts, "reason": reason,
-                  "scope_empty": proof.get("exit", {}).get("scope_empty", False)}), flush=True)
+                  "scope_empty": proof.get("exit", {}).get("scope_empty", False), "leases": leases}), flush=True)
             assert state == "succeeded" and counts[3] == 1 and proof["exit"]["scope_empty"]
             assert not Path(proof["scope"]).exists()
+            assert leases == 0, "online Worktree lease was not released"
             checks = json.loads((work / "online-result.json").read_text())
             assert set(checks) == set(paths) | {"daemon_socket", "network"}
             assert all(value is False for value in checks.values())
             assert (work / "online-marker.txt").read_text() == "wmcterm online tool fixture\n"
             transcript = cli("run", "transcript", run)
             assert any(row["item"].get("tool") == "commandExecution" for row in transcript["items"])
-            session = cli("run", "get", run)["session_id"]
+            run_data = cli("run", "get", run)
+            session = run_data["session_id"]
             session_data = cli("session", "get", session)
+            budget = run_data["token_budget"]
             print("PASS: one official online Turn with tool output, isolation and cleanup; "
-                  f"effective_model={session_data['effective_model']} "
-                  f"reported_tokens={session_data['thread_total_tokens']}")
+                  f"effective_model={session_data['effective_model']}", flush=True)
+            print("ONLINE_BUDGET " + json.dumps(budget), flush=True)
+            assert budget["status"] in ("within_budget", "reached"), "online budget compliance failed"
         finally:
             if proc.poll() is None:
                 try:

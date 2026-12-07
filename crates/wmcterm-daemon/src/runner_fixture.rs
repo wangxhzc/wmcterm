@@ -87,19 +87,11 @@ impl FixtureHost {
                 let online_home = if kind == "codex-online" {
                     let receipt = fs::symlink_metadata(expected_parent.join("isolation-verified"))?;
                     let home = expected_parent.join("account");
-                    let credentials = fs::symlink_metadata(home.join("auth.json"))?;
                     ensure!(
                         receipt.is_file()
                             && receipt.uid() == meta.uid()
                             && receipt.mode() & 0o077 == 0
-                            && fs::canonicalize(&home)? == home
-                            && fs::metadata(&home)?.is_dir()
-                            && fs::metadata(&home)?.mode() & 0o077 == 0
-                            && fs::metadata(&home)?.uid() == meta.uid()
-                            && credentials.is_file()
-                            && credentials.uid() == meta.uid()
-                            && credentials.mode() & 0o077 == 0
-                            && credentials.nlink() == 1,
+                            && crate::private_codex_home(&home, meta.uid()),
                         "online acceptance requires a private browser-authorized Codex home and verified isolation"
                     );
                     // Consumes the trial even if launching the daemon or an upstream request fails.

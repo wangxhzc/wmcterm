@@ -747,7 +747,14 @@ with synthetic tasks and credentials. See the current verification record in
 [Orchestration tasks](docs/agent-orchestration-tasks.md).
 
 Run `wmctermd check-host` from the intended Linux service cgroup to inspect
-CPU, Memory and PIDs delegation. `wmcterm run diagnose RUN_UUID` reads the
+CPU, Memory and PIDs delegation. `wmctermd check-production` reports the current
+production gate, including delegation and the metadata of the dedicated
+`codex-home` under the daemon data directory. It does not open authentication
+files. `packaging/linux/wmctermd.service` is a user-unit template for an existing
+installation at `$HOME/.local/bin/wmctermd`. Its logs use the systemd journal and
+follow the host's existing retention and rotation settings.
+
+`wmcterm run diagnose RUN_UUID` reads the
 evidence for an uncertain attempt. A verified offline attempt can be released
 with `wmcterm run reconcile RUN_UUID REVISION OPERATOR_NOTE` and explicitly
 retried as a new Execution. The original attempt and its audit record remain in

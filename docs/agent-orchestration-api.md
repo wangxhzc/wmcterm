@@ -144,7 +144,9 @@ Agent Definition 可指定 `resources = {cpu_millicores, memory_mib, pids}` 对�
 
 `session.get.thread_total_tokens` 与 `turn.get/list.thread_total_tokens` 返回 Codex 线程累计值。Turn 的 `usage` 返回相邻持久通知的差量，重复或倒退通知不增加用量。缺少前一轮数据时仍显示已报告的线程累计值，该轮差量为未知。统计发生在模型响应后。
 
-Agent Definition 的可选 `soft_token_budget` 为 1–1,000,000 Token，需要 Provider 报告用量。旧定义默认不配置。Run 冻结该值，收到线程累计用量达到阈值的通知后，记录 `run.token_budget_reached` 并请求中断。已确知的 Turn 终态记录 `soft_token_budget_reached`，中断无确认时保留 uncertain 与写租约。该机制由响应后的统计驱动，可能超额。累计 Token 的硬限制及模型请求数上限属于 Provider 能力，可缺省。
+Agent Definition 的可选 `soft_token_budget` 为 1–1,000,000 Token，配置时需要 Provider 报告用量。Run 冻结该值，收到线程累计达到阈值的通知后，与用量一起提交一次 `run.token_budget_reached` 事件并请求中断活动 Turn。达到阈值后结束该 Run 的继续流程。若 Provider 已自然完成，Run 保留 `completed`、Task 保留 `succeeded`，产物保持可查。Provider 确认预算中断时保留 `interrupted` 和原因 `soft_token_budget_reached`；未确认时保留 uncertain 与写租约。其他失败与用户取消保留相应终态。
+
+`run.get/list.token_budget` 返回 `limit_tokens`、`reported_tokens`、`cached_input_tokens`、`overshoot_tokens` 和 `status`。状态为 `not_configured`、`unknown`、`within_budget`、`reached` 或 `exceeded`。达到阈值与超额分开记录。缓存输入是已报告输入的子集，总量使用 Provider 累计值。Token 与 ChatGPT 账户额度的换算由账户系统决定。上层可独立判定预算合规，历史 Run、Turn 和产物继续记录原有事实。累计 Token 硬限制和模型请求数上限仍按 Provider 能力决定。
 
 Codex Agent Revision 的 `model` 可为 `default` 或精确的 Provider 模型 ID。`default` 在 `thread/start` 省略 `model`，由 Codex 解析。显式 ID 随 Execution 冻结，由 `thread/start` 发送并核对返回值。`session.get.effective_model` 记录 App Server 返回值，旧 Session 可为空。`model/list` 为候选目录，在线任务须以真实推理结果确认账户能力。无法选择模型的运行以 `provider_model_unavailable` 结束，Scheduler 不自动重试或切换模型。
 

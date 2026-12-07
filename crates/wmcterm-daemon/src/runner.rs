@@ -20,6 +20,7 @@ use wmcterm_orchestration::provider::{
 #[derive(Clone, Copy)]
 pub(super) enum Outcome {
     Completed,
+    CompletedAtTokenBudget,
     Failed(&'static str),
     Interrupted,
     TokenBudgetReached,
@@ -28,9 +29,25 @@ pub(super) enum Outcome {
 }
 
 impl Outcome {
+    fn turn_end(
+        status: TurnStatus,
+        task_cancel: bool,
+        budget_reached: bool,
+    ) -> (&'static str, Self) {
+        match status {
+            TurnStatus::Completed if budget_reached => ("completed", Self::CompletedAtTokenBudget),
+            TurnStatus::Completed => ("completed", Self::Completed),
+            TurnStatus::Failed => ("failed", Self::Failed("provider_turn_failed")),
+            TurnStatus::ModelUnavailable => ("failed", Self::Failed("provider_model_unavailable")),
+            TurnStatus::Interrupted if task_cancel => ("interrupted", Self::Cancelled),
+            TurnStatus::Interrupted if budget_reached => ("interrupted", Self::TokenBudgetReached),
+            TurnStatus::Interrupted => ("interrupted", Self::Interrupted),
+        }
+    }
+
     pub fn states(self) -> (&'static str, &'static str) {
         match self {
-            Self::Completed => ("completed", "succeeded"),
+            Self::Completed | Self::CompletedAtTokenBudget => ("completed", "succeeded"),
             Self::Failed(_) => ("failed", "failed"),
             Self::Interrupted | Self::TokenBudgetReached => ("interrupted", "failed"),
             Self::Cancelled => ("cancelled", "cancelled"),
@@ -61,7 +78,7 @@ pub(super) fn execute(
     match result {
         Ok(outcome) => outcome,
         Err(error) => {
-            eprintln!("runner {}: {error}", claim.run);
+            log_runtime_error("runner", Some(&claim.run), &error);
             if runner.turn_dispatched {
                 Outcome::Uncertain("turn_outcome_unverified")
             } else {
@@ -70,6 +87,23 @@ pub(super) fn execute(
             }
         }
     }
+}
+
+pub(super) fn log_runtime_error(operation: &str, run: Option<&str>, error: &anyhow::Error) {
+    let sqlite = error.downcast_ref::<rusqlite::Error>().and_then(|error| {
+        if let rusqlite::Error::SqliteFailure(code, _) = error {
+            Some(code.extended_code)
+        } else {
+            None
+        }
+    });
+    let errno = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error);
+    eprintln!(
+        "{}",
+        json!({"operation":operation,"run_id":run,"sqlite_code":sqlite,"errno":errno})
+    );
 }
 
 struct Supervisor<'a> {
@@ -443,17 +477,7 @@ impl Supervisor<'_> {
                     turn: provider_turn,
                     status,
                 }) if from == thread && upstream.as_deref() == Some(provider_turn.as_str()) => {
-                    let (state, outcome) = match status {
-                        TurnStatus::Completed => ("completed", Outcome::Completed),
-                        TurnStatus::Failed => ("failed", Outcome::Failed("provider_turn_failed")),
-                        TurnStatus::ModelUnavailable => {
-                            ("failed", Outcome::Failed("provider_model_unavailable"))
-                        }
-                        TurnStatus::Interrupted if task_cancel => {
-                            ("interrupted", Outcome::Cancelled)
-                        }
-                        TurnStatus::Interrupted => ("interrupted", Outcome::Interrupted),
-                    };
+                    let (state, outcome) = Outcome::turn_end(status, task_cancel, budget_reached);
                     self.transaction(|tx| {
                         tx.execute(
                             "UPDATE turns SET state=?1,finished_ms=?2 WHERE id=?3",
@@ -465,11 +489,7 @@ impl Supervisor<'_> {
                         }
                         Ok(())
                     })?;
-                    return Ok(if budget_reached {
-                        Outcome::TokenBudgetReached
-                    } else {
-                        outcome
-                    });
+                    return Ok(outcome);
                 }
                 Some(Event::Output {
                     thread: from,
@@ -548,13 +568,18 @@ impl Supervisor<'_> {
                     turn: provider_turn,
                     usage,
                 }) if from == thread && upstream.as_deref() == Some(provider_turn.as_str()) => {
-                    self.transaction(|tx| usage_update(tx, &turn, &usage))?;
-                    if let Some(budget) = self.claim.definition.soft_token_budget
+                    let reached = if let Some(budget) = self.claim.definition.soft_token_budget
                         && let Some(reported) = usage["total"]["totalTokens"].as_u64()
                         && reported >= budget
-                        && cancel_deadline.is_none()
+                        && !budget_reached
                     {
-                        self.transaction(|tx| {
+                        Some((budget, reported))
+                    } else {
+                        None
+                    };
+                    self.transaction(|tx| {
+                        usage_update(tx, &turn, &usage)?;
+                        if let Some((budget, reported)) = reached {
                             store::event(
                                 tx,
                                 "run.token_budget_reached",
@@ -562,11 +587,16 @@ impl Supervisor<'_> {
                                 &self.claim.run,
                                 0,
                                 &self.claim.project,
-                                &json!({"soft_token_budget":budget,"reported_tokens":reported}),
+                                &json!({"soft_token_budget":budget,"reported_tokens":reported,
+                                    "overshoot_tokens":reported-budget}),
                             )?;
-                            Ok(())
-                        })?;
+                        }
+                        Ok(())
+                    })?;
+                    if reached.is_some() {
                         budget_reached = true;
+                    }
+                    if reached.is_some() && cancel_deadline.is_none() {
                         connection.send(Operation::TurnInterrupt {
                             thread: thread.into(),
                             turn: provider_turn,
@@ -806,12 +836,12 @@ pub(super) fn transcript(db: &Connection, p: &Value) -> Result<Value> {
 pub(super) fn query(db: &Connection, method: &str, p: &Value) -> Result<Value> {
     let (sql, id, many) = match method {
         "run.get" => (
-            RUN_QUERY.to_owned() + " WHERE id=?1",
+            RUN_QUERY.to_owned() + " WHERE runs.id=?1",
             uuid(p, "run_id")?,
             false,
         ),
         "run.list" => (
-            RUN_QUERY.to_owned() + " WHERE node_id=?1 ORDER BY attempt_no DESC LIMIT 50",
+            RUN_QUERY.to_owned() + " WHERE runs.node_id=?1 ORDER BY runs.attempt_no DESC LIMIT 50",
             uuid(p, "node_id")?,
             true,
         ),
@@ -841,11 +871,22 @@ pub(super) fn query(db: &Connection, method: &str, p: &Value) -> Result<Value> {
     }
 }
 
-const RUN_QUERY: &str = "SELECT json_object('id',id,'node_id',node_id,'worktree_id',worktree_id,'state',state,
-    'reason_code',reason_code,'generation',generation,'revision',revision,'created_ms',created_ms,'finished_ms',finished_ms,'deadline_ms',deadline_ms,'soft_token_budget',json_extract(effective_json,'$.soft_token_budget'),
-    'session_id',(SELECT id FROM sessions WHERE run_id=runs.id AND parent_id IS NULL),
+const RUN_QUERY: &str = "SELECT json_object('id',runs.id,'node_id',runs.node_id,'worktree_id',runs.worktree_id,'state',runs.state,
+    'reason_code',runs.reason_code,'generation',runs.generation,'revision',runs.revision,'created_ms',runs.created_ms,'finished_ms',runs.finished_ms,'deadline_ms',runs.deadline_ms,'soft_token_budget',json_extract(runs.effective_json,'$.soft_token_budget'),
+    'session_id',root.id,
+    'token_budget',json_object('limit_tokens',json_extract(effective_json,'$.soft_token_budget'),
+        'reported_tokens',usage.total_tokens,'cached_input_tokens',usage.cached_input_tokens,
+        'overshoot_tokens',MAX(usage.total_tokens-json_extract(effective_json,'$.soft_token_budget'),0),
+        'status',CASE WHEN json_extract(effective_json,'$.soft_token_budget') IS NULL THEN 'not_configured'
+            WHEN usage.total_tokens IS NULL THEN 'unknown'
+            WHEN usage.total_tokens > json_extract(effective_json,'$.soft_token_budget') THEN 'exceeded'
+            WHEN usage.total_tokens = json_extract(effective_json,'$.soft_token_budget') THEN 'reached'
+            ELSE 'within_budget' END),
     'resources',json((SELECT json_object('cpu_usec',cpu_usec,'cgroup_memory_peak',json_extract(runs.process_json,'$.exit.resources.cgroup_memory_peak'),
-        'pids_peak',peak_processes,'wall_ms',wall_ms,'quality',quality) FROM run_usage WHERE run_id=runs.id))) FROM runs";
+        'pids_peak',peak_processes,'wall_ms',wall_ms,'quality',quality) FROM run_usage WHERE run_id=runs.id))) FROM runs
+    LEFT JOIN sessions root ON root.run_id=runs.id AND root.parent_id IS NULL
+    LEFT JOIN turn_usage usage ON usage.turn_id=(SELECT stats.turn_id FROM turn_usage stats JOIN turns t ON t.id=stats.turn_id
+        WHERE t.session_id=root.id ORDER BY stats.total_tokens DESC,t.rowid DESC LIMIT 1)";
 const SESSION_QUERY: &str = "SELECT json_object('id',id,'run_id',run_id,'provider',provider_key,
     'provider_thread_id',provider_thread_id,'state',state,'effective_model',json_extract(capability_json,'$.effective_model'),'thread_total_tokens',
     (SELECT MAX(u.total_tokens) FROM turn_usage u JOIN turns t ON t.id=u.turn_id WHERE t.session_id=sessions.id))
@@ -873,6 +914,21 @@ const TURN_QUERY: &str = "
 #[cfg(test)]
 mod usage_tests {
     use super::*;
+
+    #[test]
+    fn budget_preserves_natural_completion_and_provider_failure() {
+        let (turn, completed) = Outcome::turn_end(TurnStatus::Completed, false, true);
+        assert_eq!(turn, "completed");
+        assert!(matches!(completed, Outcome::CompletedAtTokenBudget));
+        assert_eq!(completed.states(), ("completed", "succeeded"));
+        let (turn, interrupted) = Outcome::turn_end(TurnStatus::Interrupted, false, true);
+        assert_eq!(turn, "interrupted");
+        assert_eq!(interrupted.reason(), Some("soft_token_budget_reached"));
+        let (_, cancelled) = Outcome::turn_end(TurnStatus::Interrupted, true, true);
+        assert_eq!(cancelled.states(), ("cancelled", "cancelled"));
+        let (_, failed) = Outcome::turn_end(TurnStatus::Failed, false, true);
+        assert_eq!(failed.reason(), Some("provider_turn_failed"));
+    }
 
     #[test]
     fn cumulative_usage_projects_each_turn_without_double_counting_or_guessing() -> Result<()> {

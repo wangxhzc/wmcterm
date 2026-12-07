@@ -51,6 +51,48 @@ pub fn check_host() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn check_production() -> anyhow::Result<()> {
+    use std::path::Path;
+    let uid = unsafe { libc::geteuid() };
+    let host = containment::current_capabilities();
+    let home = wmcterm_orchestration::data_dir()?.join("codex-home");
+    let mut blockers = vec!["production_runner_unverified"];
+    if uid == 0 {
+        blockers.push("ordinary_user_required");
+    }
+    if host["cgroup_v2"] != true
+        || host["unavailable"] != serde_json::json!([])
+        || host["not_enabled"] != serde_json::json!([])
+    {
+        blockers.push("resource_delegation_unavailable");
+    }
+    if !Path::new("/usr/bin/bwrap").is_file() {
+        blockers.push("bubblewrap_missing");
+    }
+    if !private_codex_home(&home, uid) {
+        blockers.push("dedicated_codex_home_unverified");
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "uid":uid,"dispatch_enabled":false,"blockers":blockers,"host_resources":host
+        }))?
+    );
+    anyhow::bail!("production background execution is gated")
+}
+
+#[cfg(target_os = "linux")]
+fn private_codex_home(home: &std::path::Path, uid: u32) -> bool {
+    use std::{fs, os::unix::fs::MetadataExt};
+    home.canonicalize().is_ok_and(|path| path == home)
+        && fs::symlink_metadata(home)
+            .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0)
+        && fs::symlink_metadata(home.join("auth.json")).is_ok_and(|meta| {
+            meta.is_file() && meta.uid() == uid && meta.mode() & 0o077 == 0 && meta.nlink() == 1
+        })
+}
+
+#[cfg(target_os = "linux")]
 pub fn exercise_host() -> anyhow::Result<()> {
     let result = containment::exercise_delegated_service()?;
     println!("{}", serde_json::to_string_pretty(&result)?);

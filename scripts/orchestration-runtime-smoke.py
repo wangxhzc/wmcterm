@@ -552,17 +552,20 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 budget_agent = cli("agent-definition", "publish", project["id"], 0, budget_profile)
                 limited = cli("task", "create", project["id"], budget_tree, "Soft budget", "report fixture usage budget")
                 budget_execution = cli("task", "enqueue", limited["id"], limited["revision"], budget_agent["id"])
-                wait_for(lambda: cli("task", "get", limited["id"])["state"] == "failed")
+                wait_for(lambda: cli("task", "get", limited["id"])["state"] in ("succeeded", "failed"))
                 capped = cli("run", "list", budget_execution["node_id"])["items"][0]
-                assert capped["state"] == "interrupted" and capped["reason_code"] == "soft_token_budget_reached", capped
+                assert (capped["state"], capped["reason_code"]) in {
+                    ("completed", None), ("interrupted", "soft_token_budget_reached")}, capped
                 assert capped["soft_token_budget"] == 4
+                assert capped["token_budget"] == {"limit_tokens": 4, "reported_tokens": 5,
+                    "cached_input_tokens": 0, "overshoot_tokens": 1, "status": "exceeded"}, capped
                 turns = cli("turn", "list", capped["session_id"])["items"]
-                assert len(turns) == 1 and turns[0]["thread_total_tokens"] == 5, turns
+                assert len(turns) == 1 and turns[0]["state"] == capped["state"] and turns[0]["thread_total_tokens"] == 5, turns
                 with sqlite3.connect(data / "state.db") as db:
                     event = db.execute("SELECT event_json FROM events WHERE kind='run.token_budget_reached' AND object_id=?",
                                        (capped["id"],)).fetchone()
-                    assert json.loads(event[0]) == {"reported_tokens": 5, "soft_token_budget": 4}, event
-                print("PASS: Codex soft Token budget records overshoot and prevents the next Turn")
+                    assert json.loads(event[0]) == {"reported_tokens": 5, "soft_token_budget": 4, "overshoot_tokens": 1}, event
+                print(f"PASS: Codex Turn {capped['state']} and budget overshoot persisted independently; no second Turn")
                 failed_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
                 failed, queued = active_model_task(failed_tree, "App Server exit")
                 with sqlite3.connect(data / "state.db") as db:

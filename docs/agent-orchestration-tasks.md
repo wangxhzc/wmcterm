@@ -307,3 +307,40 @@ Codex Provider 支持 Revision 的 `default` 或显式模型 ID。默认模式�
 | Rust 与终端回归 | `cargo fmt --all -- --check`、workspace Clippy、`runtime-fixture` Clippy、`cargo test --workspace`（487 通过、0 失败、3 忽略）、两个 Release 构建、P1、UI、Runtime、Window State smoke 通过。真实 Codex 宿主网络本机预检通过 |
 
 账户模型可用性、在线工具执行和本轮探针通过。软预算按约束记录超额，测试入口要求 Task 成功并返回失败。成功终态的在线端到端验收、用户管理器重启后的 CPU 委托及 P2 生产准入仍待完成。
+
+### P2 收口分类与准入
+
+下表引用上节真实在线运行的原始证据。历史 Task 的失败记录保留，未追加在线任务。
+
+| 验收项 | 分类与结果 |
+| --- | --- |
+| 在线模型通信 | 真实在线通过，专用 ChatGPT 账户和 `gpt-6.2-sol` 的 Turn 完成 |
+| Agent 工具执行 | 真实在线通过，命令完成且退出码为 0 |
+| Worktree 产物 | 真实在线通过，两份预期产物和固定标记均核对 |
+| 在线安全隔离 | 普通用户临时委托单元内八项探针通过，进程退出和写租约释放通过 |
+| Token 统计 | 真实在线通过，总量 24,670，已缓存输入 12,160 属于输入 24,599 的子集，另有输出 71 |
+| 软预算控制 | 真实在线记录阈值事件与超额 4,670。新语义由本机 SSE 回归验证，保留自然完成并停止后续 Turn |
+| 任务整体预算合规 | 历史在线试验失败，24,670 超过 20,000 |
+| 生产安全准入 | 未通过，持久 CPU 委托、正式 Launcher 与部署形态的隔离和恢复待验收 |
+
+| 任务 | 当前证据与下一验收边界 |
+| --- | --- |
+| P2-00 | Codex 和 Fake 能力、Agent Revision 与可选预算通过本机测试。生产配置的授权应用仍待验收 |
+| P2-01 | App Server stdio 在真实在线调用通过。运行日志改为结构化操作标识和数值错误码，正式运行模式的日志留存待验证 |
+| P2-02 | 实际在线 Thread 和单 Turn、离线恢复和中断有证据。跨生产重启的本地 Session 历史待验证 |
+| P2-03 | 临时委托下的实际在线 Runner、八项隔离和清场通过。普通用户目录服务模板及启动检查已实现，生产派发仍关闭 |
+| P2-04 | 本机真实 Codex 的限权正向批准、扩大权限拒绝、输入、超时、旧 revision、重连及审批发送故障通过。生产 Launcher 下尚未复验 |
+| P2-05 | 本机通过任务编辑、依赖与已有受管 Worktree 的自动绑定。无可用 Worktree 时仍需先创建 |
+| P2-06 | 暂停、租约、项目轮转、旧 generation 及退避有本机证据。新增 96 个任务的事务调度压力测试，覆盖 3 个项目、全局 4 槽、项目 2 槽和 Worktree 唯一租约。多客户端生产压力仍待 |
+| P2-07 | 本机真实 Runner 具备进程清理、审批与 Turn 边界故障注入及离线协调证据。新增 SQLite 页限制引出的 `SQLITE_FULL` 回滚测试，确认保留旧租约并在新 epoch 隔离。未模拟整个宿主磁盘耗尽，跨生产单元事实对账待验证 |
+| P2-08 | 本机 GPU GUI + 实际 Codex SSE、审批重连及状态恢复通过。新增与 Run 终态独立的预算展示 |
+| P2-09 | Fake、真实 Codex 本机 SSE、原生 GUI 及上表的真实在线能力有证据。预算合规的在线 Task 终态尚未通过 |
+| P2-10 | 本机与真实在线用量和工具摘要可查。轮转继承 systemd journal，生产保留期和 Transcript 生命周期尚待验收 |
+
+系统配置已加载 `DelegateControllers=cpu memory pids`，UID 1000 的活跃用户管理器子树仍为 `memory pids`。持久委托必须待用户保存工作并重启用户管理器或 Ubuntu 后复验。
+
+本轮修改覆盖预算结算与 RPC 投影（`runner.rs`）、调度故障和容量回归（`fixture_scheduler.rs`）、GUI 预算显示（`orchestration_browser.rs`）、部署诊断和用户单元模板（`wmctermd check-production`、`packaging/linux/wmctermd.service`）。真实普通用户临时单元 `wmcterm-verify-deployment-1796612012.service` 启停通过。元数据验证拒绝缺失、符号链接和硬链接的凭据文件，接受私有普通测试文件的元数据，生产门始终关闭。试验使用合成文件，无线上调用。
+
+`cargo fmt --all -- --check`、workspace 和 `runtime-fixture` Clippy、`cargo test --workspace`（490 通过、0 失败、3 忽略）、两个 Release 构建、P1、Fake + GUI、UI、Runtime、Window State 回归通过。
+
+最终本机 SSE 与 GUI 单元 `wmcterm-verify-user-runtime-1796612098.service` 退出 0。合成用量 5 Token、软预算 4，Run 和 Turn 为 `completed`，预算 `exceeded`、超额 1，无第二个 Turn。前一轮 `wmcterm-verify-user-runtime-1796612021.service` 中 Codex 先确认中断，Run 和 Turn 为 `interrupted`，严格要求自然完成的旧断言因此失败。修正后的用例核对 Provider 终态与预算独立持久化，另有确定性单测覆盖自然完成、中断、用户取消和 Provider 失败。

@@ -290,3 +290,7 @@ Token 硬上限已从通用 Provider 准入移除。可报告累计用量的 Pro
 再次授权后，专用 ChatGPT 身份检查通过。已开始的唯一 Turn 因 `gpt-5.5` 与该账号的 Codex 登录路径不兼容而失败。退出证据确认 cgroup 清空、范围目录删除、写租约释放。模型生成及登录态工具隔离仍待验收。
 
 随后使用经实际配置核对的 `gpt-6.2-sol` 完成单次在线工具运行。授权 Worktree 内产物生成，八项合成文件、IPC、Git 和网络访问探针被拒绝。Codex 报告 24,670 Token 超过 20,000 软预算，平台记为预算失败。cgroup 清场及写租约释放已核验。生产派发继续关闭。[实际验收记录](agent-orchestration-tasks.md#2026-12-07-codex-模型选择)
+
+当前部署诊断入口 `wmctermd check-production` 分别报告实时 cgroup 委托、bubblewrap 缺失及专用 `codex-home` 的文件所有权问题。检查使用元数据，要求真实私有目录与普通用户所有、权限私有、单链接的普通 `auth.json`。这是部署前置检查，账户认证及工具权限隔离仍由实际运行验证。生产 Runner 尚未接入可派发入口。
+
+`packaging/linux/wmctermd.service` 提供普通用户目录服务的启动模板，使用私有 umask 和 systemd journal。Runner stderr 仅统计字节数及截断状态。调度与运行错误日志使用操作标识、Run ID 和数值错误码，省去原始错误文本。journal 轮转和保留期继承宿主现有配置。Transcript 仍为独立的业务记录，完整留存策略和生产部署下的日志回归待验证。
