@@ -13,7 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-use wmcterm_orchestration::provider::{Event, Operation, ProviderConnection, TurnStatus};
+use wmcterm_orchestration::provider::{
+    Event, Operation, ProviderConnection, ProviderError, TurnStatus, valid_model_id,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum Outcome {
@@ -186,7 +188,15 @@ impl Supervisor<'_> {
             })?;
         }
         exit.context("verify runner exit and empty scope")?;
-        outcome
+        match outcome {
+            Err(error)
+                if error.downcast_ref::<ProviderError>()
+                    == Some(&ProviderError::ModelUnavailable) =>
+            {
+                Ok(Outcome::Failed("provider_model_unavailable"))
+            }
+            outcome => outcome,
+        }
     }
 
     fn reply(
@@ -246,13 +256,19 @@ impl Supervisor<'_> {
         let Some(thread) = self.reply(connection, Operation::ThreadStart, startup)? else {
             return Ok(Outcome::Cancelled);
         };
+        let effective_model = thread["model"]
+            .as_str()
+            .filter(|model| valid_model_id(model));
         let thread = thread
             .pointer("/thread/id")
             .and_then(Value::as_str)
             .context("missing thread identity")?;
         self.transaction(|tx| {
-            tx.execute("UPDATE sessions SET state='attached',provider_thread_id=?1,updated_ms=?2 WHERE id=?3",
-                params![thread, now(),session])?;
+            tx.execute(
+                "UPDATE sessions SET state='attached',provider_thread_id=?1,updated_ms=?2,
+                capability_json=json_set(capability_json,'$.effective_model',?4) WHERE id=?3",
+                params![thread, now(), session, effective_model],
+            )?;
             Ok(())
         })?;
         let mut prompt = self.claim.prompt.clone();
@@ -430,6 +446,9 @@ impl Supervisor<'_> {
                     let (state, outcome) = match status {
                         TurnStatus::Completed => ("completed", Outcome::Completed),
                         TurnStatus::Failed => ("failed", Outcome::Failed("provider_turn_failed")),
+                        TurnStatus::ModelUnavailable => {
+                            ("failed", Outcome::Failed("provider_model_unavailable"))
+                        }
                         TurnStatus::Interrupted if task_cancel => {
                             ("interrupted", Outcome::Cancelled)
                         }
@@ -828,7 +847,7 @@ const RUN_QUERY: &str = "SELECT json_object('id',id,'node_id',node_id,'worktree_
     'resources',json((SELECT json_object('cpu_usec',cpu_usec,'cgroup_memory_peak',json_extract(runs.process_json,'$.exit.resources.cgroup_memory_peak'),
         'pids_peak',peak_processes,'wall_ms',wall_ms,'quality',quality) FROM run_usage WHERE run_id=runs.id))) FROM runs";
 const SESSION_QUERY: &str = "SELECT json_object('id',id,'run_id',run_id,'provider',provider_key,
-    'provider_thread_id',provider_thread_id,'state',state,'thread_total_tokens',
+    'provider_thread_id',provider_thread_id,'state',state,'effective_model',json_extract(capability_json,'$.effective_model'),'thread_total_tokens',
     (SELECT MAX(u.total_tokens) FROM turn_usage u JOIN turns t ON t.id=u.turn_id WHERE t.session_id=sessions.id))
     FROM sessions WHERE id=?1";
 

@@ -146,4 +146,6 @@ Agent Definition 可指定 `resources = {cpu_millicores, memory_mib, pids}` 对�
 
 Agent Definition 的可选 `soft_token_budget` 为 1–1,000,000 Token，需要 Provider 报告用量。旧定义默认不配置。Run 冻结该值，收到线程累计用量达到阈值的通知后，记录 `run.token_budget_reached` 并请求中断。已确知的 Turn 终态记录 `soft_token_budget_reached`，中断无确认时保留 uncertain 与写租约。该机制由响应后的统计驱动，可能超额。累计 Token 的硬限制及模型请求数上限属于 Provider 能力，可缺省。
 
+Codex Agent Revision 的 `model` 可为 `default` 或精确的 Provider 模型 ID。`default` 在 `thread/start` 省略 `model`，由 Codex 解析。显式 ID 随 Execution 冻结，由 `thread/start` 发送并核对返回值。`session.get.effective_model` 记录 App Server 返回值，旧 Session 可为空。`model/list` 为候选目录，在线任务须以真实推理结果确认账户能力。无法选择模型的运行以 `provider_model_unavailable` 结束，Scheduler 不自动重试或切换模型。
+
 独立在线验收程序以专用临时 SQLite 安装单 Task、Execution、Run、Turn 的插入约束，并独占消费一次性尝试标记。正式 daemon 入口保持关闭。当前 ChatGPT 内置 Provider 使用其官方账户额度及内部有限传输重试，wmcterm 对该验收保持零 Task、Run、Turn 自动重试。

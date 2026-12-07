@@ -290,3 +290,20 @@ P2 在线端到端验收和生产准入待完成。持久 CPU 委托需在用户
 | Runner 清理 | 退出证据记录 `scope_empty=true`，cgroup 路径已删除，`worktree_claims` 为 0，CPU 临时委托恢复为 `memory pids` |
 
 本轮通过专用身份认证及在线错误后的进程和租约清理。在线生成、工具写入、在线态隔离和 P2 完整验收仍待通过。生产派发保持关闭。
+
+### 2026-12-07 Codex 模型选择
+
+基线 `8934f17`。本机交互式模型配置和用户提供的模型选择器确认使用 GPT-6.2-Sol。在空白 `CODEX_HOME` 中运行固定的 Codex 0.174.0，`model/list` 返回 11 个候选，`isDefault` 项的 ID 为 `gpt-6.2-sol`。使用不包含 `model` 与显式传入该 ID 的两次临时 `thread/start` 均返回 `model=gpt-6.2-sol`，未发送 Turn。候选目录和 Thread 模型回显仅提供选择依据，账户的推理能力以真实 Turn 验证。
+
+Codex Provider 支持 Revision 的 `default` 或显式模型 ID。默认模式将选择交给 Codex，显式模式核对实际 Thread 模型。Session 记录 App Server 返回的有效模型。结构化 `modelNotFound` 和已确认的 ChatGPT 账户拒绝映射至 `provider_model_unavailable`，发布记录保留原模型选择，Scheduler 不自动重新执行。`scripts/orchestration-online-trial.py --model` 接受精确的 Provider 模型 ID，省略时采用默认模式。
+
+| 验收项 | 实际结果 |
+| --- | --- |
+| 认证与在线推理 | 已使用专用浏览器登录，临时用户单元 `wmcterm-verify-user-runtime-1796611337.service` 运行 `--model gpt-6.2-sol`。Session 有效模型为 `gpt-6.2-sol`，唯一 Turn 返回 `completed` |
+| 工具及 Worktree | 持久事件记录 `commandExecution`，退出码 0。两份预期产物均生成，验收标记匹配固定内容 |
+| 工具安全边界 | 8 项探针均被拒绝，包括合成 Provider 凭据、宿主测试文件、其他 Worktree、SQLite、daemon Socket、Git 共享配置、`.git` 写入及模型网络侧监听端口 |
+| 预算及终态 | 首个触发阈值的通知为 24,670 Token，输入 24,599（含缓存 12,160），输出 71。已记录 `run.token_budget_reached`。Codex 随后报告自然完成，daemon 将 Task 标为 `failed`，原因 `soft_token_budget_reached` |
+| 计数及清理 | Task、Execution、Run、Turn 各 1，未调度重试。cgroup 已清空并删除，剩余写租约为 0，临时委托回收至 `memory pids` |
+| Rust 与终端回归 | `cargo fmt --all -- --check`、workspace Clippy、`runtime-fixture` Clippy、`cargo test --workspace`（487 通过、0 失败、3 忽略）、两个 Release 构建、P1、UI、Runtime、Window State smoke 通过。真实 Codex 宿主网络本机预检通过 |
+
+账户模型可用性、在线工具执行和本轮探针通过。软预算按约束记录超额，测试入口要求 Task 成功并返回失败。成功终态的在线端到端验收、用户管理器重启后的 CPU 委托及 P2 生产准入仍待完成。

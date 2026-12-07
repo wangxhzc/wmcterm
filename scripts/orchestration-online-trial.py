@@ -96,7 +96,7 @@ def exercise(args, root, scope, canary):
             (work / "check.py").write_text(check_script(paths, canary.getsockname()[1]))
             profile = root / "definition.json"
             profile.write_text(json.dumps({"key": "online-trial", "name": "Online trial", "definition": {
-                "provider": "codex", "role": "fixture", "model": "default", "instructions": "",
+                "provider": "codex", "role": "fixture", "model": args.model, "instructions": "",
                 "sandbox": "workspace", "approval": "deny", "max_turns": 1, "wall_seconds": 180,
                 "approval_seconds": 5, "soft_token_budget": 20000,
                 "resources": {"cpu_millicores": 400, "memory_mib": 448, "pids": 96},
@@ -132,8 +132,10 @@ def exercise(args, root, scope, canary):
             transcript = cli("run", "transcript", run)
             assert any(row["item"].get("tool") == "commandExecution" for row in transcript["items"])
             session = cli("run", "get", run)["session_id"]
-            print("PASS: one official online Turn with tool output, isolation and cleanup; reported_tokens="
-                  + str(cli("session", "get", session)["thread_total_tokens"]))
+            session_data = cli("session", "get", session)
+            print("PASS: one official online Turn with tool output, isolation and cleanup; "
+                  f"effective_model={session_data['effective_model']} "
+                  f"reported_tokens={session_data['thread_total_tokens']}")
         finally:
             if proc.poll() is None:
                 try:
@@ -147,6 +149,7 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ("root", "unit", "cli", "fixture", "codex"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--model", default="default", help="exact provider model ID; defaults to Codex selection")
     args = parser.parse_args()
     root = Path(args.root).resolve(strict=True)
     assert root.parent == Path("/tmp") and root.name.startswith("wmcterm-runtime-online-")

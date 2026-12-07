@@ -207,6 +207,7 @@ impl FixtureHost {
             allow_worktree_read_approval: false,
             version: version.into(),
             cwd: cwd.into(),
+            model: (claim.definition.model != "default").then(|| claim.definition.model.clone()),
             sandbox: claim.definition.sandbox,
             approval: claim.definition.approval,
         };
@@ -308,7 +309,6 @@ impl FixtureHost {
         };
         let model_settings = if online_home.is_some() {
             r#"model_provider = "openai"
-model = "gpt-5.5"
 forced_login_method = "chatgpt"
 cli_auth_credentials_store = "file"
 web_search = "disabled"

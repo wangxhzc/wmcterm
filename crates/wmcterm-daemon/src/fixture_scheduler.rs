@@ -83,6 +83,7 @@ fn paused_dependencies_priority_and_stale_callbacks_are_transactional() -> Resul
             allow_worktree_read_approval: false,
             version: "fixture-v1".into(),
             cwd: "/fixture".into(),
+            model: None,
             sandbox: Sandbox::ReadOnly,
             approval: Approval::Deny,
         },

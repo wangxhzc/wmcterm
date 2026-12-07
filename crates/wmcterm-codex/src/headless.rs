@@ -9,12 +9,23 @@ use wmcterm_orchestration::provider::{
     AgentProvider, Approval, Capability, CapabilityReport, Event, LaunchPlan, Operation,
     ProviderConnection, ProviderError, ProviderIo, RequestDecision, Sandbox, TurnStatus, WireId,
 };
-use wmcterm_orchestration::{read_frame, write_frame};
+use wmcterm_orchestration::{provider::valid_model_id, read_frame, write_frame};
 
 const VERSION: &str = "0.174.0";
 const MAX_PENDING: usize = 32;
 const MAX_REQUEST_IDS: usize = 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn model_unavailable(error: &Value) -> bool {
+    error["codexErrorInfo"] == "modelNotFound"
+        || error
+            .pointer("/data/codexErrorInfo")
+            .and_then(Value::as_str)
+            == Some("modelNotFound")
+        || error["message"].as_str().is_some_and(|message| {
+            message.contains("model is not supported when using Codex with a ChatGPT account")
+        })
+}
 
 pub struct CodexProvider;
 
@@ -213,6 +224,12 @@ impl StdioConnection {
                     params["threadId"] = json!(thread);
                     Ok(("thread/resume", params))
                 } else {
+                    if let Some(model) = &self.plan.model {
+                        if !valid_model_id(model) {
+                            return Err(ProviderError::InvalidPolicy);
+                        }
+                        params["model"] = json!(model);
+                    }
                     Ok(("thread/start", params))
                 }
             }
@@ -334,6 +351,11 @@ impl StdioConnection {
                 Operation::TurnStart { .. } => self.early.clear(),
                 _ => {}
             }
+            if matches!(op, Operation::ThreadStart | Operation::TurnStart { .. })
+                && model_unavailable(result)
+            {
+                return Err(ProviderError::ModelUnavailable);
+            }
             return Ok(Event::Reply {
                 id,
                 result: Err(result.clone()),
@@ -360,7 +382,14 @@ impl StdioConnection {
                 });
             }
             Operation::ThreadStart | Operation::ThreadResume { .. } => {
-                self.thread = Some(self.verify_thread(&frame, &op)?);
+                let thread = self.verify_thread(&frame, &op)?;
+                if matches!(op, Operation::ThreadStart)
+                    && let Some(model) = &self.plan.model
+                    && result["model"].as_str() != Some(model)
+                {
+                    return Err(ProviderError::ModelUnavailable);
+                }
+                self.thread = Some(thread);
                 self.phase = Phase::Verified;
             }
             Operation::ThreadRead { thread } => {
@@ -470,6 +499,9 @@ impl StdioConnection {
                 }
                 let status = match params.pointer("/turn/status").and_then(Value::as_str) {
                     Some("completed") => TurnStatus::Completed,
+                    Some("failed") if model_unavailable(&params["turn"]["error"]) => {
+                        TurnStatus::ModelUnavailable
+                    }
                     Some("failed") => TurnStatus::Failed,
                     Some("interrupted") => TurnStatus::Interrupted,
                     _ => return Err(protocol("unknown terminal turn status")),
@@ -744,6 +776,7 @@ mod tests {
             allow_worktree_read_approval: false,
             version: VERSION.into(),
             cwd: cwd.into(),
+            model: None,
             sandbox: Sandbox::ReadOnly,
             approval: Approval::Operator,
         }
@@ -805,6 +838,45 @@ mod tests {
     fn thread_result(network: bool) -> Value {
         json!({"thread":{"id":"root"},"cwd":"/fixture","sandbox":{"type":"readOnly","networkAccess":network},
             "approvalPolicy":"on-request","approvalsReviewer":"user"})
+    }
+
+    #[test]
+    fn model_selection_omits_default_and_rejects_explicit_substitution() {
+        for model in [None, Some("provider/model-v1")] {
+            let mut launch = plan("/fixture");
+            launch.model = model.map(str::to_owned);
+            let (mut client, mut peer, mut reader) = pair_for(launch);
+            init(&mut *client, &mut peer, &mut reader);
+            let id = client.send(Operation::ThreadStart).unwrap();
+            let start = next(&mut reader);
+            assert_eq!(start["params"]["model"].as_str(), model);
+            assert_eq!(start["params"].get("model").is_some(), model.is_some());
+            let mut result = thread_result(false);
+            result["model"] = json!("provider-default");
+            write_frame(&mut peer, &json!({"id": id, "result": result})).unwrap();
+            let reply = client.receive(WAIT);
+            if model.is_some() {
+                assert!(matches!(reply, Err(ProviderError::ModelUnavailable)));
+            } else {
+                assert!(matches!(
+                    reply,
+                    Ok(Some(Event::Reply { result: Ok(_), .. }))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn model_error_recognizes_the_pinned_wire_code_and_observed_account_error() {
+        assert!(model_unavailable(
+            &json!({"codexErrorInfo":"modelNotFound"})
+        ));
+        assert!(model_unavailable(
+            &json!({"message":"The 'fixture' model is not supported when using Codex with a ChatGPT account."})
+        ));
+        assert!(!model_unavailable(
+            &json!({"codexErrorInfo":"unauthorized"})
+        ));
     }
 
     #[test]

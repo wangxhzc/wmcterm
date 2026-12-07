@@ -42,6 +42,7 @@ impl CapabilityReport {
 pub enum ProviderError {
     Unsupported,
     InvalidPolicy,
+    ModelUnavailable,
     Busy,
     Disconnected,
     Protocol(String),
@@ -52,6 +53,9 @@ impl std::fmt::Display for ProviderError {
         match self {
             Self::Unsupported => f.write_str("provider capability unavailable"),
             Self::InvalidPolicy => f.write_str("provider launch policy not verified"),
+            Self::ModelUnavailable => {
+                f.write_str("provider model unavailable for this configuration or account")
+            }
             Self::Busy => f.write_str("provider request queue is busy"),
             Self::Disconnected => {
                 f.write_str("provider disconnected; outstanding effects may be unknown")
@@ -157,7 +161,8 @@ impl AgentRevision {
             || definition.role.trim().is_empty()
             || definition.role.len() > 120
             || definition.instructions.len() > 64 * 1024
-            || definition.model != "default"
+            || !valid_model_id(&definition.model)
+            || (definition.provider != "codex" && definition.model != "default")
             || !(1..=32).contains(&definition.max_turns)
             || !(1..=1800).contains(&definition.wall_seconds)
             || !(1..=300).contains(&definition.approval_seconds)
@@ -181,6 +186,15 @@ impl AgentRevision {
     }
 }
 
+pub fn valid_model_id(model: &str) -> bool {
+    let mut bytes = model.bytes();
+    model.len() <= 128
+        && bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/".contains(&byte))
+}
+
 #[derive(Clone, Debug)]
 pub struct LaunchPlan {
     /// A profile provisioned by the trusted launcher, never a project override.
@@ -189,6 +203,8 @@ pub struct LaunchPlan {
     pub allow_worktree_read_approval: bool,
     pub version: String,
     pub cwd: String,
+    /// `None` delegates model selection to the provider.
+    pub model: Option<String>,
     pub sandbox: Sandbox,
     pub approval: Approval,
 }
@@ -266,6 +282,7 @@ pub enum Event {
 pub enum TurnStatus {
     Completed,
     Failed,
+    ModelUnavailable,
     Interrupted,
 }
 
