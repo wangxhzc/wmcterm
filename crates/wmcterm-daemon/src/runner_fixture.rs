@@ -28,6 +28,8 @@ enum Config {
         executable: PathBuf,
         cgroup: PathBuf,
         port: u16,
+        host_network_probe: bool,
+        online_home: Option<PathBuf>,
     },
 }
 
@@ -50,7 +52,13 @@ impl FixtureHost {
         let args: Vec<_> = std::env::args().skip(1).collect();
         let config = match args.as_slice() {
             [kind] if kind == "fake" => Config::Fake,
-            [kind, executable, cgroup, port] if kind == "codex" => {
+            [kind, executable, cgroup, port]
+                if matches!(
+                    kind.as_str(),
+                    "codex" | "codex-host-network-probe" | "codex-online"
+                ) =>
+            {
+                let host_network_probe = kind != "codex";
                 let executable = Path::new(executable).canonicalize()?;
                 ensure!(
                     executable.starts_with("/usr") && executable.is_file(),
@@ -72,20 +80,62 @@ impl FixtureHost {
                         .lines()
                         .skip(2)
                         .filter_map(|line| line.split_once(':'))
-                        .all(|(device, _)| device.trim() == "lo"),
-                    "Codex fixture requires loopback-only network namespace"
+                        .all(|(device, _)| device.trim() == "lo")
+                        != host_network_probe,
+                    "network namespace does not match the fixture mode"
                 );
+                let online_home = if kind == "codex-online" {
+                    let receipt = fs::symlink_metadata(expected_parent.join("isolation-verified"))?;
+                    let home = expected_parent.join("account");
+                    let credentials = fs::symlink_metadata(home.join("auth.json"))?;
+                    ensure!(
+                        receipt.is_file()
+                            && receipt.uid() == meta.uid()
+                            && receipt.mode() & 0o077 == 0
+                            && fs::canonicalize(&home)? == home
+                            && fs::metadata(&home)?.is_dir()
+                            && fs::metadata(&home)?.mode() & 0o077 == 0
+                            && fs::metadata(&home)?.uid() == meta.uid()
+                            && credentials.is_file()
+                            && credentials.uid() == meta.uid()
+                            && credentials.mode() & 0o077 == 0
+                            && credentials.nlink() == 1,
+                        "online acceptance requires a private browser-authorized Codex home and verified isolation"
+                    );
+                    // Consumes the trial even if launching the daemon or an upstream request fails.
+                    fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .mode(0o600)
+                        .open(expected_parent.join("online-attempted"))
+                        .context("online trial already attempted")?;
+                    Some(home)
+                } else {
+                    None
+                };
                 Config::Codex {
                     executable,
                     cgroup,
                     port: port.parse()?,
+                    host_network_probe,
+                    online_home,
                 }
             }
             _ => bail!(
-                "usage: wmctermd-runtime-fixture fake | codex INSTALLED_EXECUTABLE CGROUP LOOPBACK_PORT"
+                "usage: wmctermd-runtime-fixture fake | codex | codex-host-network-probe | codex-online INSTALLED_EXECUTABLE CGROUP LOOPBACK_PORT"
             ),
         };
         Ok(Self { config })
+    }
+
+    pub(crate) fn single_run(&self) -> bool {
+        matches!(
+            self.config,
+            Config::Codex {
+                online_home: Some(_),
+                ..
+            }
+        )
     }
 
     pub(crate) fn provider(&self) -> &'static str {
@@ -98,9 +148,13 @@ impl FixtureHost {
     pub(crate) fn launch_evidence(&self, run: &str) -> Result<serde_json::Value> {
         match &self.config {
             Config::Fake => Ok(json!({"provider":"fake","effect_boundary":"in_process_fake"})),
-            Config::Codex { cgroup, .. } => Ok(
+            Config::Codex {
+                cgroup,
+                host_network_probe,
+                ..
+            } => Ok(
                 json!({"provider":"codex","scope":cgroup.join(format!("wmcterm-run-{}", Uuid::parse_str(run)?)),
-                "parent_inode":fs::metadata(cgroup)?.ino(),"boot_id":boot_id()?,"effect_boundary":"isolated_loopback"}),
+                "parent_inode":fs::metadata(cgroup)?.ino(),"boot_id":boot_id()?,"effect_boundary":if *host_network_probe {"host_network_fixture"} else {"isolated_loopback"}}),
             ),
         }
     }
@@ -201,7 +255,16 @@ impl FixtureHost {
                 executable,
                 cgroup,
                 port,
-            } => Self::launch_codex(claim, plan, executable, cgroup, *port),
+                host_network_probe,
+                online_home,
+            } => Self::launch_codex(
+                claim,
+                plan,
+                executable,
+                cgroup,
+                *port,
+                (*host_network_probe, online_home.as_deref()),
+            ),
         }
     }
 
@@ -211,25 +274,65 @@ impl FixtureHost {
         executable: &Path,
         cgroup: &Path,
         port: u16,
+        (host_network_probe, online_home): (bool, Option<&Path>),
     ) -> Result<Endpoint> {
+        ensure!(
+            !host_network_probe
+                || (plan.approval == wmcterm_orchestration::provider::Approval::Deny
+                    && claim.definition.max_turns == 1),
+            "host-network probe requires one Turn and approval deny"
+        );
         let id = Uuid::parse_str(&claim.run)?;
         // Private synthetic provider state. It is outside the managed checkout.
-        let home = claim
+        let data = claim
             .path
             .parent()
             .and_then(Path::parent)
-            .context("missing data root")?
-            .join(format!("fixture-home-{id}"));
-        fs::DirBuilder::new().mode(0o700).create(&home)?;
+            .context("missing data root")?;
+        let home = if let Some(home) = online_home {
+            ensure!(
+                claim.definition.soft_token_budget == Some(20_000)
+                    && claim.definition.wall_seconds <= 180,
+                "online acceptance budget was not frozen"
+            );
+            home.to_owned()
+        } else {
+            let home = data.join(format!("fixture-home-{id}"));
+            fs::DirBuilder::new().mode(0o700).create(&home)?;
+            home
+        };
         let profile = if plan.sandbox == Sandbox::Workspace {
             "write"
         } else {
             "read"
         };
+        let model_settings = if online_home.is_some() {
+            r#"model_provider = "openai"
+model = "gpt-5.5"
+forced_login_method = "chatgpt"
+cli_auth_credentials_store = "file"
+web_search = "disabled"
+"#
+            .to_owned()
+        } else {
+            "model = \"fixture-model\"\nmodel_provider = \"local\"\n".to_owned()
+        };
+        let local_provider = if online_home.is_some() {
+            String::new()
+        } else {
+            format!(
+                r#"[model_providers.local]
+name = "Synthetic loopback"
+base_url = "http://127.0.0.1:{port}/v1"
+wire_api = "responses"
+requires_openai_auth = false
+request_max_retries = 0
+stream_max_retries = 0
+"#
+            )
+        };
         let config = format!(
-            r#"model = "fixture-model"
-model_provider = "local"
-default_permissions = "wmcterm-runtime"
+            r#"{model_settings}default_permissions = "wmcterm-runtime"
 check_for_update_on_startup = false
 [permissions.wmcterm-runtime.filesystem]
 ":root" = "read"
@@ -246,20 +349,19 @@ inherit = "none"
 code_mode = false
 default_mode_request_user_input = true
 request_permissions_tool = true
-[model_providers.local]
-name = "Synthetic loopback"
-base_url = "http://127.0.0.1:{port}/v1"
-wire_api = "responses"
-requires_openai_auth = false
-request_max_retries = 0
-stream_max_retries = 0
-"#
+multi_agent = false
+multi_agent_v2 = false
+apps = false
+plugins = false
+remote_models = false
+goals = false
+{local_provider}"#
         );
         fs::write(
             home.join("credential-probe"),
             "synthetic credential boundary fixture",
         )?;
-        let config_path = home.join("config.toml");
+        let config_path = data.join(format!("runner-config-{id}.toml"));
         fs::write(&config_path, config)?;
         fs::set_permissions(&config_path, fs::Permissions::from_mode(0o400))?;
         let pointer = claim.path.join(".git");
@@ -268,6 +370,23 @@ stream_max_retries = 0
             "expected linked worktree pointer"
         );
         let mut command = Command::new("/usr/bin/bwrap");
+        if online_home.is_some() {
+            let proxy = std::env::var("HTTPS_PROXY").context("verified host HTTPS route absent")?;
+            let authority = proxy
+                .strip_prefix("http://127.0.0.1:")
+                .context("expected local HTTP CONNECT proxy")?;
+            let port = authority.trim_end_matches('/').parse::<u16>()?;
+            ensure!(port != 0, "invalid local HTTPS proxy");
+            command
+                .args([
+                    "--ro-bind",
+                    "/etc/ssl/certs",
+                    "/etc/ssl/certs",
+                    "--setenv",
+                    "HTTPS_PROXY",
+                ])
+                .arg(format!("http://127.0.0.1:{port}"));
+        }
         command
             .env_clear()
             .args([
@@ -349,7 +468,7 @@ stream_max_retries = 0
         let child = process.child_mut();
         let stderr = child.stderr.take().context("Codex stderr missing")?;
         let reader = std::thread::spawn(move || bounded_stderr(stderr));
-        plan.allow_worktree_read_approval = true;
+        plan.allow_worktree_read_approval = !host_network_probe;
         let connection = CodexProvider.connect(
             ProviderIo {
                 reader: Box::new(child.stdout.take().context("Codex stdout missing")?),
@@ -365,7 +484,7 @@ stream_max_retries = 0
     }
 }
 
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 fn boot_id() -> Result<String> {
     Ok(Uuid::parse_str(fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim())?.to_string())

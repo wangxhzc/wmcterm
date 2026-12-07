@@ -54,6 +54,9 @@ pub fn run(dispatch: Dispatch) -> Result<()> {
         }
     }
     let db = store::open(&root.join("state.db"), &epoch)?;
+    if dispatch.single_run() {
+        db.execute_batch(ONLINE_TRIAL_LIMITS)?;
+    }
     let mut service = Service {
         db,
         epoch,
@@ -232,4 +235,40 @@ fn respond(stream: &mut UnixStream, id: String, result: Result<Value>) -> Result
         },
     )?;
     Ok(())
+}
+
+const ONLINE_TRIAL_LIMITS: &str = "CREATE TEMP TRIGGER one_trial_task BEFORE INSERT ON tasks
+            WHEN EXISTS(SELECT 1 FROM tasks) BEGIN SELECT RAISE(ABORT,'one online trial Task'); END;
+            CREATE TEMP TRIGGER one_trial_execution BEFORE INSERT ON executions
+            WHEN EXISTS(SELECT 1 FROM executions) BEGIN SELECT RAISE(ABORT,'one online trial Execution'); END;
+            CREATE TEMP TRIGGER one_trial_run BEFORE INSERT ON runs
+            WHEN EXISTS(SELECT 1 FROM runs) BEGIN SELECT RAISE(ABORT,'one online trial Run'); END;
+            CREATE TEMP TRIGGER one_trial_turn BEFORE INSERT ON turns
+            WHEN EXISTS(SELECT 1 FROM turns) BEGIN SELECT RAISE(ABORT,'one online trial Turn'); END;";
+
+#[cfg(test)]
+mod online_trial_tests {
+    use super::ONLINE_TRIAL_LIMITS;
+    use rusqlite::{Connection, ErrorCode};
+
+    #[test]
+    fn single_trial_cannot_insert_a_second_task_execution_run_or_turn() -> anyhow::Result<()> {
+        let db = Connection::open_in_memory()?;
+        let tables = ["tasks", "executions", "runs", "turns"];
+        for table in tables {
+            db.execute(&format!("CREATE TABLE {table}(id TEXT PRIMARY KEY)"), [])?;
+        }
+        db.execute_batch(ONLINE_TRIAL_LIMITS)?;
+        for table in tables {
+            let insert = format!("INSERT INTO {table} VALUES(?1)");
+            assert_eq!(db.execute(&insert, ["first"])?, 1);
+            assert_eq!(
+                db.execute(&insert, ["second"])
+                    .unwrap_err()
+                    .sqlite_error_code(),
+                Some(ErrorCode::ConstraintViolation)
+            );
+        }
+        Ok(())
+    }
 }

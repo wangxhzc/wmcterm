@@ -115,6 +115,8 @@ pub struct AgentDefinition {
     pub wall_seconds: u32,
     pub approval_seconds: u32,
     #[serde(default)]
+    pub soft_token_budget: Option<u64>,
+    #[serde(default)]
     pub resources: ResourceLimits,
     #[serde(default)]
     pub required: BTreeSet<Capability>,
@@ -146,6 +148,9 @@ impl AgentRevision {
         if definition.approval == Approval::Operator {
             requirements.insert(Capability::CommandApproval);
         }
+        if definition.soft_token_budget.is_some() {
+            requirements.insert(Capability::Usage);
+        }
         provider.probe(version)?.require(&requirements)?;
         if definition_id.is_nil()
             || revision == 0
@@ -157,6 +162,9 @@ impl AgentRevision {
             || !(1..=1800).contains(&definition.wall_seconds)
             || !(1..=300).contains(&definition.approval_seconds)
             || definition.approval_seconds > definition.wall_seconds
+            || definition
+                .soft_token_budget
+                .is_some_and(|budget| !(1..=1_000_000).contains(&budget))
             || !definition.resources.valid()
         {
             return Err(ProviderError::InvalidPolicy);
@@ -200,6 +208,7 @@ pub enum WireId {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Operation {
     Initialize,
+    AccountRead,
     ThreadStart,
     ThreadRead { thread: String },
     ThreadResume { thread: String },
@@ -413,6 +422,7 @@ mod tests {
             max_turns: 2,
             wall_seconds: 60,
             approval_seconds: 30,
+            soft_token_budget: None,
             resources: ResourceLimits::default(),
             required: BTreeSet::new(),
         };

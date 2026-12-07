@@ -91,7 +91,7 @@ fn claim(
     let run = Uuid::new_v4().to_string();
     tx.execute("INSERT INTO runs (id,node_id,worktree_id,attempt_no,generation,daemon_epoch,state,effective_json,created_ms,deadline_ms)
         VALUES (?1,?2,?3,?4,?4,?5,'claimed',?8,?6,?7)",
-        params![run,node,worktree,generation,epoch,time,time+i64::from(definition.wall_seconds)*1000,json!({"provider":provider,"resources":definition.resources}).to_string()])?;
+        params![run,node,worktree,generation,epoch,time,time+i64::from(definition.wall_seconds)*1000,json!({"provider":provider,"resources":definition.resources,"soft_token_budget":definition.soft_token_budget}).to_string()])?;
     tx.execute(
         "INSERT INTO worktree_claims (worktree_id,claim_id,run_id,owner_kind,epoch,acquired_ms)
         VALUES (?1,?2,?3,'run',?4,?5)",
@@ -217,6 +217,14 @@ impl Dispatch {
         }
     }
 
+    pub(super) fn single_run(&self) -> bool {
+        match self {
+            Self::Disabled => false,
+            #[cfg(feature = "runtime-fixture")]
+            Self::Fixture(host) => host.single_run(),
+        }
+    }
+
     pub fn fixture_provider(&self) -> Option<&'static str> {
         match self {
             Self::Disabled => None,
@@ -245,6 +253,17 @@ impl Scheduler {
                     let mut service = service.lock().unwrap();
                     if service.stop {
                         break;
+                    }
+                    if dispatch.single_run() {
+                        let used =
+                            service
+                                .db
+                                .query_row("SELECT EXISTS(SELECT 1 FROM runs)", [], |row| {
+                                    row.get::<_, bool>(0)
+                                });
+                        if !matches!(used, Ok(false)) {
+                            break;
+                        }
                     }
                     let epoch = service.epoch.clone();
                     claim(

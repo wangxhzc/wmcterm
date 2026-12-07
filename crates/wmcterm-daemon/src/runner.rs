@@ -20,6 +20,7 @@ pub(super) enum Outcome {
     Completed,
     Failed(&'static str),
     Interrupted,
+    TokenBudgetReached,
     Cancelled,
     Uncertain(&'static str),
 }
@@ -29,7 +30,7 @@ impl Outcome {
         match self {
             Self::Completed => ("completed", "succeeded"),
             Self::Failed(_) => ("failed", "failed"),
-            Self::Interrupted => ("interrupted", "failed"),
+            Self::Interrupted | Self::TokenBudgetReached => ("interrupted", "failed"),
             Self::Cancelled => ("cancelled", "cancelled"),
             Self::Uncertain(_) => ("uncertain", "blocked"),
         }
@@ -38,6 +39,7 @@ impl Outcome {
     pub fn reason(self) -> Option<&'static str> {
         match self {
             Self::Failed(reason) | Self::Uncertain(reason) => Some(reason),
+            Self::TokenBudgetReached => Some("soft_token_budget_reached"),
             _ => None,
         }
     }
@@ -169,7 +171,7 @@ impl Supervisor<'_> {
                 params![evidence.to_string(),now(),launch])?;
             Ok(())
         })?;
-        let outcome = self.drive(&session, &mut *endpoint.connection);
+        let outcome = self.drive(&session, &mut *endpoint.connection, dispatch.single_run());
         let exit = endpoint.stop();
         if let Ok(exit) = &exit {
             self.transaction(|tx| {
@@ -205,13 +207,6 @@ impl Supervisor<'_> {
                     result,
                 }) if received == id => {
                     return result.map(Some).map_err(|error| {
-                        #[cfg(feature = "runtime-fixture")]
-                        eprintln!(
-                            "fixture startup provider error: {:?}",
-                            error["message"]
-                                .as_str()
-                                .map(|s| &s[..prefix_boundary(s, 1024)])
-                        );
                         anyhow::anyhow!(
                             "provider rejected startup request (code {:?})",
                             error["code"].as_i64()
@@ -225,7 +220,12 @@ impl Supervisor<'_> {
         bail!("provider startup timed out")
     }
 
-    fn drive(&mut self, session: &str, connection: &mut dyn ProviderConnection) -> Result<Outcome> {
+    fn drive(
+        &mut self,
+        session: &str,
+        connection: &mut dyn ProviderConnection,
+        require_chatgpt: bool,
+    ) -> Result<Outcome> {
         let deadline = self.claim.deadline;
         let startup = deadline.min(Instant::now() + Duration::from_secs(15));
         if self
@@ -233,6 +233,15 @@ impl Supervisor<'_> {
             .is_none()
         {
             return Ok(Outcome::Cancelled);
+        }
+        if require_chatgpt {
+            let Some(status) = self.reply(connection, Operation::AccountRead, startup)? else {
+                return Ok(Outcome::Cancelled);
+            };
+            ensure!(
+                status["chatgpt_authenticated"] == true,
+                "dedicated ChatGPT login not verified"
+            );
         }
         let Some(thread) = self.reply(connection, Operation::ThreadStart, startup)? else {
             return Ok(Outcome::Cancelled);
@@ -353,6 +362,7 @@ impl Supervisor<'_> {
         let mut cancel_deadline = None;
         let mut interrupt_intent = None;
         let mut task_cancel = false;
+        let mut budget_reached = false;
         let mut remaining_output = 64 * 1024;
         let mut tool_items = std::collections::HashSet::new();
         loop {
@@ -361,7 +371,11 @@ impl Supervisor<'_> {
                 return Ok(Outcome::Uncertain("run_deadline_elapsed"));
             }
             if cancel_deadline.is_some_and(|end| time >= end) {
-                return Ok(Outcome::Uncertain("turn_stop_unconfirmed"));
+                return Ok(Outcome::Uncertain(if budget_reached {
+                    "soft_token_budget_stop_unconfirmed"
+                } else {
+                    "turn_stop_unconfirmed"
+                }));
             }
             if cancel_deadline.is_none() {
                 task_cancel = self.cancelled()?;
@@ -380,11 +394,13 @@ impl Supervisor<'_> {
                     }
                 }
             }
-            let sends = self.transaction(|tx| {
-                crate::requests::pending_send(tx, session, &turn, &self.claim.epoch)
-            })?;
-            for (wire, decision) in sends {
-                connection.reply(&wire, decision)?;
+            if cancel_deadline.is_none() {
+                let sends = self.transaction(|tx| {
+                    crate::requests::pending_send(tx, session, &turn, &self.claim.epoch)
+                })?;
+                for (wire, decision) in sends {
+                    connection.reply(&wire, decision)?;
+                }
             }
             match connection.receive(Duration::from_millis(100))? {
                 Some(Event::Reply {
@@ -430,7 +446,11 @@ impl Supervisor<'_> {
                         }
                         Ok(())
                     })?;
-                    return Ok(outcome);
+                    return Ok(if budget_reached {
+                        Outcome::TokenBudgetReached
+                    } else {
+                        outcome
+                    });
                 }
                 Some(Event::Output {
                     thread: from,
@@ -510,6 +530,30 @@ impl Supervisor<'_> {
                     usage,
                 }) if from == thread && upstream.as_deref() == Some(provider_turn.as_str()) => {
                     self.transaction(|tx| usage_update(tx, &turn, &usage))?;
+                    if let Some(budget) = self.claim.definition.soft_token_budget
+                        && let Some(reported) = usage["total"]["totalTokens"].as_u64()
+                        && reported >= budget
+                        && cancel_deadline.is_none()
+                    {
+                        self.transaction(|tx| {
+                            store::event(
+                                tx,
+                                "run.token_budget_reached",
+                                "run",
+                                &self.claim.run,
+                                0,
+                                &self.claim.project,
+                                &json!({"soft_token_budget":budget,"reported_tokens":reported}),
+                            )?;
+                            Ok(())
+                        })?;
+                        budget_reached = true;
+                        connection.send(Operation::TurnInterrupt {
+                            thread: thread.into(),
+                            turn: provider_turn,
+                        })?;
+                        cancel_deadline = Some(time + Duration::from_secs(3));
+                    }
                 }
                 _ => {}
             }
@@ -779,7 +823,7 @@ pub(super) fn query(db: &Connection, method: &str, p: &Value) -> Result<Value> {
 }
 
 const RUN_QUERY: &str = "SELECT json_object('id',id,'node_id',node_id,'worktree_id',worktree_id,'state',state,
-    'reason_code',reason_code,'generation',generation,'revision',revision,'created_ms',created_ms,'finished_ms',finished_ms,'deadline_ms',deadline_ms,
+    'reason_code',reason_code,'generation',generation,'revision',revision,'created_ms',created_ms,'finished_ms',finished_ms,'deadline_ms',deadline_ms,'soft_token_budget',json_extract(effective_json,'$.soft_token_budget'),
     'session_id',(SELECT id FROM sessions WHERE run_id=runs.id AND parent_id IS NULL),
     'resources',json((SELECT json_object('cpu_usec',cpu_usec,'cgroup_memory_peak',json_extract(runs.process_json,'$.exit.resources.cgroup_memory_peak'),
         'pids_peak',peak_processes,'wall_ms',wall_ms,'quality',quality) FROM run_usage WHERE run_id=runs.id))) FROM runs";

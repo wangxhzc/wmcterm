@@ -143,3 +143,7 @@ Agent Definition 可指定 `resources = {cpu_millicores, memory_mib, pids}` 对�
 `run.get/list` 返回 `deadline_ms`。Runner 从认领时开始计算单调时限，启动、握手和多轮执行使用同一时限。Turn 已经发出时到期会停止进程并保留 uncertain 证据和写租约。该时限管理本地进程，与云端请求及 Token 预算分开。
 
 `session.get.thread_total_tokens` 与 `turn.get/list.thread_total_tokens` 返回 Codex 线程累计值。Turn 的 `usage` 返回相邻持久通知的差量，重复或倒退通知不增加用量。缺少前一轮数据时仍显示已报告的线程累计值，该轮差量为未知。统计发生在模型响应后。
+
+Agent Definition 的可选 `soft_token_budget` 为 1–1,000,000 Token，需要 Provider 报告用量。旧定义默认不配置。Run 冻结该值，收到线程累计用量达到阈值的通知后，记录 `run.token_budget_reached` 并请求中断。已确知的 Turn 终态记录 `soft_token_budget_reached`，中断无确认时保留 uncertain 与写租约。该机制由响应后的统计驱动，可能超额。累计 Token 的硬限制及模型请求数上限属于 Provider 能力，可缺省。
+
+独立在线验收程序以专用临时 SQLite 安装单 Task、Execution、Run、Turn 的插入约束，并独占消费一次性尝试标记。正式 daemon 入口保持关闭。当前 ChatGPT 内置 Provider 使用其官方账户额度及内部有限传输重试，wmcterm 对该验收保持零 Task、Run、Turn 自动重试。

@@ -317,11 +317,49 @@ print("WMCTERM_PROBE="+json.dumps(report))
         daemon.wait(timeout=5)
 
 
+def stock_retry_preflight(root):
+    """Check the stock provider's config without an account or network egress."""
+    devices = Path("/proc/net/dev").read_text().splitlines()[2:]
+    assert all(line.split(":", 1)[0].strip() == "lo" for line in devices), "requires loopback-only namespace"
+    home, work = root / "home", root / "work"
+    home.mkdir(mode=0o700)
+    work.mkdir(mode=0o700)
+    (home / "config.toml").write_text("""
+model_provider = "openai"
+check_for_update_on_startup = false
+[model_providers.openai]
+name = "OpenAI"
+request_max_retries = 0
+stream_max_retries = 0
+""")
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "CODEX_HOME": str(home),
+           "OTEL_SDK_DISABLED": "true", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+    active = Stdio(env, work)
+    try:
+        active.start(True)
+        try:
+            active.call("thread/start", {"cwd": str(work), "approvalPolicy": "never", "sandbox": "read-only"})
+        except RuntimeError as error:
+            assert "reserved built-in provider IDs" in str(error), str(error)
+        else:
+            raise AssertionError("stock retry overrides were accepted; re-evaluate the admission gate")
+        print("ONLINE_RETRY_PREFLIGHT_BLOCKED " + json.dumps({"zero_retry_override_rejected": True,
+              "online_turns": 0, "forwarded": 0}), flush=True)
+    finally:
+        active.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--daemon", default="target/debug/wmctermd", type=lambda p: str(Path(p).resolve()))
     parser.add_argument("--measure-legacy", action="store_true")
+    parser.add_argument("--check-stock-retries", action="store_true")
     opts = parser.parse_args()
+    if opts.check_stock_retries:
+        with tempfile.TemporaryDirectory(prefix="wmcterm-codex-retry-") as directory:
+            stock_retry_preflight(Path(directory))
+        raise SystemExit(2)
+
     with tempfile.TemporaryDirectory(prefix="wmcterm-codex-host-") as directory, \
             ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         server.waiting, server.release = threading.Event(), threading.Event()

@@ -148,8 +148,9 @@ def exercise(args, root, scope, server):
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home),
            "WMCTERMD_DATA_DIR": str(data), "GIT_CONFIG_GLOBAL": "/dev/null",
            "GIT_CONFIG_NOSYSTEM": "1", "RUST_LOG": "warn"}
+    provider_mode = "codex-host-network-probe" if args.host_network_preflight else "codex"
     daemon = [args.fixture, "fake"] if not server else [
-        args.fixture, "codex", args.codex, str(scope), str(server.server_port)]
+        args.fixture, provider_mode, args.codex, str(scope), str(server.server_port)]
 
     def git(*params):
         subprocess.run(["git", "-C", repo, *params], env=env, check=True, stdout=subprocess.DEVNULL)
@@ -288,6 +289,11 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 print("PASS: real Codex tool, file and model/tool network separation, process exit and lease release")
             else:
                 print("PASS: Fake Provider through actual daemon, scheduler, Session/Turn and release")
+            if args.host_network_preflight:
+                cli("service", "stop")
+                assert proc.wait(timeout=6) == 0
+                print("PASS: App Server reaches the synthetic host listener while its tools stay isolated")
+                return
             if server:
                 profile_data = json.loads(profile.read_text())
                 profile_data["definition"]["approval"] = "operator"
@@ -537,6 +543,26 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                     proof = json.loads(raw)
                     assert proof["exit"]["scope_empty"] and not Path(proof["scope"]).exists()
                 print("PASS: real stalled Codex honors the Run deadline and clears the cgroup")
+                budget_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
+                budget_profile = root / "soft-budget-profile.json"
+                budget_def = json.loads(profile.read_text())
+                budget_def["key"] = "soft-budget"
+                budget_def["definition"].update(max_turns=2, soft_token_budget=4)
+                budget_profile.write_text(json.dumps(budget_def))
+                budget_agent = cli("agent-definition", "publish", project["id"], 0, budget_profile)
+                limited = cli("task", "create", project["id"], budget_tree, "Soft budget", "report fixture usage budget")
+                budget_execution = cli("task", "enqueue", limited["id"], limited["revision"], budget_agent["id"])
+                wait_for(lambda: cli("task", "get", limited["id"])["state"] == "failed")
+                capped = cli("run", "list", budget_execution["node_id"])["items"][0]
+                assert capped["state"] == "interrupted" and capped["reason_code"] == "soft_token_budget_reached", capped
+                assert capped["soft_token_budget"] == 4
+                turns = cli("turn", "list", capped["session_id"])["items"]
+                assert len(turns) == 1 and turns[0]["thread_total_tokens"] == 5, turns
+                with sqlite3.connect(data / "state.db") as db:
+                    event = db.execute("SELECT event_json FROM events WHERE kind='run.token_budget_reached' AND object_id=?",
+                                       (capped["id"],)).fetchone()
+                    assert json.loads(event[0]) == {"reported_tokens": 5, "soft_token_budget": 4}, event
+                print("PASS: Codex soft Token budget records overshoot and prevents the next Turn")
                 failed_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
                 failed, queued = active_model_task(failed_tree, "App Server exit")
                 with sqlite3.connect(data / "state.db") as db:
@@ -680,10 +706,12 @@ def main():
     parser.add_argument("--codex")
     parser.add_argument("--unit")
     parser.add_argument("--gui", action="store_true")
-    parser.add_argument("--budget-preflight", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--budget-preflight", action="store_true")
+    mode.add_argument("--host-network-preflight", action="store_true")
     args = parser.parse_args()
-    if args.budget_preflight and (not args.codex or not args.unit or args.gui):
-        parser.error("--budget-preflight requires --codex and --unit, without --gui")
+    if (args.budget_preflight or args.host_network_preflight) and (not args.codex or not args.unit or args.gui):
+        parser.error("preflight requires --codex and --unit, without --gui")
     args.cli = str(Path(args.cli).resolve(strict=True))
     args.fixture = str(Path(args.fixture).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="wmcterm-runtime-", dir="/tmp") as temp:

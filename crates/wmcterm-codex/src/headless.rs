@@ -190,6 +190,9 @@ impl StdioConnection {
                 }
                 Ok(("initialize", params))
             }
+            Operation::AccountRead if self.phase == Phase::Ready => {
+                Ok(("account/read", json!({"refreshToken":false})))
+            }
             Operation::ThreadStart | Operation::ThreadResume { .. }
                 if self.phase == Phase::Ready =>
             {
@@ -348,6 +351,13 @@ impl StdioConnection {
                 }
                 self.write(json!({"method":"initialized"}))?;
                 self.phase = Phase::Ready;
+            }
+            Operation::AccountRead => {
+                return Ok(Event::Reply {
+                    id,
+                    result: Ok(json!({"chatgpt_authenticated":
+                    result.pointer("/account/type").and_then(Value::as_str)==Some("chatgpt")})),
+                });
             }
             Operation::ThreadStart | Operation::ThreadResume { .. } => {
                 self.thread = Some(self.verify_thread(&frame, &op)?);

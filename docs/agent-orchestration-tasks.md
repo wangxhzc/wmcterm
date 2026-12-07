@@ -260,3 +260,20 @@ P1 收口已提交为 `f641edeb0dc608648c3c95843dd5a51de466c9db`（本地），�
 P2-06、P2-10 继续补齐本地截止时间与 Token 观测。认领后的启动、握手及 Turn 共享单调时限，满额后清理进程，已发送且终态未知则保留写租约。Turn 按实际线程累计计数计算差量，缺失基线显式为未知，GUI 同时显示 Session 总量。相关文件为 `wmcterm-daemon/src/{runner,scheduler}.rs`、`wmcterm-app/src/orchestration_browser.rs` 与既有验收脚本。
 
 最终预算预检单元 `wmcterm-verify-user-runtime-1796607518.service` 返回预期阻断码 2。真实离线端到端单元 `wmcterm-verify-user-runtime-1796607453.service` 通过。使用挂起模型 fixture 验证 5 秒 Run 截止、cgroup 清空和 uncertain 隔离。真实 Codex 转发的合成用量验证两个 Turn 各 5 Token、Session 累计 10 Token，另以单测覆盖重复、倒退、缺失基线。CPU 临时委托已恢复。最终完成 Cargo fmt、workspace Clippy、fixture Clippy、workspace 测试（484 通过、0 失败、3 个宿主专用用例默认忽略）、两个 Release 构建及 Fake、P1、Runtime、UI、Window State 回归。线上 Token 控制与用户服务持久委托仍待验收，生产派发关闭。
+
+### P2 软预算及单次在线审批
+
+基线 `89dfb66`。已经确认模型在途请求可能超出软预算、本地进程退出与服务端停耗并非同步，且单 Turn 内 Codex 自身有限传输重试可保留。实现位置为 `wmcterm-orchestration/src/provider.rs`、daemon 的 Scheduler、Runner、服务入口和独立验收 launcher，以及 `scripts/orchestration-online-trial.py`。后者连接受管临时 Git 项目和专用账户目录，生产二进制仍关闭后台派发。
+
+已实测软预算 4 Token 收到真实 App Server 的 5 Token 统计后记录超额并阻止后续 Turn。普通用户本机验收验证外层宿主网络配置与内层工具隔离，官方 HTTPS 的未认证 HEAD 经既有环回路径返回 200。固定 Codex 的内置零重试配置探针预期阻断，当前授权允许 Provider 传输重试。未使用实时 Token 统计、输出上限或上下文窗口代替累计硬上限。
+
+| 验收项 | 命令或验收入口 | 实际结果 |
+| --- | --- | --- |
+| 格式、静态检查 | `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p wmcterm-daemon --all-targets --features test-fixtures -- -D warnings` | 通过 |
+| 工作区测试 | `cargo test --workspace` | 485 通过、0 失败、3 个宿主专用用例默认忽略。SQL 单测验证第二个 Task、Execution、Run 或 Turn 的插入均被拒绝 |
+| 发布构建 | `cargo build --release --bin wmcterm`、`cargo build --release -p wmcterm-daemon --bin wmctermd` | 通过 |
+| P1、Fake 与现有终端 | P1、Fake GUI、`scripts/ui-smoke.sh`、`scripts/runtime-control-smoke.sh`、`scripts/window-state-smoke.sh` | 通过。覆盖既有 IPC、Git 恢复、真实 daemon 调度及 GUI 重连 |
+| 真实 Codex 本机验收 | `scripts/orchestration-runtime-smoke.py`，普通用户临时委托单元 | 软预算和本机 SSE 闭环通过。合成宿主网络路径验证通过 |
+| 真实在线账号和模型 | 专用 `CODEX_HOME` 下的官方 `codex login`，在线 launcher 前置等待 | OAuth 等待超时，专用凭据文件和一次性执行标记均未生成。在线 Task、Turn 和模型请求均为 0 |
+
+P2 在线端到端验收和生产准入待完成。持久 CPU 委托需在用户管理器下一次启动后复验。当次临时委托已回收，生产派发保持关闭。
