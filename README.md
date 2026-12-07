@@ -857,3 +857,38 @@ also accepts `--terminal-cli` and `--report` for a terminal-only comparison on
 the same virtual display.
 The Run panel follows the latest 25 transcript entries and provides a separate
 history view. See the [P3 acceptance record](docs/agent-orchestration-tasks.md#p3-diff-与代码审查).
+
+### Linux workflow revisions and recurring schedules
+
+Publish an Agent TOML and the built-in serial implementation and operator
+gate template. The template pins the project's `implementer@1` revision.
+
+```toml
+schema = 1
+key = "implementer"
+name = "Implementer"
+provider = "codex"
+role = "implementer"
+instructions = "Implement the task in the assigned managed worktree."
+
+[permissions]
+sandbox = "workspace"
+```
+
+```bash
+wmcterm agent-definition publish-toml PROJECT_UUID 0 implementer.toml
+wmcterm workflow publish-template PROJECT_UUID 0 agent_gate
+printf '%s\n' '{"spec":"Implement the change"}' > inputs.json
+wmcterm workflow enqueue TASK_UUID TASK_REVISION WORKFLOW_REVISION_UUID inputs.json
+wmcterm execution get EXECUTION_UUID
+wmcterm gate resolve GATE_NODE_UUID EXECUTION_UUID GATE_REVISION approve
+wmcterm schedule create PROJECT_UUID WORKFLOW_REVISION_UUID 600000 FIRST_DUE_UTC_MS inputs.json
+wmcterm schedule resume SCHEDULE_UUID SCHEDULE_REVISION
+wmcterm schedule get SCHEDULE_UUID
+```
+
+An active Workflow uses the task's managed Worktree and accepts pause and
+resume through the dependency view or CLI. Review-approval graphs, snapshot
+executors and branch integration still require their dedicated executors.
+The production background switch remains off by default. See the
+[P4 acceptance matrix](docs/agent-orchestration-tasks.md#p4-实施与验收矩阵).

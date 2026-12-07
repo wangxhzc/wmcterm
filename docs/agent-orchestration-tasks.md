@@ -236,6 +236,23 @@ P2 `7148912` 在隔离源目录构建，只加帧时间与 AdapterInfo 输出，
 
 P4-01 目录与编译器已进入 Release 集成。复用迁移 `0002` 的版本表，保存 TOML、源摘要、编译器版本及确定性 DAG；精确 Agent Revision ID 和有效资源策略随 IR 存储。`cargo test --offline -p wmcterm-orchestration`、两个 crate 的 Clippy、两个 Release 构建及 `scripts/orchestration-workflow-smoke.py --daemon target/release/wmctermd --cli target/release/wmcterm` 通过。目录测试在宿主 Unix socket 上验证发布冲突、撤销和重启后的历史读取。Execution 冻结和派发在 P4-02 接合，角色模板及受信检查配方待执行器集成。
 
+### P4 实施与验收矩阵
+
+Linux 首批实现基于 `a23d6fd`，目录与编译器提交 `b660c8e`，串行 Runtime、原生依赖视图和周期计划源码提交 `9738ab2`。实际执行范围为串行主 Worktree Agent、普通人工门和 UTC 计划。P4 当前仍处于实施阶段。
+
+| 任务 | 实测通过 | 未完成 |
+| --- | --- | --- |
+| P4-01 | TOML 严格校验、确定性拓扑、精确 Agent Revision、受信能力与资源校验、发布、撤销、重启后读取，入队冻结输入、基准和节点配置 | 完整角色模板、受信检查配方目录和所有产物执行器的组合验证 |
+| P4-02 | 既有 Scheduler/Fake Runner 串行 DAG、依赖、条件跳过、受控标量结果传递、全局及执行暂停、取消、拒绝后新批次、重启不重复运行 | 独立 Worktree 的并行认领、文件与快照产物、选择性重跑、自动退避与全图预算 |
+| P4-03 | Release GUI 中选择工作流、填写输入、入队、打开原生依赖视图和批准人工操作门；节点复用 Run/Transcript | 完整 Planner → Implementer → Tester → Reviewer → Human Gate，测试和审查绑定同一冻结候选，GUI 定义管理 |
+| P4-04 | 编译器校验汇合输入类型为显式 Git commit 产物 | 独立分支派发、生产 Git integration worker、冲突诊断与处理、汇合后的重新冻结和验收 |
+| P4-05 | UTC interval、创建/更新/暂停/恢复/禁用、全局及项目暂停、错过周期合并、重启防重、活动批次防重叠、缺少 Worktree 时原子回滚。时钟前后跳采用可控时钟用例 | 完整角色工作流与周期计划的组合压力和故障注入 |
+| P4-06 | 真实 Release daemon 和 Codex 0.174.0 本机 SSE 跑通两个串行 Run，工具写入和普通人工门；实际 daemon SIGKILL 后旧 Run 进入 uncertain，写租约保留，下游及重试被拒 | 完整多角色 GUI 闭环、汇合故障、工件故障、定时事务故障和 100 条未终结操作恢复专项；新增 DAG 与多 Agent 输出的物理 GPU 压测 |
+
+验证使用两个 Release 构建和私有临时 Git 仓库。真实 Workflow 验收单元使用普通用户、cgroup 委托及私有网络，本机运行 `orchestration-workflow-smoke.py --unit UNIT --daemon target/release/wmctermd --cli target/release/wmcterm --codex /usr/local/node/bin/codex`。故障注入单元 `wmcterm-verify-p4-crash-1796642005.service` 退出 0。Fake 与原生 GUI 使用 `xvfb-run -a -s '-screen 0 1280x800x24' python3 -B scripts/orchestration-workflow-smoke.py --daemon target/release/wmctermd --cli target/release/wmcterm --fixture target/debug/examples/wmctermd-runtime-fixture --screenshots SCREENSHOTS`。[依赖截图](screenshots/p4/dag.png) · [操作门截图](screenshots/p4/gate.png)
+
+`cargo fmt --all -- --check`、workspace Clippy、fixture Clippy、两个 Release 构建及 Workspace 测试通过（498 通过、0 失败、4 项默认忽略）。最新迁移后的 P1、P3 与真实 P2 本机 SSE、Release GUI 联合回归通过。UI、Runtime Control、Window State 和隔离的 Agent 集成更新回归通过。既有物理 GPU 数据与 P3 结项沿用。无在线模型请求，生产后台派发保持默认关闭。
+
 ## P5 运维、发布与平台扩展
 
 | ID | 任务和交付件 | 依赖 | 验收标准 |

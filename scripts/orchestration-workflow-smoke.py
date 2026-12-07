@@ -36,12 +36,12 @@ def wait_for(check, seconds=10):
     raise AssertionError("fixture did not reach expected state")
 
 
-def approve_in_gui(options, env, root, task_title):
+def workflow_in_gui(options, env, root, task_title, enqueue_payload=None):
     gui_env = {**env, "DISPLAY": os.environ["DISPLAY"], "XAUTHORITY": os.environ["XAUTHORITY"],
                "WGPU_BACKEND": "gl", "WMCTERM_UI_LANGUAGE": "en", "WMCTERM_FRAME_METRICS": "1"}
     for name in ("XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
         path = root / name
-        path.mkdir(mode=0o700)
+        path.mkdir(mode=0o700, exist_ok=True)
         gui_env[name] = str(path)
 
     def key(*arguments):
@@ -61,25 +61,31 @@ def approve_in_gui(options, env, root, task_title):
             time.sleep(.8)
             key("key", "ctrl+shift+p")
             time.sleep(.3)
-            for entry, title in [("orchestration.tasks", "Project tasks"), ("repo", "Tasks"),
-                                 (task_title, "Task and execution"), ("Workflow dependencies", "Workflow dependencies"),
-                                 ("approve", "Workflow node")]:
+            path = [("orchestration.tasks","Project tasks"),("repo","Tasks"),(task_title,"Task and execution")]
+            if enqueue_payload is None:
+                path += [("Workflow dependencies","Workflow dependencies"),("approve","Workflow node")]
+            else:
+                path += [("Select Workflow revision","Workflow revisions"),("serial_fixture",None)]
+            for entry, title in path:
                 key("type", "--clearmodifiers", entry)
                 key("key", "Return")
-                try:
-                    wait_for(lambda: f"wmcterm_view {title}" in (root / "frames.log").read_text())
-                except AssertionError as error:
-                    raise AssertionError(f"expected {title} after {entry!r}: "
-                                         + (root / "frames.log").read_text()[-4000:]) from error
+                if title is not None:
+                    try:
+                        wait_for(lambda: f"wmcterm_view {title}" in (root / "frames.log").read_text())
+                    except AssertionError as error:
+                        raise AssertionError(f"expected {title} after {entry!r}: "
+                                             + (root / "frames.log").read_text()[-4000:]) from error
                 time.sleep(.3)
                 if title in ("Workflow dependencies", "Workflow node"):
                     options.screenshots.mkdir(parents=True, exist_ok=True)
                     screenshot = options.screenshots / ("dag.png" if title == "Workflow dependencies" else "gate.png")
                     subprocess.run(["import", "-window", "root", screenshot], env=gui_env, check=True)
                     assert screenshot.stat().st_size > 1000
-            key("type", "--clearmodifiers", "Approve gate")
+            choice, title = ("Approve gate","Workflow node") if enqueue_payload is None else (
+                enqueue_payload,"Task and execution")
+            key("type", "--clearmodifiers", choice)
             key("key", "Return")
-            wait_for(lambda: (root / "frames.log").read_text().count("wmcterm_view Workflow node") >= 2)
+            wait_for(lambda: (root / "frames.log").read_text().count(f"wmcterm_view {title}") >= 2)
         finally:
             app.terminate()
             app.wait(timeout=5)
@@ -199,7 +205,12 @@ prior = { ref = "nodes.implement.outputs.status" }
                 return next(item for item in state(execution)["nodes"] if item["key"] == key)
 
             paused = run("scheduler", "pause", run("scheduler", "status")["revision"])
-            _, execution = enqueue("serial")
+            if options.screenshots:
+                task = run("task","create",project,tree,"serial","legacy spec")
+                workflow_in_gui(options, env, root, "serial", payload.read_text())
+                execution = run("task","get",task["id"])["execution_id"]
+            else:
+                _, execution = enqueue("serial")
             assert len(state(execution)["edges"]) == 2
             assert node(execution, "implement")["state"] == "pending"
             run("scheduler", "resume", paused["revision"])
@@ -219,9 +230,9 @@ prior = { ref = "nodes.implement.outputs.status" }
             assert run("run", "list", first_node["id"])["items"] == first_run
             run("gate", "resolve", gate["id"], project, gate["revision"], "approve", error="gate binding")
             if options.screenshots:
-                approve_in_gui(options, env, root, "serial")
+                workflow_in_gui(options, env, root, "serial")
                 assert run("gate", "get", gate["id"])["state"] == "succeeded"
-                print("PASS: Release native Workflow dependency view and gate decision")
+                print("PASS: Release native Workflow selection, enqueue, dependency view and gate decision")
             else:
                 run("gate", "resolve", gate["id"], execution, gate["revision"], "approve")
             run("gate", "resolve", gate["id"], execution, gate["revision"], "approve", error="revision_conflict")

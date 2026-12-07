@@ -111,3 +111,5 @@ P2 收口已固定本地基线 `fba22f74f0e59e0bf633ab92a047c702a082d2a4`。当�
 正式账户命令、受门禁的生产 Launcher、Release GUI 联合验收和 Transcript 容量及期限管理已就位。当前需在同一 Launcher 下验证专用账户及正式模型 HTTPS 路由，再复核生产准入。既有 24,670 Token 在线证据保留。[统一验收矩阵](agent-orchestration-tasks.md#正式账户发布启动与-transcript-生命周期)
 
 Linux 单用户 P2 已完成。正式 Launcher 的专用 ChatGPT 账户单次在线验收通过，`gpt-6.2-sol` 实报 24,675 Token、预算 50,000。发布版普通用户服务已验证默认关闭与显式启用。旧 online Turn 的未知副作用保留写租约，存储故障与未核实的旧进程阻止新派发。本阶段停在 P2。[最终验收](agent-orchestration-tasks.md#p2-正式生产准入)
+
+P4 已验收工作流目录、主 Worktree 串行 DAG、原生依赖视图和普通人工操作门；UTC 计划复用同一入队路径。冻结候选的完整角色流水线、并行分支汇合、容量与故障专项继续按 [P4 任务矩阵](agent-orchestration-tasks.md#p4-实施与验收矩阵) 跟踪。

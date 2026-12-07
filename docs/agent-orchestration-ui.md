@@ -86,3 +86,7 @@ Run 面板自动跟随最新 25 条 Transcript；进入历史浏览时固定分�
 终端和面板分别更新字形顶点，独立的 atlas 保护仍在显示的字形。尺寸或缩放变化后重建准备状态。Diff 滚动和选中态切换复用已经成形的可见行，保留最多 64 个旧布局，每项限 32 段、4 KiB 源文本。关闭覆盖层时释放历史布局。无过滤条件时，Diff 的帧构建仅读取可见行；RPC 和 Git 仍在既有 worker 中完成。PTY 输出处理、重绘触发条件、呈现模式和可见内容保持原有契约。
 
 使用 `--gpu-report` 在后台 Mutter/Xwayland 上运行物理 Vulkan 测试。正式验收在同一窗口中对持续 PTY 输出和叠加 Diff 分别预热 5 秒，采样各 5 秒，保留全部正常重绘，并在两个窗口期验证 PTY 输入回执与输出进度。并行 p95 上限为当轮暖机终端 p95 × 1.20，持续终端 p95 同时对照固定 P2 基线。冷窗口峰值和暖机 p99 分别记录。独立的 `WMCTERM_FRAME_PROFILE=1` 记录各阶段 CPU 耗时，DRM 计数提供场景级 GPU 引擎占用。GPU 实际执行及屏幕呈现延迟需要单独测量。报告生成后以退出状态和 `acceptance.status` 判断验收。实测见 [P3-05 修订标准复验](agent-orchestration-tasks.md#p3-05-修订标准复验与结项)。
+
+### P4 原生依赖视图
+
+Task 面板可选择已发布工作流和输入 JSON。工作流依赖列表显示节点状态和前序，按最多 64 个节点布局。节点明细复用 Run/Transcript，人工 Gate 将决定提交给 daemon，暂停和恢复以 Execution revision 校验。Release Xvfb 已验证选择修订、填写参数、入队、打开依赖视图及人工批准。[依赖视图](screenshots/p4/dag.png) · [人工 Gate](screenshots/p4/gate.png)

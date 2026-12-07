@@ -245,3 +245,7 @@ P1 建立服务、项目、worktree、意图和事件。P2 建立 Agent/Workflow
 Task、Execution、Node 和具体 Worktree 的后续绑定及 uncertain 准入以[领域模型](agent-orchestration-domain.md#worktree-绑定与重跑准入)为准。P1 交付项目级暂停和 Git 操作意图；全局调度开关、Task 派发和 transcript 存储按 P2 的独立安全准入启用。P1 进程不接收后台 Agent 执行请求。
 
 P1 实现将 SQLite 控制和 Git 意图处理串行化，采用有界的本机连接线程。Git 变更在操作意图提交后执行。用于预检的 Git 探测有超时和输出上限，当前部分探测运行在串行命令的事务内。Tokio、运行器进程范围以及后台执行控制留在后续阶段。锁由 Linux daemon 打开并由 Git 继承；崩溃后尚在执行的旧 Git 持锁时，新 daemon 不能开始对账。重启会核对未完成意图与已登记的 ready Worktree。外部移动或身份变化保留记录并标记 `needs_attention`。
+
+### Linux P4 首批实现
+
+Workflow 目录在独立 daemon 内编译和发布精确修订版。当前执行器在既有 Worktree、Scheduler、Runner 和 Run 生命周期内推进串行 DAG。节点可读取冻结的标量输入和由平台从成功 Run 提取的状态输出。人工操作门在 SQLite 中保存审批决定、revision 和截止时间。周期计划调用同一任务入队事务，使用 UTC 到期键限制重复触发。分支写入、候选快照上的检查与审查、汇合仍需各自的执行器和异常恢复验收。[P4 验收矩阵](agent-orchestration-tasks.md#p4-实施与验收矩阵)

@@ -167,3 +167,10 @@ Codex Agent Revision 的 `model` 可为 `default` 或精确的 Provider 模型 I
 | `review.decide`、`review.decision` | 选择 `approved`、`rejected` 或 `changes_requested`。提交返回决定 ID。异步校验对照两项 revision、Execution、Project、Worktree、base OID、采集策略和内容指纹，结果为 `pending/applied/failed` |
 
 写请求使用现有命名空间幂等机制。旧 revision 为 `revision_conflict`；忙碌 Worktree、未就绪或过期快照为 `invalid_state`。审核结果只对绑定的不可变快照有效。
+
+### P4 串行工作流与计划
+
+- `workflow.templates` 返回 `agent_gate`。 `workflow.validate/publish` 接受项目及 TOML 或模板键，发布带 `expected_revision` 和幂等键。`workflow.get/list/revoke` 处理精确修订，撤销请求同时核对项目作用域。
+- `agent_definition.publish` 支持原 JSON 与显式 `toml` 两种输入。工作流入队使用 `workflow_revision_id` 和 `inputs`，Agent 版本来自发布的定义。原单 Agent 入队接口沿用。
+- `execution.get` 提供节点、边和控制状态。`execution.pause/resume` 要求执行 revision。`gate.resolve` 要求节点、Execution ID、节点 revision、幂等键和 `approve/reject/changes_requested` 之一。
+- `schedule.create` 接受项目、Workflow Revision、`interval_ms`、`first_due_ms` 和输入。`schedule.update` 接受对应字段的局部修改。`schedule.get/list/pause/resume/disable` 沿用 revision 与幂等协议，详情返回最近 20 次触发。

@@ -424,3 +424,7 @@ P2 的 `scheduler_control` 保存全局暂停与 revision，项目暂停复用 `
 | `reviews`、`review_decisions` | 同一 Execution 的独立 Reviewer Node 与 Run；每个 Review 最多一个待处理决定。决定持有两项预期 revision 和验证快照 |
 
 完整 DDL、外键和索引见 [0004.sql](../crates/wmcterm-daemon/src/0004.sql)。Git 捕获期间事务已释放，发布事务写入全部快照证据、过时状态、决定和事件。
+
+### P4 首批实际迁移
+
+`0005` 新增 `workflow_execution_control`，按 Execution ID 保存暂停时间，冻结数据保持原样。`0006` 增加计划和发生记录，保存首个 UTC 时刻、下次时刻、最近时刻、状态、输入和修订。发生记录以 `(schedule_id,due_at_ms)` 为主键，引用本次 Task 与 Execution。计划生成、控制值推进和事件在同一事务提交，失败的入队通过 savepoint 回滚。旧迁移脚本及其 checksum 沿用，部署以 SQLite 备份作为回退边界。

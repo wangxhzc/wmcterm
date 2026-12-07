@@ -111,3 +111,7 @@ pub trait ProviderConnection: Send {
 ### P3 持久对象
 
 Diff Snapshot 绑定 Project、Worktree 和 Execution。比较方式及未跟踪策略是内容身份的一部分。Review 对应同一 Execution 的独立 Review Node，调度生成独立 Run、Session 和 Turn。Execution 可重新进入排队状态执行审查，Agent Node 与历史 Run 保留。评审建议持有快照、文件和运行证据。人审决定以 Review revision 及 Execution revision 做条件写入。
+
+### P4 串行 DAG
+
+入队冻结输入、基准 OID、Workflow Revision、Agent Revision、节点配置及同批次边。当前允许主 Worktree 的串行 Agent 和普通操作门。调度在前序满足后计算条件和输入，输出 `result.status` 与 `result.succeeded` 由 Run 终态产生。审批拒绝或要求修改保留决定和历史批次，下游终止，显式重试创建新的 Execution。Execution 暂停影响新派发，正在运行的节点按原策略结算。

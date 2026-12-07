@@ -455,3 +455,22 @@ For Git review, use `wmcterm diff snapshot EXECUTION_UUID base`,
 the operator includes untracked file contents in the review. Reviewer output
 is advisory. Keep reviewer scope tied to the snapshot, and leave
 `wmcterm review decide` to the operator.
+
+### Linux Workflow revisions and schedules
+
+Use `wmcterm workflow list PROJECT_UUID` and `wmcterm workflow get REVISION_UUID`
+to inspect the exact published graph. Validate project TOML with
+`wmcterm workflow validate PROJECT_UUID FILE`. Publish new revisions only when
+the user requests the change. To enqueue a published graph, use
+`wmcterm workflow enqueue TASK_UUID TASK_REVISION WORKFLOW_REVISION_UUID INPUTS_JSON`.
+The graph pins Agent revisions. Read Node IDs, dependencies, revisions and
+pause state with `wmcterm execution get EXECUTION_UUID`. Use
+`wmcterm gate resolve NODE_UUID EXECUTION_UUID NODE_REVISION DECISION` after the
+user makes the specific operator decision. A Workflow operator gate and a
+snapshot-bound Review approval have distinct effects.
+
+Use `wmcterm schedule get SCHEDULE_UUID` to inspect its UTC deadline, recent
+occurrences and blocked reason. A newly created schedule is paused by default.
+Enable a recurring schedule only when the user authorizes its timing, inputs,
+workflow and possible provider consumption. Keep previous Run and lease
+evidence when uncertain; request coordination before retrying.

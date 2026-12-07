@@ -149,3 +149,7 @@ snapshot = { ref = "nodes.implement.outputs.snapshot" }
 操作者从已结束的执行批次冻结 `base` 快照并为其选择只读 Reviewer。独立审查完成后，Execution 进入 `awaiting_review`。要求修改后，操作者显式重试任务，创建新的 Execution；历史节点、运行、Snapshot 和决定保留。审查步骤使用既有 Scheduler，无需配置 TOML 工作流。
 
 后续工作流消费批准时，沿用 P3 的新鲜采集与条件提交边界，并在消费点同时核验 Snapshot、Execution、Worktree 身份、基准 OID 和批准 revision。历史 `approved` 查询仅提供绑定快照的审计证据。
+
+### 当前可派发的 DSL 子集
+
+串行主 Worktree Agent、普通操作门、标量输入和受控 Run 状态输出已接入 Scheduler。条件从冻结输入及成功祖先的结构化输出求值，插入文本按数据处理。尚无执行器的快照、文件、Git commit、独立分支和自动重试配置在入队时返回诊断。周期计划固定 Workflow Revision，使用非重叠执行和 UTC interval。错过多个时刻后合并为一次，向未来推进下一时刻。
