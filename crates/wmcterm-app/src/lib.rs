@@ -11881,15 +11881,26 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                     }
                 }
                 self.orchestration_view = Some(view.clone());
-                self.orchestration_refresh =
-                    matches!(view, orchestration_browser::View::Run { follow: true, .. }).then(
-                        || {
-                            (
-                                view,
-                                std::time::Instant::now() + std::time::Duration::from_secs(2),
-                            )
-                        },
-                    );
+                use orchestration_browser::View;
+                let interval = match view {
+                    View::Run { follow: true, .. } => Some(2),
+                    View::WorkflowDag { .. } | View::WorkflowNode { .. } => Some(1),
+                    _ => None,
+                };
+                let workflow_refresh =
+                    refresh && matches!(view, View::WorkflowDag { .. } | View::WorkflowNode { .. });
+                self.orchestration_refresh = interval.map(|seconds| {
+                    (
+                        view,
+                        std::time::Instant::now() + std::time::Duration::from_secs(seconds),
+                    )
+                });
+                if refresh && self.orchestration_rows.as_ref() == Some(&result) {
+                    return;
+                }
+                if workflow_refresh && self.frame_metrics {
+                    eprintln!("wmcterm_workflow_projection_changed");
+                }
                 self.project_catalog = None;
                 self.orchestration_rows = Some(result);
                 self.palette_visible = true;

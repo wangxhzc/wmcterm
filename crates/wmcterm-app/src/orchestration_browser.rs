@@ -4,7 +4,7 @@ use crate::i18n::Language;
 use serde_json::{Value, json};
 use unicode_width::UnicodeWidthChar;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum View {
     Projects,
     Tasks(String),
@@ -95,7 +95,7 @@ impl View {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Action {
     Show(View),
     Command {
@@ -107,7 +107,7 @@ pub(crate) enum Action {
     None,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Prompt {
     TaskTitle(String),
     TaskSpec(String, String),
@@ -271,7 +271,7 @@ impl Prompt {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct Row {
     pub title: String,
     pub action: Action,

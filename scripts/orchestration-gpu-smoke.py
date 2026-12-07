@@ -316,7 +316,7 @@ def measure(name, primary, windows, stimulus, seconds=5):
               "p99_ms": percentile(samples, 0.99), "paint_p95_ms": percentile(render, 0.95), "cpu_one_core_pct": round(cpu * 100 / elapsed, 1),
               "gpu_engine_pct": round(gpu / elapsed / 1e7, 2) if gpu_clients else None,
               "peak_rss_mib": round(peak / 1024, 1), "windows": len(windows), "driver_actions": actions}
-    if name == "pty_transcript_diff":
+    if name == "pty_transcript_diff" or name.startswith("workflow_mixed"):
         companion_windows = {}
         for gui in windows:
             if gui[0] == primary[0]:
@@ -327,6 +327,9 @@ def measure(name, primary, windows, stimulus, seconds=5):
                     _, stamp, work, _ = line.split()
                     if first <= int(stamp) <= last:
                         values.append(int(work) / 1000)
+            if not values and name.startswith("workflow_mixed"):
+                companion_windows[gui[1].parent.name] = {"frames": 0}
+                continue
             assert values, gui[1]
             companion_windows[gui[1].parent.name] = {
                 "frames": len(values), "p50_ms": percentile(values, .5),
@@ -359,8 +362,9 @@ def measure(name, primary, windows, stimulus, seconds=5):
 
 def exercise(args, root, env, cli, project, shot, review, server):
     with virtual_display(root) as desktop:
-        exercise_desktop(args, root, dict(env, DISPLAY=desktop["DISPLAY"], XAUTHORITY=desktop["XAUTHORITY"]),
-                         cli, project, shot, review, server, desktop)
+        run = workflow_desktop if os.environ.get("WMCTERM_WORKFLOW_GPU") == "1" else exercise_desktop
+        run(args, root, dict(env, DISPLAY=desktop["DISPLAY"], XAUTHORITY=desktop["XAUTHORITY"]),
+            cli, project, shot, review, server, desktop)
 
 
 def write_terminal_load(output, progress=None, lines=21600):
@@ -582,6 +586,139 @@ def exercise_desktop(args, root, env, cli, project, shot, review, server, deskto
                 "acceptance": acceptance,
                 "scenarios": results}
     write_acceptance_report(args.gpu_report, document)
+
+def workflow_desktop(args, root, env, cli, project, shot, review, server, desktop):
+    """Physical load for the parallel DAG and two contemporaneous Codex streams."""
+    terminal_load = root / "workflow-pty.py"
+    progress = root / "workflow-pty-progress"
+    write_terminal_load(terminal_load, progress, lines=27000)
+    profile = root / "workflow-benchmark-agent.json"
+    profile.write_text(json.dumps({"key":"graphics-workflow","name":"Graphics Workflow",
+        "definition":{"provider":"codex","role":"implementer","model":"default","instructions":"",
+            "sandbox":"workspace","approval":"deny","max_turns":1,"wall_seconds":95,"approval_seconds":5}}))
+    cli("agent-definition","publish",project["id"],0,profile)
+    definition = root / "workflow-benchmark.toml"
+    definition.write_text("""
+schema = 1
+key = "graphics_workflow"
+name = "Graphics Workflow"
+max_parallel = 2
+[[nodes]]
+id = "left"
+kind = "agent"
+workspace = "branch_write"
+agent = "graphics-workflow@1"
+prompt = "graphics transcript fixture left"
+[[nodes]]
+id = "right"
+kind = "agent"
+workspace = "branch_write"
+agent = "graphics-workflow@1"
+prompt = "graphics transcript fixture right"
+[[nodes]]
+id = "gate"
+kind = "gate"
+workspace = "none"
+gate = "operator_approval"
+needs = ["left", "right"]
+""")
+    wf = cli("workflow","publish",project["id"],0,definition)
+    inputs = root / "workflow-benchmark.json"
+    inputs.write_text("{}")
+    tree = cli("worktree","create",project["id"],cli("project","get",project["id"])["revision"])["worktree_id"]
+    task = cli("task","create",project["id"],tree,"GPU parallel DAG","temporary test")
+    with ExitStack() as stack:
+        terminal_gui = stack.enter_context(window(args.cli, root, env, "p4-terminal",(20,40)))
+        send = terminal_sender(args.cli,terminal_gui,root)
+        send(f"/usr/bin/python3 -u {shlex.quote(str(terminal_load))} &")
+        until(progress.exists,8)
+        time.sleep(WARMUP_SECONDS)
+        result = []
+
+        def sample(name, windows, action):
+            started_lines = int(progress.read_text())
+            receipt = root / f"{name}-receipt"
+            inputs_ms = []
+            def stimulus(index):
+                if index == 8:
+                    started = time.monotonic()
+                    send(f"echo received > {shlex.quote(str(receipt))}")
+                    until(lambda: receipt.exists() and receipt.read_text() == "received\n",3)
+                    inputs_ms.append(round((time.monotonic()-started)*1000,1))
+                action(index)
+            row = measure(name,terminal_gui,windows,stimulus,PAIR_SECONDS)
+            row["terminal_lines_during_sample"] = int(progress.read_text())-started_lines
+            row["input_receipt_ms"] = inputs_ms
+            assert row["terminal_lines_during_sample"] >= 4 * TERMINAL_LINES_PER_SECOND and len(inputs_ms)==1
+            result.append(row)
+            return row
+
+        terminal = [sample(f"workflow_terminal_{index}",[terminal_gui],lambda _:None) for index in (1,2)]
+        diff = stack.enter_context(window(args.cli,root,env,"p4-diff",(680,30)))
+        file_view(diff,shot["id"],"zz-bulk-01.txt")
+        reviewer = stack.enter_context(window(args.cli,root,env,"p4-review",(750,335)))
+        task_view(reviewer,"Runtime fixture")
+        choose(reviewer,"Review history")
+        choose(reviewer,review["id"][:8])
+        verify_view(reviewer,"Snapshot review")
+        hold = cli("scheduler","pause",cli("scheduler","status")["revision"])
+        execution = cli("workflow","enqueue",task["id"],task["revision"],wf["id"],inputs)["execution_id"]
+        def graph():
+            return cli("execution","get",execution)
+        dag = stack.enter_context(window(args.cli,root,env,"p4-dag",(370,370)))
+        task_view(dag,task["title"])
+        choose(dag,"Workflow dependencies")
+        verify_view(dag,"Workflow dependencies")
+        cli("scheduler","resume",hold["revision"])
+        until(lambda: "wmcterm_workflow_projection_changed" in dag[1].read_text(),12)
+        pubs = []
+        chunks = []
+        for side, position in (("left",(70,395)),("right",(380,160))):
+            node = next(item for item in graph()["nodes"] if item["key"] == side)
+            run = until(lambda: cli("run","list",node["id"])["items"],12)[0]
+            pubs.append(run["id"])
+            view = stack.enter_context(window(args.cli,root,env,"p4-run-"+side,position))
+            task_view(view,task["title"])
+            choose(view,"Workflow dependencies")
+            # The gate row also matches the branch key through its dependency label.
+            key(view[2],"type","--clearmodifiers",side)
+            key(view[2],"key","Down","Return")
+            verify_view(view,"Workflow node")
+            choose(view,f"Run {run['generation']}")
+            verify_view(view,"Run and transcript")
+            chunks.append(view)
+
+        def counts():
+            with sqlite3.connect(f"file:{root / 'data' / 'state.db'}?mode=ro",uri=True) as db:
+                return [db.execute("SELECT count(*) FROM events WHERE kind='run.output' AND object_id=?", (run,)).fetchone()[0]
+                        for run in pubs]
+        until(lambda: all(value > 0 for value in counts()),12)
+        diff[4]()
+        samples = []
+        windows = [terminal_gui,diff,reviewer,dag,*chunks]
+        for number in (1,2):
+            before = counts()
+            row = sample(f"workflow_mixed_{number}",windows,
+                lambda index: key(diff[2],"key","Down" if index % 16 < 8 else "Up"))
+            after = counts()
+            row["transcript_events_before"] = before
+            row["transcript_events_after"] = after
+            assert all(end-start >= 90 for start,end in zip(before,after))
+            samples.append(row)
+        until(lambda: all(cli("run","get",run)["state"]=="completed" for run in pubs),60)
+        assert counts()==[1500,1500], counts()
+        changes = dag[1].read_text().count("wmcterm_workflow_projection_changed")
+        assert changes >= 2
+        comparison = [performance_acceptance(a,b,False) for a,b in zip(terminal,samples)]
+        acceptance = dict(comparison[0], rounds=comparison, status="passed" if all(
+            item["status"]=="passed" for item in comparison) else "failed")
+        document = {"adapter":terminal_gui[5],"display":"Mutter headless Xwayland, Vulkan",
+            "window_px":[900,620],"terminal_lines_per_second":TERMINAL_LINES_PER_SECOND,"terminal_line_bytes":148,
+            "transcript_deltas_per_second_per_run":30,"transcript_persisted_by_run":counts(),
+            "dag_projection_changes":changes,"frame_work_metric":"CPU scene build and render callback",
+            "scenarios":result,"acceptance":acceptance}
+        write_acceptance_report(args.gpu_report,document)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Measure a historical or current terminal on a virtual physical GPU display")
