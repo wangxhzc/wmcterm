@@ -64,7 +64,8 @@ use wmcterm_ipc::{
 };
 use wmcterm_pty::CommandSpec;
 use wmcterm_renderer::{
-    FramePhase, GpuRenderer, RectBlock, TextBlock, TextSpan, default_window_attributes,
+    FramePhase, GpuRenderer, RectBlock, RenderOutcome, TextBlock, TextSpan,
+    default_window_attributes, frame_profile_enabled, set_frame_profile_id,
 };
 use wmcterm_session::{
     AgentResumeInfo, ManagedCodexResume, SESSION_VERSION, Session, TerminalResume, WindowState,
@@ -1169,6 +1170,9 @@ struct WmctermApplication {
     frame_work_estimate: std::time::Duration,
     frame_metrics: bool,
     pending_scene_build_duration: std::time::Duration,
+    pending_scene_total: std::time::Duration,
+    pending_scene_count: u32,
+    frame_id: u64,
     cursor_blink_visible: bool,
     cursor_blink_last_toggle: std::time::Instant,
     pixel_scroll_remainder: f64,
@@ -1412,6 +1416,9 @@ impl WmctermApplication {
             frame_metrics: std::env::var_os("WMCTERM_FRAME_METRICS").as_deref()
                 == Some("1".as_ref()),
             pending_scene_build_duration: std::time::Duration::ZERO,
+            pending_scene_total: std::time::Duration::ZERO,
+            pending_scene_count: 0,
+            frame_id: 1,
             cursor_blink_visible: true,
             cursor_blink_last_toggle: std::time::Instant::now(),
             pixel_scroll_remainder: 0.0,
@@ -8364,9 +8371,13 @@ impl WmctermApplication {
         }
         self.scene_dirty = false;
         self.last_scene_rebuild = Some(now);
+        set_frame_profile_id(self.frame_id);
         let started = std::time::Instant::now();
         self.rebuild_scene_now();
         self.pending_scene_build_duration = started.elapsed();
+        self.pending_scene_total += self.pending_scene_build_duration;
+        self.pending_scene_count += 1;
+        set_frame_profile_id(0);
         true
     }
 
@@ -8383,7 +8394,11 @@ impl WmctermApplication {
         )
     }
 
-    fn observe_render_duration(&mut self, render_duration: std::time::Duration) {
+    fn observe_render_duration(
+        &mut self,
+        render_duration: std::time::Duration,
+        outcome: Option<RenderOutcome>,
+    ) {
         let observed = self
             .pending_scene_build_duration
             .saturating_add(render_duration);
@@ -8398,11 +8413,29 @@ impl WmctermApplication {
                 render_duration.as_micros()
             );
         }
+        if frame_profile_enabled() {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            eprintln!(
+                "wmcterm_frame_detail {} {} {} {} {} {:?}",
+                self.frame_id,
+                stamp.as_micros(),
+                self.pending_scene_count,
+                self.pending_scene_total.as_micros(),
+                render_duration.as_micros(),
+                outcome
+            );
+        }
+        self.frame_id += 1;
+        self.pending_scene_count = 0;
+        self.pending_scene_total = std::time::Duration::ZERO;
         self.pending_scene_build_duration = std::time::Duration::ZERO;
         self.frame_work_estimate = smooth_frame_work(self.frame_work_estimate, observed);
     }
 
     fn rebuild_scene_now(&mut self) {
+        let _scene = FramePhase::new("scene_build");
         let Some(renderer) = &self.renderer else {
             return;
         };
@@ -12244,10 +12277,12 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
             }
             WindowEvent::RedrawRequested => {
                 if let Some(renderer) = &mut self.renderer {
+                    set_frame_profile_id(self.frame_id);
                     let started = std::time::Instant::now();
                     let result = renderer.render();
                     let render_duration = started.elapsed();
-                    self.observe_render_duration(render_duration);
+                    set_frame_profile_id(0);
+                    self.observe_render_duration(render_duration, result.as_ref().ok().copied());
                     if let Err(error) = result {
                         tracing::error!(%error, "render failed");
                         event_loop.exit();

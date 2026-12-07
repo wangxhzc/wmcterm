@@ -72,31 +72,68 @@ struct PreparedBlock {
     color: Color,
 }
 
+// Process-local frame IDs correlate UI construction and rendering phases.
+thread_local! {
+    static FRAME_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub fn frame_profile_enabled() -> bool {
+    static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROFILE
+        .get_or_init(|| std::env::var_os("WMCTERM_FRAME_PROFILE").as_deref() == Some("1".as_ref()))
+}
+
+pub fn set_frame_profile_id(id: u64) {
+    if frame_profile_enabled() {
+        FRAME_ID.set(id);
+    }
+}
+
+pub fn frame_profile_count(name: &str, count: usize) {
+    if frame_profile_enabled() {
+        eprintln!("wmcterm_count {name} {} {count}", FRAME_ID.get());
+    }
+}
+
 /// Optional sampled phase timings for the physical GPU acceptance driver.
-pub struct FramePhase(&'static str, Option<std::time::Instant>);
+pub struct FramePhase(&'static str, Option<(u64, std::time::Instant)>);
 
 impl FramePhase {
     #[inline]
     pub fn new(name: &'static str) -> Self {
-        static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let enabled = *PROFILE.get_or_init(|| {
-            std::env::var_os("WMCTERM_FRAME_PROFILE").as_deref() == Some("1".as_ref())
-        });
-        Self(name, enabled.then(std::time::Instant::now))
+        Self(
+            name,
+            frame_profile_enabled().then(|| (FRAME_ID.get(), std::time::Instant::now())),
+        )
     }
 }
 
 impl Drop for FramePhase {
     fn drop(&mut self) {
-        if let Some(started) = self.1 {
+        if let Some((id, started)) = self.1 {
             use std::time::{SystemTime, UNIX_EPOCH};
             let elapsed = started.elapsed().as_micros();
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default();
-            eprintln!("wmcterm_phase {} {} {}", self.0, stamp.as_micros(), elapsed);
+            eprintln!(
+                "wmcterm_phase {} {} {} {id}",
+                self.0,
+                stamp.as_micros(),
+                elapsed
+            );
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum RenderOutcome {
+    PresentRequested,
+    Timeout,
+    Occluded,
+    Outdated,
+    Suboptimal,
+    Lost,
 }
 
 pub fn preferred_backends() -> wgpu::Backends {
@@ -579,7 +616,7 @@ impl GpuRenderer {
         }
     }
 
-    pub fn render(&mut self) -> Result<()> {
+    pub fn render(&mut self) -> Result<RenderOutcome> {
         self.viewport.update(
             &self.queue,
             Resolution {
@@ -590,6 +627,7 @@ impl GpuRenderer {
         // Each lane owns its atlas, so preparing a newer base cannot evict
         // textures referenced by cached overlay vertices (or vice versa).
         if self.base_text_dirty {
+            frame_profile_count("base_text_areas", self.blocks.len());
             let _base = FramePhase::new("prepare_base");
             self.atlas.trim();
             self.text_renderer.prepare(
@@ -612,6 +650,7 @@ impl GpuRenderer {
             self.base_text_dirty = false;
         }
         if self.overlay_text_dirty {
+            frame_profile_count("overlay_text_areas", self.overlay_blocks.len());
             let _overlay = FramePhase::new("prepare_overlay");
             self.overlay_atlas.trim();
             self.overlay_text_renderer.prepare(
@@ -637,22 +676,21 @@ impl GpuRenderer {
         let acquire = FramePhase::new("surface_acquire");
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
-            }
+            wgpu::CurrentSurfaceTexture::Timeout => return Ok(RenderOutcome::Timeout),
+            wgpu::CurrentSurfaceTexture::Occluded => return Ok(RenderOutcome::Occluded),
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
-                return Ok(());
+                return Ok(RenderOutcome::Outdated);
             }
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 drop(frame);
                 self.surface.configure(&self.device, &self.config);
-                return Ok(());
+                return Ok(RenderOutcome::Suboptimal);
             }
             wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface = self.instance.create_surface(self.window.clone())?;
                 self.surface.configure(&self.device, &self.config);
-                return Ok(());
+                return Ok(RenderOutcome::Lost);
             }
             wgpu::CurrentSurfaceTexture::Validation => anyhow::bail!("wgpu validation error"),
         };
@@ -709,7 +747,7 @@ impl GpuRenderer {
         let present = FramePhase::new("queue_present");
         self.queue.present(frame);
         drop(present);
-        Ok(())
+        Ok(RenderOutcome::PresentRequested)
     }
 }
 
@@ -776,17 +814,33 @@ fn prepare_text_block(
     if let Some(mut prior) = prior
         && buffer.lines.len() > 1
     {
-        for next_line in &mut buffer.lines {
-            if let Some(previous) = prior.lines.iter_mut().find(|line| {
+        let mut hits = 0;
+        let mut last_match = None::<(usize, usize)>;
+        for (index, next_line) in buffer.lines.iter_mut().enumerate() {
+            let matches = |line: &glyphon::BufferLine| {
                 line.layout_opt().is_some()
                     && line.text() == next_line.text()
                     && line.attrs_list() == next_line.attrs_list()
                     && line.ending() == next_line.ending()
                     && line.align() == next_line.align()
-            }) {
-                std::mem::swap(next_line, previous);
+            };
+            // A prior match predicts the displacement for the next visible
+            // row during a scroll. Validate the entire layout key before reuse.
+            let predicted =
+                last_match.map_or(index, |(current, previous)| previous + (index - current));
+            let previous = if prior.lines.get(predicted).is_some_and(matches) {
+                Some(predicted)
+            } else {
+                prior.lines.iter().position(matches)
+            };
+            if let Some(previous) = previous {
+                std::mem::swap(next_line, &mut prior.lines[previous]);
+                last_match = Some((index, previous));
+                hits += 1;
             }
         }
+        frame_profile_count("paragraph_layout_hits", hits);
+        frame_profile_count("paragraph_layout_misses", buffer.lines.len() - hits);
     }
     drop(reuse);
     let shape = FramePhase::new("layout_shape");
@@ -1013,7 +1067,9 @@ fn update_rect_buffer(
     if vertices.len() > *capacity {
         *capacity = vertices.len().next_power_of_two();
         *buffer = create_rect_buffer(device, label, *capacity);
+        frame_profile_count("rect_buffer_allocation", 1);
     }
+    frame_profile_count("rect_vertices_uploaded", vertices.len());
     queue.write_buffer(buffer, 0, bytemuck::cast_slice(vertices));
 }
 
@@ -1069,6 +1125,69 @@ mod tests {
         };
         assert_eq!(positioned(&reused), positioned(&cold));
         assert_eq!(positioned(&reused).len(), 3);
+    }
+
+    #[test]
+    fn scrolled_layout_reuse_preserves_styles_and_unicode_glyph_positions() {
+        let span = |text: &str, bold| TextSpan {
+            text: text.into(),
+            color: if bold { [80, 120, 160, 255] } else { [255; 4] },
+            bold,
+            italic: false,
+        };
+        let before = TextBlock {
+            text: String::new(),
+            spans: vec![
+                span("skip\n", false),
+                span("中文👩‍💻é\n", true),
+                span("same\n", true),
+                span("same\nend", false),
+            ],
+            left: 8.0,
+            top: 16.0,
+            width: 250.0,
+            height: 100.0,
+            color: [255; 4],
+            font_size: 14.0,
+            line_height: 18.0,
+        };
+        let after = TextBlock {
+            spans: vec![
+                span("中文👩‍💻é\n", true),
+                span("same\n", false),
+                span("same\n", true),
+                span("new", false),
+            ],
+            ..before.clone()
+        };
+        let mut fonts = FontSystem::new();
+        let old = prepare_text_block(&mut fonts, MAPLE_MONO_FAMILY, &before, 1.25, None);
+        let reused = prepare_text_block(
+            &mut fonts,
+            MAPLE_MONO_FAMILY,
+            &after,
+            1.25,
+            Some(old.buffer),
+        );
+        let fresh = prepare_text_block(&mut fonts, MAPLE_MONO_FAMILY, &after, 1.25, None);
+        let observed = |block: &PreparedBlock| {
+            block
+                .buffer
+                .layout_runs()
+                .flat_map(|run| {
+                    run.glyphs.iter().map(move |glyph| {
+                        (
+                            glyph.physical((0.0, run.line_y), 1.0).cache_key,
+                            glyph.x,
+                            glyph.w,
+                            glyph.color_opt,
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(!observed(&fresh).is_empty());
+        assert_eq!(observed(&reused), observed(&fresh));
     }
 
     #[test]

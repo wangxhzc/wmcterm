@@ -845,5 +845,10 @@ same workload in three independent units for comparisons. Set
 `WMCTERM_FRAME_PROFILE=1` on a separate verification unit to collect phase
 timings. The acceptance record compares normal runs with the fixed 2.496 ms
 limit and keeps diagnostic runs separately.
+Set `WMCTERM_GPU_EXTENDED=1` on the user unit for warmed Unified Diff and
+concurrent PTY, Transcript, and Diff sampling. The three-window sample checks
+terminal Shell receipts during the workload. `scripts/orchestration-gpu-smoke.py`
+also accepts `--terminal-cli` and `--report` for a terminal-only comparison on
+the same virtual display.
 The Run panel follows the latest 25 transcript entries and provides a separate
 history view. See the [P3 acceptance record](docs/agent-orchestration-tasks.md#p3-diff-与代码审查).

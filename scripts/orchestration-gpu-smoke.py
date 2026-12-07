@@ -1,5 +1,7 @@
 """Physical X11 GPU benchmark for the isolated Runtime smoke repository."""
 
+import argparse
+from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager
 import json
 import math
@@ -12,6 +14,7 @@ import sqlite3
 import shlex
 import subprocess
 import time
+import tempfile
 
 
 def percentile(samples, quantile):
@@ -205,6 +208,17 @@ def command(gui, value):
     key(gui[2], "key", "Return")
 
 
+def terminal_sender(binary, gui, root):
+    def cli(*params):
+        return subprocess.check_output([binary, *params], env=gui[2], cwd=root, text=True)
+
+    panes = until(lambda: json.loads(cli("pane", "list")))
+    assert len(panes) == 1, panes
+    pane = panes[0]
+    surface = pane["surfaces"][pane["active_surface"]]
+    return lambda text: cli("send-line", "--surface", surface, text)
+
+
 def measure(name, primary, windows, stimulus, seconds=5):
     before = {gui[0]: counters(gui[0]) for gui in windows}
     peak = sum(record[0] for record in before.values())
@@ -231,6 +245,9 @@ def measure(name, primary, windows, stimulus, seconds=5):
     samples = []
     render = []
     phases = {}
+    details = {}
+    phases_by_id = defaultdict(lambda: defaultdict(int))
+    counts_by_id = defaultdict(Counter)
     for row in primary[1].read_text().splitlines():
         if row.startswith("wmcterm_frame "):
             parts = row.split()
@@ -238,15 +255,54 @@ def measure(name, primary, windows, stimulus, seconds=5):
                 samples.append(float(parts[2]) / 1000)
                 render.append(float(parts[3]) / 1000)
         elif row.startswith("wmcterm_phase "):
-            _, phase, stamp, duration = row.split()
+            _, phase, stamp, duration, *frame_id = row.split()
             if first <= int(stamp) <= last:
                 phases.setdefault(phase, []).append(int(duration) / 1000)
+            if frame_id and frame_id[0] != "0":
+                phases_by_id[int(frame_id[0])][phase] += int(duration)
+        elif row.startswith("wmcterm_frame_detail "):
+            _, frame_id, stamp, builds, scene, render_us, outcome = row.split()
+            if first <= int(stamp) <= last:
+                details[int(frame_id)] = {
+                    "scene_builds": int(builds), "scene_us": int(scene),
+                    "cpu_render_us": int(render_us), "outcome": outcome,
+                }
+        elif row.startswith("wmcterm_count "):
+            _, counter_name, frame_id, count = row.split()
+            counts_by_id[int(frame_id)][counter_name] += int(count)
     assert len(samples) >= (8 if name == "idle_terminal" else 12), (name, len(samples), primary[1].read_text()[-1000:])
     record = {"scenario": name, "seconds": round(elapsed, 3), "frames": len(samples),
               "p50_ms": percentile(samples, 0.5), "p95_ms": percentile(samples, 0.95),
               "p99_ms": percentile(samples, 0.99), "paint_p95_ms": percentile(render, 0.95), "cpu_one_core_pct": round(cpu * 100 / elapsed, 1),
               "gpu_engine_pct": round(gpu / elapsed / 1e7, 2) if gpu_clients else None,
               "peak_rss_mib": round(peak / 1024, 1), "windows": len(windows), "driver_actions": actions}
+    if name == "pty_transcript_diff":
+        companion_windows = {}
+        for gui in windows:
+            if gui[0] == primary[0]:
+                continue
+            values = []
+            for line in gui[1].read_text().splitlines():
+                if line.startswith("wmcterm_frame "):
+                    _, stamp, work, _ = line.split()
+                    if first <= int(stamp) <= last:
+                        values.append(int(work) / 1000)
+            assert values, gui[1]
+            companion_windows[gui[1].parent.name] = {
+                "frames": len(values), "p50_ms": percentile(values, .5),
+                "p95_ms": percentile(values, .95), "p99_ms": percentile(values, .99),
+                "max_ms": max(values),
+            }
+        record["companion_windows"] = companion_windows
+    record["max_ms"] = max(samples)
+    if details:
+        record["detailed_frames"] = [{
+            "frame_id": frame_id, **detail,
+            "phase_us": phases_by_id[frame_id], "counters": counts_by_id[frame_id],
+        } for frame_id, detail in details.items()]
+        record["render_outcomes"] = Counter(row["outcome"] for row in details.values())
+        accumulated = [(row["scene_us"] + row["cpu_render_us"]) / 1000 for row in details.values()]
+        record["accumulated_work_p95_ms"] = percentile(accumulated, .95)
     record["frame_work_us"] = [round(value * 1000) for value in samples]
     record["frame_render_us"] = [round(value * 1000) for value in render]
     if phases:
@@ -256,7 +312,7 @@ def measure(name, primary, windows, stimulus, seconds=5):
                              for phase, samples_ms in phases.items()}
         record["profile"]["frame_work"] = {"total_ms": round(sum(samples), 3)}
     print(json.dumps({key: value for key, value in record.items() if key not in
-                      ("frame_work_us", "frame_render_us")}), flush=True)
+                      ("frame_work_us", "frame_render_us", "detailed_frames")}), flush=True)
     return record
 
 
@@ -266,15 +322,50 @@ def exercise(args, root, env, cli, project, shot, review, server):
                          cli, project, shot, review, server, desktop)
 
 
-def exercise_desktop(args, root, env, cli, project, shot, review, server, desktop):
-    results = []
-    output = root / "terminal-load.py"
-    output.write_text("""import time
+def write_terminal_load(output, progress=None, lines=21600):
+    output.write_text(f"""import time
+from pathlib import Path
+progress = {str(progress) if progress else None!r}
 start = time.monotonic()
-for index in range(21600):
-    print(f'{index:06d} ' + 'physical terminal synthetic output ' * 4, flush=True)
+for index in range({lines}):
+    print(f'{{index:06d}} ' + 'physical terminal synthetic output ' * 4, flush=True)
+    if progress and index % 180 == 0:
+        staged = Path(progress + ".next")
+        staged.write_text(str(index))
+        staged.replace(progress)
     time.sleep(max(0, start + (index + 1) / 180 - time.monotonic()))
 """)
+
+
+def terminal_only(binary, report):
+    with tempfile.TemporaryDirectory(prefix="wmcterm-terminal-gpu-") as directory:
+        root = Path(directory)
+        load = root / "terminal-load.py"
+        progress = root / "terminal-load-progress"
+        write_terminal_load(load, progress)
+        with virtual_display(root) as desktop, window(binary, root, desktop, "terminal", (40, 55)) as gui:
+            send = terminal_sender(binary, gui, root)
+            send(f"/usr/bin/python3 -u {shlex.quote(str(load))} &")
+            until(progress.exists, 8)
+            time.sleep(5)
+            sample = measure("continuous_terminal_warm", gui, [gui], lambda _: None, 30)
+            document = {"adapter": gui[5], "window_px": [900, 620],
+                        "refresh_and_display": subprocess.check_output(
+                            ["xrandr", "--current"], env=desktop, text=True),
+                        "warmup_seconds": 5, "terminal_lines_per_second": 180,
+                        "terminal_line_bytes": 148, "scenarios": [sample]}
+            Path(report).write_text(json.dumps(document, indent=2) + "\n")
+
+
+def exercise_desktop(args, root, env, cli, project, shot, review, server, desktop):
+    results = []
+    extended = os.environ.get("WMCTERM_GPU_EXTENDED") == "1"
+    output = root / "terminal-load.py"
+    progress = root / "terminal-load-progress"
+    if extended:
+        write_terminal_load(output, progress, lines=32400)
+    else:
+        write_terminal_load(output)
     status = root / "keyboard-receipt"
     tree = cli("worktree", "create", project["id"], cli("project", "get", project["id"])["revision"])["worktree_id"]
     live = cli("task", "create", project["id"], tree, "GPU transcript", "graphics transcript fixture")
@@ -299,6 +390,9 @@ for index in range(21600):
         verify_view(diff, "File diff", "unified")
         scroll = lambda gui, index: key(gui[2], "key", "Down" if index % 24 < 12 else "Up")
         results.append(measure("large_unified", diff, [diff], lambda i: scroll(diff, i)))
+        if extended:
+            measure("unified_warmup", diff, [diff], lambda i: scroll(diff, i))
+            results.append(measure("large_unified_long", diff, [diff], lambda i: scroll(diff, i), 35))
         choose(diff, "Side-by-side diff")
         verify_view(diff, "File diff", "side-by-side")
         results.append(measure("large_side_by_side", diff, [diff], lambda i: scroll(diff, i)))
@@ -317,7 +411,8 @@ for index in range(21600):
         until(status.exists, 3)
         input_ms = (time.monotonic() - started) * 1000
         assert status.read_text() == "input-ok\n"
-        primary_guard.close()
+        if not extended:
+            primary_guard.close()
         task_gui = stack.enter_context(window(args.cli, root, env, "task-view", (40, 55)))
         task_view(task_gui, "Runtime fixture")
         verify_view(task_gui, "Task and execution")
@@ -332,6 +427,50 @@ for index in range(21600):
         until(lambda: any("synthetic-render-load" in str(row) for row in
                           cli("run", "transcript", run["id"])["items"]), 12)
         results.append(measure("live_transcript", transcript, [transcript], lambda i: scroll(transcript, i)))
+        if extended:
+            with window(args.cli, root, env, "mixed-diff", (705, 110)) as mixed_diff:
+                file_view(mixed_diff, shot["id"], "zz-bulk-01.txt")
+                main[4]()
+                receipt_command = f"echo input-ok >> {shlex.quote(str(status))}"
+                send_terminal = terminal_sender(args.cli, main, root)
+                status.unlink()
+                def session_output():
+                    with sqlite3.connect(f"file:{root / 'data' / 'state.db'}?mode=ro", uri=True) as db:
+                        return db.execute("SELECT count(*) FROM events WHERE object_id=? AND kind='run.output'",
+                                          (run["id"],)).fetchone()[0]
+
+                receipts = []
+                before_mixed = session_output()
+                pty_start = int(progress.read_text())
+                def mixed_stimulus(index):
+                    if index in (9, 109, 209):
+                        started = time.monotonic()
+                        send_terminal(receipt_command)
+                        while not status.exists() or len(status.read_text().splitlines()) <= len(receipts):
+                            assert time.monotonic() - started < 3, "mixed terminal input timed out"
+                            time.sleep(.002)
+                        receipts.append(round((time.monotonic() - started) * 1000, 1))
+                    elif index in (49, 149, 249):
+                        choose(mixed_diff, "Changed files")
+                        choose(mixed_diff, "zz-bulk-00.txt" if index == 149 else "zz-bulk-01.txt")
+                        verify_view(mixed_diff, "File diff", "unified")
+                    else:
+                        scroll(mixed_diff, index)
+
+                mixed_diff[4]()
+                results.append(measure("pty_transcript_diff", mixed_diff,
+                                       [main, transcript, mixed_diff], mixed_stimulus, 30))
+                after_mixed = session_output()
+                pty_finish = int(progress.read_text())
+                assert pty_finish - pty_start >= 29 * 180
+                assert after_mixed > before_mixed + 600 and before_mixed > 0
+                assert len(receipts) == 3 and status.read_text().splitlines() == ["input-ok"] * 3
+                results[-1].update(transcript_events_started=before_mixed,
+                                   transcript_events_finished=after_mixed,
+                                   terminal_lines_during_sample=pty_finish - pty_start,
+                                   input_receipt_ms=receipts)
+            primary_guard.close()
+
         reviewer = stack.enter_context(window(args.cli, root, env, "review", (690, 235)))
         task_view(reviewer, "Runtime fixture")
         choose(reviewer, "Review history")
@@ -372,3 +511,10 @@ for index in range(21600):
     print("Physical GPU evidence:", args.gpu_report, "p95 budget:", document["p95_budget_pass"], flush=True)
     if not document["p95_budget_pass"]:
         raise RuntimeError("combined p95 exceeds the original +20% idle terminal budget")
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Measure a historical or current terminal on a virtual physical GPU display")
+    parser.add_argument("--terminal-cli", required=True)
+    parser.add_argument("--report", required=True)
+    options = parser.parse_args()
+    terminal_only(options.terminal_cli, options.report)
