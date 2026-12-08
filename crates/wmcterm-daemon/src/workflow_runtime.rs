@@ -12,7 +12,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use uuid::Uuid;
 use wmcterm_orchestration::workflow::{
-    Binding, Failure, Gate, Kind, Output, Scalar, ValueType, Workflow, Workspace, render_template,
+    Binding, Failure, Kind, Output, Scalar, ValueType, Workflow, Workspace, render_template,
 };
 
 pub(super) struct Plan {
@@ -148,11 +148,26 @@ pub(super) fn plan(
                 && matches!(
                     node.workspace,
                     Workspace::TaskWrite | Workspace::BranchWrite
-                ))
-                || (node.kind == Kind::Gate && node.gate == Some(Gate::OperatorApproval))
-                || (node.kind == Kind::Integrate
-                    && node.inputs.len() == 2
+                )
+                || node.kind == Kind::Agent
+                    && node.workspace == Workspace::SnapshotRead
+                    && compiled.agent.as_ref().is_some_and(
+                        |p| p.definition.role == "planner" && p.definition.max_turns == 1
+                    ))
+                || (node.kind == Kind::Gate)
+                || (node.kind == Kind::Check
+                    && node.check.as_deref() == Some("git-diff-check")
                     && node.outputs.is_empty()
+                    && node.timeout_seconds.is_none())
+                || (node.kind == Kind::Review
+                    && node.workspace == Workspace::SnapshotRead
+                    && node.outputs.is_empty())
+                || (node.kind == Kind::Integrate
+                    && (1..=2).contains(&node.inputs.len())
+                    && node
+                        .outputs
+                        .values()
+                        .all(|out| out.source == "managed.snapshot")
                     && node.when.is_none()
                     && node.timeout_seconds.is_none()),
             "invalid_state: nodes.{} executor is unavailable",
@@ -169,11 +184,24 @@ pub(super) fn plan(
                     (output.source.as_str(), output.kind),
                     ("result.status", ValueType::String)
                         | ("result.succeeded", ValueType::Bool)
+                        | ("result.plan", ValueType::String)
                         | ("managed.commit", ValueType::GitCommit)
+                        | ("managed.snapshot", ValueType::Snapshot) if node.kind == Kind::Integrate || output.source != "managed.snapshot"
                 )
             }),
             "invalid_state: nodes.{} requires an unsupported artifact executor",
             node.id
+        );
+        ensure!(
+            !node
+                .outputs
+                .values()
+                .any(|output| output.source == "result.plan")
+                || compiled
+                    .agent
+                    .as_ref()
+                    .is_some_and(|p| p.definition.role == "planner"),
+            "invalid_state: plans require the dedicated Planner role"
         );
         let agent = compiled.agent.map(|agent| agent.revision_id);
         if let Some(agent) = &agent {
@@ -203,7 +231,7 @@ pub(super) fn plan(
         nodes.push(PlannedNode {
             id, key: node.id, kind: node.kind, agent, parents,
             config: json!({"workflow_v1":true,"workspace":node.workspace,"when":node.when,"prompt_template":node.prompt,
-                           "timeout_seconds":node.timeout_seconds,"allow_skipped":allowed,"bindings":node.inputs,"outputs":node.outputs}),
+                           "timeout_seconds":node.timeout_seconds,"gate_policy":node.gate,"allow_skipped":allowed,"bindings":node.inputs,"outputs":node.outputs}),
         });
     }
     ensure!(
@@ -239,6 +267,8 @@ impl Plan {
             let kind = match node.kind {
                 Kind::Agent => "agent",
                 Kind::Integrate => "integrate",
+                Kind::Review => "review",
+                Kind::Check => "check",
                 _ => "gate",
             };
             let branch = if node.kind == Kind::Agent && node.config["workspace"] == "branch_write" {
@@ -300,8 +330,10 @@ struct RuntimeNode {
     result: Value,
     prepared_prompt: Option<String>,
     prepared_integration: Option<Value>,
+    prepared_snapshot: Option<Value>,
     worktree_uncertain: bool,
     paused: bool,
+    inherited_node: Option<String>,
     due: i64,
 }
 
@@ -337,6 +369,29 @@ fn prepare_node(node: &mut RuntimeNode, inputs: &Inputs<'_>) -> Result<bool> {
             })
             .collect::<Result<Vec<_>>>()?;
         node.prepared_integration = Some(json!(commits));
+        return Ok(true);
+    }
+    if matches!(node.kind.as_str(), "review" | "check")
+        || node.config["gate_policy"] == "review_approval"
+    {
+        let reference = bindings
+            .get("snapshot")
+            .and_then(|binding| binding.reference.as_deref())
+            .context("missing candidate snapshot reference")?;
+        let ["nodes", source, "outputs", alias] = reference.split('.').collect::<Vec<_>>()[..]
+        else {
+            bail!("invalid candidate snapshot reference");
+        };
+        let candidate = inputs
+            .outputs
+            .get(source)
+            .and_then(|out| out.get(alias))
+            .context("candidate snapshot output missing")?;
+        ensure!(
+            candidate["snapshot_id"].is_string() && candidate["oid"].is_string(),
+            "invalid candidate snapshot output"
+        );
+        node.prepared_snapshot = Some(candidate.clone());
         return Ok(true);
     }
     let arguments = bindings
@@ -377,6 +432,15 @@ pub(super) fn complete_agent(
             let value = match declaration.source.as_str() {
                 "result.status" => json!(state),
                 "result.succeeded" => json!(true),
+                "result.plan" => {
+                    let plan: Option<String> = tx.query_row(
+                        "SELECT json_extract(effective_json,'$.verified_plan')
+                        FROM runs WHERE id=?1",
+                        [run],
+                        |r| r.get(0),
+                    )?;
+                    plan.map_or(Value::Null, Value::String)
+                }
                 "managed.commit" => {
                     let evidence: String = tx.query_row(
                         "SELECT outcome_json FROM operation_intents WHERE resource_id=?1 AND resource_type='run'
@@ -458,6 +522,26 @@ fn set_node(
     {
         result["integration_inputs"] = commits;
     }
+    if matches!(state, "ready" | "waiting_input")
+        && let Some(candidate) = node.prepared_snapshot.take()
+    {
+        let snapshot = uuid(&candidate, "snapshot_id")?;
+        let commit = crate::service::field(&candidate, "oid")?;
+        let scope:Option<String>=tx.query_row(
+            "SELECT d.execution_id FROM diff_snapshots d JOIN diff_review_artifacts a ON a.snapshot_id=d.id
+             JOIN nodes n ON n.execution_id=d.execution_id WHERE d.id=?1 AND d.head_oid=?2 AND n.id=?3 AND d.status='ready'",
+             params![snapshot,commit,node.id],|r|r.get(0)).optional()?;
+        let execution = scope.context("candidate snapshot is unavailable in this Execution")?;
+        if node.kind == "review" {
+            let review = Uuid::new_v4().to_string();
+            tx.execute("INSERT INTO reviews (id,execution_id,snapshot_id,node_id,state,created_ms,updated_ms)
+                VALUES (?1,?2,?3,?4,'queued',?5,?5) ON CONFLICT(node_id) DO NOTHING",
+                params![review,execution,snapshot,node.id,time])?;
+            result["dispatch_prompt"] = json!("Review the frozen Workflow candidate.");
+        }
+        result["snapshot_id"] = json!(snapshot);
+        result["candidate"] = candidate;
+    }
     let revision: i64 = tx.query_row(
         "UPDATE nodes SET state=?1,revision=revision+1,result_json=?2,finished_ms=?3,ready_at_ms=?4 WHERE id=?5 RETURNING revision",
         params![state,result.to_string(),terminal.then_some(time),due,node.id], |row| row.get(0),
@@ -503,6 +587,60 @@ const ARTIFACT_SCOPE: &str = "FROM artifact_links l
     JOIN workflow_artifact_payloads p ON p.node_id=l.node_id AND p.name=l.name
     JOIN runs r ON r.id=p.producer_run_id AND r.node_id=n.id AND r.state='completed'";
 
+pub(super) fn candidate_artifact(
+    tx: &Transaction<'_>,
+    execution: &str,
+    node: &str,
+    snapshot: &str,
+    producer: (&str, Option<&str>, Option<&str>),
+    value: &Value,
+    time: i64,
+) -> Result<()> {
+    let (name, operation, run) = producer;
+    let payload = serde_json::to_vec(value)?;
+    tx.execute(
+        "INSERT INTO workflow_candidate_artifacts VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            Uuid::new_v4().to_string(),
+            execution,
+            node,
+            name,
+            snapshot,
+            operation,
+            run,
+            payload,
+            store::digest(&payload),
+            time
+        ],
+    )?;
+    Ok(())
+}
+
+fn candidate_payload(
+    db: &Connection,
+    execution: &str,
+    node: &str,
+    name: &str,
+) -> Result<Option<Value>> {
+    let found=db.query_row("SELECT id,snapshot_id,operation_id,run_id,payload,sha256 FROM workflow_candidate_artifacts
+        WHERE execution_id=?1 AND node_id=?2 AND name=?3",params![execution,node,name],|r|Ok((
+            r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,
+            r.get::<_,Vec<u8>>(4)?,r.get::<_,String>(5)?,
+        ))).optional()?;
+    let Some((id, snapshot, operation, run, payload, hash)) = found else {
+        return Ok(None);
+    };
+    ensure!(
+        store::digest(&payload) == hash,
+        "artifact integrity mismatch"
+    );
+    Ok(Some(
+        json!({"execution_id":execution,"node_id":node,"name":name,"artifact_id":id,
+        "snapshot_id":snapshot,"sha256":hash,"bytes":payload.len(),"media_type":"application/json",
+        "producer_run_id":run,"producer_operation_id":operation,"value":serde_json::from_slice::<Value>(&payload)?}),
+    ))
+}
+
 pub(super) fn artifact_query(db: &Connection, method: &str, request: &Value) -> Result<Value> {
     let execution = uuid(request, "execution_id")?;
     match method {
@@ -515,9 +653,12 @@ pub(super) fn artifact_query(db: &Connection, method: &str, request: &Value) -> 
                 .transpose()?;
             let limit = request["limit"].as_i64().unwrap_or(50).clamp(1, 100) as usize;
             let mut statement = db.prepare(&format!(
-                "SELECT n.id||':'||l.name,n.id,l.name,a.id,a.digest,a.bytes,r.id,p.created_ms
-                {ARTIFACT_SCOPE} WHERE e.id=?1 AND n.id||':'||l.name>?2 AND (?4 IS NULL OR n.id=?4)
-                ORDER BY n.id||':'||l.name LIMIT ?3"
+                "SELECT page_key,node_id,name,id,digest,bytes,run_id,created_ms,snapshot,operation FROM (
+                    SELECT n.id||':'||l.name page_key,n.id node_id,l.name,a.id,a.digest,a.bytes,r.id run_id,
+                        p.created_ms,NULL snapshot,NULL operation {ARTIFACT_SCOPE} WHERE e.id=?1
+                    UNION ALL SELECT node_id||':'||name,node_id,name,id,sha256,length(payload),run_id,created_ms,
+                        snapshot_id,operation_id FROM workflow_candidate_artifacts WHERE execution_id=?1)
+                 WHERE page_key>?2 AND (?4 IS NULL OR node_id=?4) ORDER BY page_key LIMIT ?3"
             ))?;
             let mut items = statement
                 .query_map(params![execution, after, limit + 1, node], |row| {
@@ -525,8 +666,8 @@ pub(super) fn artifact_query(db: &Connection, method: &str, request: &Value) -> 
                         json!({"key":row.get::<_,String>(0)?,"node_id":row.get::<_,String>(1)?,
                     "name":row.get::<_,String>(2)?,"artifact_id":row.get::<_,String>(3)?,
                     "sha256":row.get::<_,String>(4)?,"bytes":row.get::<_,u64>(5)?,
-                    "producer_run_id":row.get::<_,String>(6)?,"created_ms":row.get::<_,i64>(7)?,
-                    "media_type":"application/json","execution_id":execution}),
+                    "producer_run_id":row.get::<_,Option<String>>(6)?,"created_ms":row.get::<_,i64>(7)?,
+                    "media_type":"application/json","execution_id":execution,"snapshot_id":row.get::<_,Option<String>>(8)?,"producer_operation_id":row.get::<_,Option<String>>(9)?}),
                     )
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -541,6 +682,9 @@ pub(super) fn artifact_query(db: &Connection, method: &str, request: &Value) -> 
         "artifact.get" => {
             let node = uuid(request, "node_id")?;
             let name = crate::service::field(request, "name")?;
+            if let Some(item) = candidate_payload(db, &execution, &node, name)? {
+                return Ok(item);
+            }
             let (id, digest, size, payload, run): (String, String, usize, Vec<u8>, String) = db
                 .query_row(
                     &format!(
@@ -652,7 +796,7 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
     let mut statement = tx.prepare(
         "SELECT id,kind,state,config_json,ready_at_ms,node_key,COALESCE(result_json,'null'),
         EXISTS(SELECT 1 FROM worktrees w WHERE w.id=nodes.worktree_id AND w.state='needs_attention'),
-        EXISTS(SELECT 1 FROM workflow_node_control c WHERE c.node_id=nodes.id)
+        EXISTS(SELECT 1 FROM workflow_node_control c WHERE c.node_id=nodes.id),inherited_node_id
         FROM nodes WHERE execution_id=?1 ORDER BY node_key",
     )?;
     let mut nodes = statement
@@ -680,8 +824,10 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
                 })?,
                 prepared_prompt: None,
                 prepared_integration: None,
+                prepared_snapshot: None,
                 worktree_uncertain: row.get(7)?,
                 paused: row.get(8)?,
+                inherited_node: row.get(9)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -696,6 +842,13 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
 
     // A locally acknowledged decision can advance the graph while the
     // Scheduler is paused, but readiness waits for current admission.
+    for node in nodes
+        .iter_mut()
+        .filter(|node| node.inherited_node.is_some())
+    {
+        let inherited = node.inherited_node.as_deref().unwrap_or_default();
+        node.result["outputs"] = verified_outputs(tx, inherited)?;
+    }
     if frozen["verified_outputs"] == true {
         for node in nodes
             .iter_mut()
@@ -707,11 +860,23 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
     loop {
         let states: BTreeMap<_, _> = nodes
             .iter()
-            .map(|node| (node.id.clone(), node.state.clone()))
+            .map(|node| {
+                (
+                    node.id.clone(),
+                    if node.inherited_node.is_some() {
+                        "succeeded".to_string()
+                    } else {
+                        node.state.clone()
+                    },
+                )
+            })
             .collect();
         let outputs = nodes
             .iter()
-            .filter(|node| node.state == "succeeded" && node.result["outputs"].is_object())
+            .filter(|node| {
+                (node.state == "succeeded" || node.inherited_node.is_some())
+                    && node.result["outputs"].is_object()
+            })
             .map(|node| (node.key.clone(), node.result["outputs"].clone()))
             .collect();
         let inputs = Inputs {
@@ -947,6 +1112,78 @@ pub(super) fn dispatch(service: &mut Service, ns: &str, method: &str, p: &Value)
                     decision["candidates"] = json!(candidates);
                 }
             }
+            if let Some(review) = workflow_gate_review(tx, &id)? {
+                ensure!(
+                    p["expected_review_revision"] == review["revision"],
+                    "revision_conflict: stale Workflow Review"
+                );
+                let snapshot = uuid(&review, "snapshot_id")?;
+                let review_node = uuid(&review, "node_id")?;
+                let findings = candidate_payload(tx, execution, &review_node, "review_findings")?
+                    .context("invalid_state: Workflow Review artifact missing")?;
+                ensure!(
+                    findings["snapshot_id"] == snapshot
+                        && findings["value"]["snapshot_id"] == snapshot,
+                    "invalid_state: Workflow Review candidate differs"
+                );
+                let test_node: Option<String> = tx
+                    .query_row(
+                        "SELECT n.id FROM node_edges edge JOIN nodes n ON n.id=edge.parent_id
+                    WHERE edge.child_id=?1 AND n.kind='check' AND n.state='succeeded'
+                    AND json_extract(n.result_json,'$.test.snapshot_id')=?2 LIMIT 1",
+                        params![id, snapshot],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let test_node =
+                    test_node.context("invalid_state: candidate has no passed trusted test")?;
+                let test = candidate_payload(tx, execution, &test_node, "test_report")?
+                    .context("invalid_state: trusted test report missing")?;
+                let (head,base,producer,pack,digest):(String,String,String,Vec<u8>,String)=tx.query_row(
+                    "SELECT s.head_oid,s.base_oid,json_extract(o.input_json,'$.node_id'),a.pack,a.pack_digest
+                     FROM diff_snapshots s JOIN diff_review_artifacts a ON a.snapshot_id=s.id
+                     JOIN operation_intents o ON o.id=s.operation_id WHERE s.id=?1 AND s.execution_id=?2 AND s.status='ready'",
+                    params![snapshot,execution],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+                ).context("invalid_state: frozen candidate pack missing")?;
+                let candidate = candidate_payload(tx, execution, &producer, "candidate_snapshot")?
+                    .context("invalid_state: candidate identity artifact missing")?;
+                ensure!(
+                    store::digest(&pack) == digest
+                        && candidate["snapshot_id"] == snapshot
+                        && candidate["value"]["oid"] == head
+                        && candidate["value"]["base_oid"] == base,
+                    "invalid_state: frozen candidate evidence changed"
+                );
+                ensure!(
+                    test["snapshot_id"] == snapshot
+                        && test["value"]["candidate_oid"] == head
+                        && test["value"]["base_oid"] == base
+                        && test["value"]["exit_code"] == 0,
+                    "invalid_state: candidate has no passed trusted test"
+                );
+                let mapped = match action {
+                    "approve" => "approved",
+                    "reject" => "rejected",
+                    _ => "changes_requested",
+                };
+                let review_id = uuid(&review, "id")?;
+
+                let current_execution: i64 = tx.query_row(
+                    "SELECT revision FROM executions WHERE id=?1",
+                    [execution],
+                    |r| r.get(0),
+                )?;
+                ensure!(tx.execute("UPDATE reviews SET state=?1,revision=revision+1,updated_ms=?2 WHERE id=?3 AND state='reviewed'",
+                    params![mapped,time,review_id])?==1,"invalid_state: Workflow Review unavailable");
+                tx.execute("INSERT INTO review_decisions(id,review_id,validation_snapshot_id,expected_revision,
+                    expected_execution_revision,decision,note,state,created_ms,finished_ms)
+                    VALUES (?1,?2,?3,?4,?5,?6,'','applied',?7,?7)",
+                    params![Uuid::new_v4().to_string(),review_id,snapshot,review["revision"].as_i64(),
+                        current_execution,mapped,time])?;
+                decision["review_id"] = json!(review_id);
+                decision["snapshot_id"] = json!(snapshot);
+                decision["review_revision"] = review["revision"].clone();
+            }
             let rev: i64 = tx.query_row(
                 "UPDATE nodes SET state=?1,revision=revision+1,result_json=?2,finished_ms=?3 WHERE id=?4 RETURNING revision",
                 params![state,decision.to_string(),time,id],|row| row.get(0),
@@ -967,8 +1204,29 @@ pub(super) fn dispatch(service: &mut Service, ns: &str, method: &str, p: &Value)
     }
 }
 
+fn workflow_gate_review(db: &Connection, id: &str) -> Result<Option<Value>> {
+    let policy: Option<String> = db.query_row(
+        "SELECT json_extract(config_json,'$.gate_policy') FROM nodes WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    if policy.as_deref() != Some("review_approval") {
+        return Ok(None);
+    }
+    let review=db.query_row("SELECT r.id,r.snapshot_id,r.revision,r.state,r.node_id FROM nodes n
+        JOIN node_edges d ON d.child_id=n.id AND d.execution_id=n.execution_id
+        JOIN reviews r ON r.node_id=d.parent_id AND r.execution_id=n.execution_id
+        JOIN diff_snapshots ds ON ds.id=r.snapshot_id AND ds.execution_id=n.execution_id AND ds.status='ready'
+        WHERE n.id=?1 AND r.snapshot_id=json_extract(n.result_json,'$.snapshot_id') ORDER BY r.id LIMIT 1",
+        [id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"snapshot_id":r.get::<_,String>(1)?,
+            "revision":r.get::<_,i64>(2)?,"state":r.get::<_,String>(3)?,"node_id":r.get::<_,String>(4)?}))).optional()?;
+    Ok(Some(review.context(
+        "invalid_state: no Review for Workflow candidate",
+    )?))
+}
+
 fn gate(db: &Connection, id: &str) -> Result<Value> {
-    db.query_row(
+    let mut item = db.query_row(
         "SELECT e.id,t.project_id,n.state,n.revision,n.ready_at_ms,n.result_json,e.desired_state,r.revoked_ms IS NOT NULL
          FROM nodes n JOIN executions e ON e.id=n.execution_id JOIN tasks t ON t.id=e.task_id
          JOIN workflow_revisions r ON r.id=e.workflow_revision_id
@@ -981,7 +1239,13 @@ fn gate(db: &Connection, id: &str) -> Result<Value> {
                       "state":row.get::<_,String>(2)?,"revision":row.get::<_,i64>(3)?,"deadline_ms":row.get::<_,i64>(4)?,
                       "result":result,"desired_state":row.get::<_,String>(6)?,"revoked":row.get::<_,bool>(7)?}))
         },
-    ).optional()?.context("invalid_state: operator gate not found")
+    ).optional()?.context("invalid_state: operator gate not found")?;
+    if item["state"] == "waiting_input"
+        && let Some(review) = workflow_gate_review(db, id)?
+    {
+        item["review"] = review;
+    }
+    Ok(item)
 }
 
 pub(super) fn control(service: &mut Service, ns: &str, method: &str, p: &Value) -> Result<Value> {
@@ -1103,4 +1367,59 @@ pub(super) fn node_control(
             })?;
         Ok(json!({"id":node,"execution_id":execution,"paused":pause,"revision":revision}))
     })
+}
+
+pub(super) fn inherit_planner(
+    tx: &Transaction<'_>,
+    execution: &str,
+    parent: &str,
+    selected: &Value,
+    now: i64,
+) -> Result<()> {
+    let chosen: std::collections::BTreeSet<String> = serde_json::from_value(selected.clone())?;
+    let mut statement = tx.prepare(
+        "SELECT node_key FROM nodes WHERE execution_id=?1 AND kind='agent'
+         AND json_extract(config_json,'$.workspace')='branch_write' ORDER BY node_key",
+    )?;
+    let writers = statement
+        .query_map([execution], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+    ensure!(
+        !writers.is_empty() && chosen == writers,
+        "invalid_state: selective retry currently requires selecting every Implementer"
+    );
+    let (node,source,project):(String,String,String)=tx.query_row(
+        "SELECT next.id,old.id,t.project_id FROM executions e
+          JOIN executions prior ON prior.id=e.parent_execution_id AND prior.id=?2 AND prior.task_id=e.task_id
+          JOIN tasks t ON t.id=e.task_id JOIN nodes next ON next.execution_id=e.id
+          JOIN nodes old ON old.execution_id=prior.id AND old.node_key=next.node_key
+          AND old.agent_revision_id=next.agent_revision_id
+          WHERE e.id=?1 AND e.workflow_revision_id=prior.workflow_revision_id AND e.base_oid=prior.base_oid
+          AND e.primary_worktree_id=prior.primary_worktree_id
+          AND json_extract(e.frozen_json,'$.workflow_inputs')=json_extract(prior.frozen_json,'$.workflow_inputs')
+          AND json_extract(e.frozen_json,'$.spec')=json_extract(prior.frozen_json,'$.spec')
+          AND next.kind='agent' AND old.state='succeeded' AND old.inherited_node_id IS NULL
+          AND json_extract(next.config_json,'$.workspace')='snapshot_read'
+          AND NOT EXISTS(SELECT 1 FROM node_edges d WHERE d.child_id=next.id)
+          AND EXISTS(SELECT 1 FROM json_each(next.config_json,'$.outputs') a WHERE json_extract(a.value,'$.source')='result.plan')",
+        params![execution,parent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).context("invalid_state: no Planner artifact with unchanged inputs and policy")?;
+    let outputs = verified_outputs(tx, &source)?;
+    ensure!(
+        outputs.as_object().is_some_and(|items| !items.is_empty()),
+        "invalid_state: Planner artifact integrity failed"
+    );
+    let revision:i64=tx.query_row("UPDATE nodes SET state='skipped',inherited_node_id=?2,finished_ms=?3,
+        revision=revision+1,result_json=json_object('reason_code','verified_plan_reused','source_node_id',?2) WHERE id=?1 RETURNING revision",
+        params![node,source,now],|r|r.get(0))?;
+    store::event(
+        tx,
+        "workflow.node_reused",
+        "node",
+        &node,
+        revision,
+        &project,
+        &json!({"source_node_id":source,"parent_execution_id":parent,"selected_nodes":selected}),
+    )?;
+    Ok(())
 }

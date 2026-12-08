@@ -126,6 +126,9 @@ impl Service {
             "artifact.list" | "artifact.get" => {
                 crate::workflow_runtime::artifact_query(&self.db, method, p)
             }
+            "integration.edit.begin" | "integration.edit.submit" | "integration.edit.cancel" => {
+                crate::workflow_integration::conflict_control(self, namespace, method, p)
+            }
             "node.pause" | "node.resume" => {
                 crate::workflow_runtime::node_control(self, namespace, method, p)
             }
@@ -149,13 +152,35 @@ impl Service {
             ),
             "service.status" => {
                 let reason = self.production_block_reason()?;
+                let account_wait = if self.production_dispatch {
+                    crate::recovery::production_account_wait(&self.db)?
+                } else {
+                    None
+                };
                 Ok(
                     json!({"instance_id":self.epoch,"phase":"ready","agent_execution_enabled":reason.is_none(),
                     "execution_block_reason":reason,"fixture_provider":self.fixture_provider,
                     "codex_production_parallelism":{"max_app_servers_per_account":1,
-                      "reason_code":"dedicated_codex_home_single_owner"},
+                      "reason_code":"dedicated_codex_home_single_owner","wait_reason":account_wait},
                     "host_resources":crate::containment::current_capabilities()}),
                 )
+            }
+            "execution.get" => {
+                let mut execution =
+                    crate::tasks::read_execution(&self.db, &uuid(p, "execution_id")?)?;
+                if self.production_dispatch
+                    && let Some(reason) = crate::recovery::production_account_wait(&self.db)?
+                    && let Some(nodes) = execution["nodes"].as_array_mut()
+                {
+                    for node in nodes.iter_mut().filter(|node| {
+                        node["state"] == "ready"
+                            && node["paused"] == false
+                            && matches!(node["kind"].as_str(), Some("agent" | "review"))
+                    }) {
+                        node["dispatch_wait_reason"] = json!(reason);
+                    }
+                }
+                Ok(execution)
             }
             "service.stop" => {
                 ensure!(

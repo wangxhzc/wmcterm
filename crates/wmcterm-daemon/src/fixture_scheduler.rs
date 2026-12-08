@@ -30,6 +30,7 @@ fn seed_scheduler_across_projects(projects: usize) -> Result<Connection> {
     db.execute_batch(include_str!("0005.sql"))?;
     db.execute_batch(include_str!("0007.sql"))?;
     db.execute_batch(include_str!("0008.sql"))?;
+    db.execute_batch(include_str!("0009.sql"))?;
     db.execute(
         "INSERT INTO service_meta VALUES (1,'fixture-db','epoch',0)",
         [],
@@ -161,6 +162,37 @@ fn dag_claims_distinct_writers_and_keeps_settled_nodes_on_restart() -> Result<()
         )?,
         interrupted.run
     );
+    Ok(())
+}
+
+#[test]
+fn account_slot_is_claimed_atomically_and_retained_until_scope_is_proven() -> Result<()> {
+    let mut db = seed_scheduler_across_projects(1)?;
+    enqueue_fixture(&db, "first", "project", "agent-v1", 5)?;
+    enqueue_fixture(&db, "other", "project", "agent-v1", 1)?;
+    let first =
+        super::claim_for_provider(&mut db, "epoch", 1, "", "fake", true)?.expect("account slot");
+    assert_eq!(
+        crate::recovery::production_account_wait(&db)?,
+        Some("provider_account_busy")
+    );
+    assert!(super::claim_for_provider(&mut db, "epoch", 2, "", "fake", true)?.is_none());
+    db.execute(r#"INSERT INTO operation_intents(id,kind,resource_type,resource_id,daemon_epoch,generation,state,input_json,created_ms,updated_ms)
+        VALUES ('start','runner.launch','run',?1,'epoch',?2,'dispatching','{"effect_boundary":"production_online"}',0,0)"#,
+        params![first.run,first.generation])?;
+    crate::recovery::quarantine_previous_epoch(&mut db, "new")?;
+    assert_eq!(
+        crate::recovery::production_account_wait(&db)?,
+        Some("provider_account_scope_unverified")
+    );
+    assert!(super::claim_for_provider(&mut db, "new", 3, "", "fake", true)?.is_none());
+    db.execute(
+        "UPDATE runs SET process_json=json_object('restart_scope_empty',1) WHERE id=?1",
+        [first.run],
+    )?;
+    let other = super::claim_for_provider(&mut db, "new", 4, "", "fake", true)?
+        .expect("proved empty scope");
+    assert_eq!(other.node, "other");
     Ok(())
 }
 

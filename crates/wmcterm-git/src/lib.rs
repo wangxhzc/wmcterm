@@ -13,8 +13,9 @@ use std::{fs, thread};
 
 mod diff;
 pub use diff::{
-    Comparison, FrozenDiff, ReviewArtifact, WorkflowCommit, WorkflowMerge, WorkflowMergeInput,
-    freeze, materialize_review, merge_workflow_commits, publish_workflow_commit,
+    Comparison, ConflictResolution, FrozenDiff, ReviewArtifact, WorkflowCommit, WorkflowMerge,
+    WorkflowMergeInput, freeze, freeze_workflow_candidate, materialize_review,
+    merge_workflow_commits, publish_workflow_commit,
 };
 
 const MAX_OUTPUT: u64 = 2 * 1024 * 1024;
@@ -126,17 +127,58 @@ fn run_io(
         out.len() as u64 <= limit && err.len() as u64 <= MAX_OUTPUT,
         "Git output exceeds limit"
     );
-    ensure!(
-        status.success(),
-        "Git failed: {}",
-        String::from_utf8_lossy(&err).trim()
-    );
+    if !status.success() {
+        return Err(GitCommandFailure {
+            code: status.code(),
+            stderr: String::from_utf8_lossy(&err).trim().to_owned(),
+        }
+        .into());
+    }
     if let Some(input) = input {
         input
             .join()
             .map_err(|_| anyhow::anyhow!("Git input writer failed"))??;
     }
     Ok((out, false))
+}
+
+#[derive(Debug)]
+struct GitCommandFailure {
+    code: Option<i32>,
+    stderr: String,
+}
+impl std::fmt::Display for GitCommandFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Git failed: {}", self.stderr)
+    }
+}
+impl std::error::Error for GitCommandFailure {}
+
+/// Execute the fixed whitespace/conflict-marker recipe without interpreting project code.
+pub fn candidate_diff_check(repo: &Repository, base: &str, candidate: &str) -> Result<i32> {
+    ensure!(
+        resolve_commit(&repo.root, base)? == base
+            && resolve_commit(&repo.root, candidate)? == candidate,
+        "expected fixed candidate identities"
+    );
+    match git(
+        &repo.root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--check",
+            base,
+            candidate,
+            "--",
+        ],
+    ) {
+        Ok(_) => Ok(0),
+        Err(error) => error
+            .downcast_ref::<GitCommandFailure>()
+            .and_then(|failure| failure.code)
+            .ok_or(error),
+    }
 }
 
 fn git(path: &Path, args: &[&str]) -> Result<Vec<u8>> {

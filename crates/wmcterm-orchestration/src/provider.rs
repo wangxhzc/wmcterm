@@ -373,6 +373,7 @@ impl AgentProvider for FakeProvider {
                 Capability::ThreadResume,
                 Capability::TurnStart,
                 Capability::TurnInterrupt,
+                Capability::ReviewStart,
                 Capability::CommandApproval,
                 Capability::UserInput,
             ]

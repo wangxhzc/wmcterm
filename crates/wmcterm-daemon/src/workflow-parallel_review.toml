@@ -1,0 +1,84 @@
+schema = 1
+key = "parallel_review"
+name = "Parallel candidate review"
+max_parallel = 2
+
+[inputs.spec]
+type = "string"
+required = true
+
+[[nodes]]
+id = "plan"
+kind = "agent"
+workspace = "snapshot_read"
+agent = "planner@1"
+prompt = "Plan the task: {{ inputs.spec }}. Return only a JSON object with a steps array of 1 to 8 strings."
+[nodes.outputs.plan]
+type = "string"
+source = "result.plan"
+
+[[nodes]]
+id = "left"
+kind = "agent"
+workspace = "branch_write"
+agent = "implementer@1"
+needs = ["plan"]
+prompt = "Implement the left portion of {{ inputs.spec }}. Advisory plan: {{ node_inputs.plan }}"
+[nodes.inputs]
+plan = { ref = "nodes.plan.outputs.plan" }
+[nodes.outputs.commit]
+type = "git_commit"
+source = "managed.commit"
+
+[[nodes]]
+id = "right"
+kind = "agent"
+workspace = "branch_write"
+agent = "implementer@1"
+needs = ["plan"]
+prompt = "Implement the right portion of {{ inputs.spec }}. Advisory plan: {{ node_inputs.plan }}"
+[nodes.inputs]
+plan = { ref = "nodes.plan.outputs.plan" }
+[nodes.outputs.commit]
+type = "git_commit"
+source = "managed.commit"
+
+[[nodes]]
+id = "integrate"
+kind = "integrate"
+workspace = "branch_write"
+needs = ["left", "right"]
+[nodes.inputs]
+left = { ref = "nodes.left.outputs.commit" }
+right = { ref = "nodes.right.outputs.commit" }
+
+[nodes.outputs.snapshot]
+type = "snapshot"
+source = "managed.snapshot"
+
+[[nodes]]
+id = "test"
+kind = "check"
+workspace = "snapshot_read"
+check = "git-diff-check"
+needs = ["integrate"]
+[nodes.inputs]
+snapshot = { ref = "nodes.integrate.outputs.snapshot" }
+
+[[nodes]]
+id = "review"
+kind = "review"
+workspace = "snapshot_read"
+agent = "reviewer@1"
+needs = ["integrate"]
+[nodes.inputs]
+snapshot = { ref = "nodes.integrate.outputs.snapshot" }
+
+[[nodes]]
+id = "approve"
+kind = "gate"
+workspace = "none"
+gate = "review_approval"
+needs = ["test", "review"]
+[nodes.inputs]
+snapshot = { ref = "nodes.integrate.outputs.snapshot" }

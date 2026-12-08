@@ -147,7 +147,8 @@ pub(super) fn reviewer_policy(definition: &AgentDefinition) -> Result<()> {
 
 pub(super) fn claim(tx: &Transaction<'_>, node: &str, run: &str, time: i64) -> Result<Target> {
     let target=tx.query_row("SELECT r.id,r.snapshot_id,a.commit_oid FROM reviews r JOIN diff_review_artifacts a ON a.snapshot_id=r.snapshot_id
-        WHERE r.node_id=?1 AND r.state='queued'",[node],|r|Ok(Target{id:r.get(0)?,snapshot:r.get(1)?,commit:r.get(2)?}))?;
+        JOIN diff_snapshots d ON d.id=r.snapshot_id AND d.execution_id=r.execution_id
+        WHERE r.node_id=?1 AND r.state='queued' AND d.status='ready'",[node],|r|Ok(Target{id:r.get(0)?,snapshot:r.get(1)?,commit:r.get(2)?}))?;
     tx.execute("UPDATE reviews SET state='running',run_id=?2,updated_ms=?3,revision=revision+1 WHERE id=?1",
         params![target.id,run,time])?;
     Ok(target)
@@ -343,7 +344,7 @@ pub(super) fn decide(
         ensure!(note.len() <= 4096, "invalid_request");
         let (version,execution_version,include):(i64,i64,bool)=tx.query_row("SELECT r.revision,e.revision,s.include_untracked
             FROM reviews r JOIN executions e ON e.id=r.execution_id JOIN diff_snapshots s ON s.id=r.snapshot_id
-            WHERE r.id=?1 AND r.snapshot_id=?2 AND r.execution_id=?3 AND r.state='reviewed' AND e.state='awaiting_review'",
+            WHERE r.id=?1 AND r.snapshot_id=?2 AND r.execution_id=?3 AND r.state='reviewed' AND e.state='awaiting_review' AND json_extract(e.frozen_json,'$.workflow_failure') IS NULL",
             params![id,snapshot,execution],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         revision(p, version)?;
         ensure!(

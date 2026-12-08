@@ -169,18 +169,20 @@ impl Supervisor<'_> {
                 && self.claim.path.canonicalize()? == self.claim.path,
             "managed worktree path changed"
         );
-        let (expected_repo, branch, base, new_branch) = {
+        let (expected_repo, branch, base, new_branch, planner_base) = {
             let service = self.service.lock().unwrap();
             let repo = crate::service::repository(&service.db, &self.claim.project)?;
-            let (branch, base, new_branch): (String, String, bool) = service.db.query_row(
-                "SELECT w.branch_ref,e.base_oid,COALESCE(json_extract(n.config_json,'$.workspace')='branch_write',0) FROM worktrees w
+            let (branch, base, new_branch, planner_base): (String, String, bool, bool) = service.db.query_row(
+                "SELECT w.branch_ref,e.base_oid,COALESCE(json_extract(n.config_json,'$.workspace')='branch_write',0),
+                    COALESCE(json_extract(n.config_json,'$.workspace')='snapshot_read' AND n.kind='agent',0)
+                    FROM worktrees w
                  JOIN nodes n ON n.worktree_id=w.id JOIN executions e ON e.id=n.execution_id
                  JOIN tasks t ON t.id=e.task_id AND t.project_id=w.project_id
                  WHERE w.id=?1 AND e.id=?2 AND n.id=?3 AND w.state='ready'",
                 params![self.claim.worktree, self.claim.execution, self.claim.node],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?,row.get(3)?)),
             )?;
-            (repo, branch, base, new_branch)
+            (repo, branch, base, new_branch, planner_base)
         };
         let linked = wmcterm_git::discover(&self.claim.path)?;
         if linked.identity != expected_repo.identity
@@ -193,7 +195,7 @@ impl Supervisor<'_> {
         {
             return Ok(Outcome::Failed("frozen_worktree_changed"));
         }
-        if new_branch && !wmcterm_git::worktree_clean(&self.claim.path)? {
+        if (new_branch || planner_base) && !wmcterm_git::worktree_clean(&self.claim.path)? {
             return Ok(Outcome::Failed("branch_worktree_modified_before_dispatch"));
         }
         let launch_evidence = dispatch.launch_evidence(&self.claim.run)?;
@@ -251,6 +253,17 @@ impl Supervisor<'_> {
             })?;
         }
         exit.context("verify runner exit and empty scope")?;
+        if matches!(
+            outcome,
+            Ok(Outcome::Completed | Outcome::CompletedAtTokenBudget)
+        ) && self.claim.definition.role == "planner"
+        {
+            let valid = self
+                .transaction(|tx| persist_plan(tx, &self.claim.node, &self.claim.run, &session))?;
+            if !valid {
+                return Ok(Outcome::Failed("invalid_planner_output"));
+            }
+        }
         if matches!(
             outcome,
             Ok(Outcome::Completed | Outcome::CompletedAtTokenBudget)
@@ -826,6 +839,58 @@ pub(super) fn control(
         tx.execute("UPDATE runs SET revision=revision+1 WHERE id=?1", [&run])?;
         Ok(json!({"id":run,"revision":revision+1,"operation_id":intent,"state":state}))
     })
+}
+
+fn persist_plan(tx: &Transaction<'_>, node: &str, run: &str, session: &str) -> Result<bool> {
+    let configured: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM nodes JOIN json_each(config_json,'$.outputs') output
+        WHERE nodes.id=?1 AND json_extract(output.value,'$.source')='result.plan')",
+        [node],
+        |r| r.get(0),
+    )?;
+    if !configured {
+        return Ok(true);
+    }
+    let mut statement=tx.prepare("SELECT json_extract(event_json,'$.item_id'),json_extract(event_json,'$.delta')
+        FROM events WHERE kind='run.output' AND object_id=?1 AND json_extract(event_json,'$.session_id')=?2
+        ORDER BY seq LIMIT 128")?;
+    let mut rows = statement.query(params![run, session])?;
+    let mut current = String::new();
+    let mut plan = String::new();
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        count += 1;
+        let item: String = row.get(0)?;
+        if item != current {
+            current = item;
+            plan.clear();
+        }
+        let delta: String = row.get(1)?;
+        plan.push_str(&delta);
+        if plan.len() > 8192 || count == 128 {
+            return Ok(false);
+        }
+    }
+    let Ok(document) = serde_json::from_str::<Value>(&plan) else {
+        return Ok(false);
+    };
+    let Some(steps) = document["steps"].as_array() else {
+        return Ok(false);
+    };
+    if document.as_object().is_none_or(|object| object.len() != 1)
+        || !(1..=8).contains(&steps.len())
+        || !steps.iter().all(|item| {
+            item.as_str()
+                .is_some_and(|text| !text.trim().is_empty() && text.len() <= 512)
+        })
+    {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE runs SET effective_json=json_set(effective_json,'$.verified_plan',?2) WHERE id=?1",
+        params![run, serde_json::to_string(&document)?],
+    )?;
+    Ok(true)
 }
 
 struct ReviewCheckout(std::path::PathBuf);

@@ -402,7 +402,15 @@ pub(super) fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Va
         [&task_id],
         |r| r.get(0),
     )?;
-    ensure!(!has_unknown, "ambiguous_external_effect");
+    let unknown_git: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operation_intents o JOIN nodes n ON n.id=o.resource_id
+        JOIN executions e ON e.id=n.execution_id WHERE e.task_id=?1 AND o.resource_type='node'
+        AND o.kind IN ('workflow.integrate','workflow.integrate.resolve','workflow.check')
+        AND o.state IN ('dispatching','uncertain'))",
+        [&task_id],
+        |r| r.get(0),
+    )?;
+    ensure!(!has_unknown && !unknown_git, "ambiguous_external_effect");
     let parent = if retry {
         let id = uuid(p, "parent_execution_id")?;
         ensure!(
@@ -490,6 +498,11 @@ pub(super) fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Va
         "worktree binding does not match Git metadata"
     );
     let oid = wmcterm_git::resolve_commit(&dir, "HEAD")?;
+    let selected = p.get("selected_nodes").filter(|value| !value.is_null());
+    ensure!(
+        selected.is_none() || parent.is_some() && plan.is_some(),
+        "invalid_state: selective retry requires a prior Workflow Execution"
+    );
     let execution = Uuid::new_v4().to_string();
     let node = plan
         .as_ref()
@@ -509,6 +522,9 @@ pub(super) fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Va
         input["verified_outputs"] = json!(true);
         input["soft_token_budget"] = json!(plan.soft_token_budget);
         input["resources"] = json!(plan.resources);
+        if let Some(selected) = selected {
+            input["selected_retry_nodes"] = selected.clone();
+        }
     }
     tx.execute("INSERT INTO executions (id,task_id,workflow_revision_id,execution_no,primary_worktree_id,parent_execution_id,base_oid,frozen_json,
           state,desired_state,not_before_ms,created_ms)
@@ -516,6 +532,15 @@ pub(super) fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Va
         params![execution,task_id,workflow,worktree,parent,oid,input.to_string(),due,timestamp])?;
     if let Some(plan) = &plan {
         plan.insert_nodes(tx, &execution, &worktree, &dir, due)?;
+        if let Some(selected) = selected {
+            crate::workflow_runtime::inherit_planner(
+                tx,
+                &execution,
+                parent.as_deref().unwrap_or_default(),
+                selected,
+                timestamp,
+            )?;
+        }
     } else {
         tx.execute("INSERT INTO nodes (id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
         VALUES (?1,?2,'agent',?3,?4,'agent','ready','{}',?5)",params![node,execution,worktree,agent,due])?;
@@ -584,7 +609,10 @@ fn cancel(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
     );
     let changed=tx.execute("UPDATE executions SET desired_state='cancel',state='cancelled',revision=revision+1,finished_ms=?1
         WHERE id=?2 AND NOT EXISTS(SELECT 1 FROM runs r JOIN nodes n ON n.id=r.node_id
-         WHERE n.execution_id=?2 AND r.state IN ('claimed','starting','running','waiting_input','stopping','uncertain'))",
+         WHERE n.execution_id=?2 AND r.state IN ('claimed','starting','running','waiting_input','stopping','uncertain'))
+         AND NOT EXISTS(SELECT 1 FROM operation_intents o JOIN nodes n ON n.id=o.resource_id
+            WHERE n.execution_id=?2 AND o.resource_type='node' AND o.kind IN ('workflow.integrate','workflow.integrate.resolve','workflow.check')
+            AND o.state IN ('dispatching','uncertain'))",
         params![timestamp,execution])?;
     ensure!(
         changed == 1,
@@ -598,6 +626,10 @@ fn cancel(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
     tx.execute("UPDATE nodes SET state='cancelled',revision=revision+1,finished_ms=?1 WHERE execution_id=?2
         AND state IN ('pending','ready','waiting_input','blocked')", params![timestamp,execution])?;
     crate::workflow_runtime::settle_unstarted(tx, &execution, timestamp)?;
+    tx.execute("UPDATE operation_intents SET state='failed',outcome_json=json_object('reason','execution_cancelled'),updated_ms=?2
+        WHERE resource_type='node' AND resource_id IN (SELECT id FROM nodes WHERE execution_id=?1)
+        AND kind IN ('workflow.conflict.edit','workflow.integrate.resolve') AND state='planned'",
+        params![execution,timestamp])?;
     tx.execute("UPDATE tasks SET state='cancelled',desired_state='cancel',revision=revision+1,updated_ms=?1 WHERE id=?2",
         params![timestamp,id])?;
     let event = store::event(
@@ -614,7 +646,7 @@ fn cancel(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
     )
 }
 
-fn read_execution(db: &Connection, id: &str) -> Result<Value> {
+pub(super) fn read_execution(db: &Connection, id: &str) -> Result<Value> {
     let mut value=db.query_row("SELECT task_id,workflow_revision_id,primary_worktree_id,base_oid,state,revision,not_before_ms,
         json_extract(frozen_json,'$.workflow_failure') IS NOT NULL,
         EXISTS(SELECT 1 FROM workflow_execution_control c WHERE c.execution_id=executions.id)
@@ -622,7 +654,12 @@ fn read_execution(db: &Connection, id: &str) -> Result<Value> {
             "workflow_revision_id":r.get::<_,String>(1)?,"primary_worktree_id":r.get::<_,Option<String>>(2)?,
             "base_oid":r.get::<_,String>(3)?,"state":r.get::<_,String>(4)?,"revision":r.get::<_,i64>(5)?,
             "not_before_ms":r.get::<_,i64>(6)?,"workflow":r.get::<_,bool>(7)?,"paused":r.get::<_,bool>(8)?})))?;
-    let mut stmt=db.prepare("SELECT id,node_key,worktree_id,agent_revision_id,state,kind,revision,COALESCE(result_json,'null'),EXISTS(SELECT 1 FROM workflow_node_control c WHERE c.node_id=nodes.id) FROM nodes WHERE execution_id=?1 ORDER BY node_key")?;
+    let mut stmt=db.prepare("SELECT id,node_key,worktree_id,agent_revision_id,state,kind,revision,COALESCE(result_json,'null'),EXISTS(SELECT 1 FROM workflow_node_control c WHERE c.node_id=nodes.id),
+        (SELECT id FROM operation_intents o WHERE o.resource_id=nodes.id AND o.resource_type='node'
+          AND o.kind IN ('workflow.conflict.edit','workflow.integrate.resolve') AND o.state='planned' LIMIT 1),
+        (SELECT kind FROM operation_intents o WHERE o.resource_id=nodes.id AND o.resource_type='node'
+          AND o.kind IN ('workflow.conflict.edit','workflow.integrate.resolve') AND o.state='planned' LIMIT 1),inherited_node_id,json_extract(config_json,'$.workspace')
+        FROM nodes WHERE execution_id=?1 ORDER BY node_key")?;
     if value["workflow"] == true {
         value["resource_budget"] = db.query_row(
             "SELECT COALESCE(json_extract(frozen_json,'$.resources'),'null') FROM executions WHERE id=?1",
@@ -654,7 +691,8 @@ fn read_execution(db: &Connection, id: &str) -> Result<Value> {
     value["nodes"]=json!(stmt.query_map([id],|r| Ok(json!({"id":r.get::<_,String>(0)?,"key":r.get::<_,String>(1)?,
         "worktree_id":r.get::<_,Option<String>>(2)?,"agent_revision_id":r.get::<_,Option<String>>(3)?,
         "state":r.get::<_,String>(4)?,"kind":r.get::<_,String>(5)?,"revision":r.get::<_,i64>(6)?,
-        "paused":r.get::<_,bool>(8)?,
+        "paused":r.get::<_,bool>(8)?,"conflict_edit_id":r.get::<_,Option<String>>(9)?,
+        "conflict_edit_kind":r.get::<_,Option<String>>(10)?,"inherited_node_id":r.get::<_,Option<String>>(11)?,"workspace":r.get::<_,Option<String>>(12)?,
         "result": serde_json::from_str::<Value>(&r.get::<_,String>(7)?).map_err(|error|
             rusqlite::Error::FromSqlConversionFailure(7,rusqlite::types::Type::Text,Box::new(error)))?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
     let mut stmt = db.prepare("SELECT parent_id,child_id FROM node_edges WHERE execution_id=?1 ORDER BY parent_id,child_id")?;

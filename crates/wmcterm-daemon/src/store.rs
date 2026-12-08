@@ -45,7 +45,7 @@ pub(super) fn is_storage_error(error: &anyhow::Error) -> bool {
 }
 
 pub fn open(path: &Path, epoch: &str) -> Result<Connection> {
-    open_at(path, epoch, 8)
+    open_at(path, epoch, 9)
 }
 
 fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
@@ -56,7 +56,7 @@ fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        (0..=target).contains(&version) && target <= 8,
+        (0..=target).contains(&version) && target <= 9,
         "unsupported database version {version}"
     );
     let checksum = digest(SCHEMA.as_bytes());
@@ -227,6 +227,27 @@ fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
             ensure!(
                 recorded == checksum,
                 "database migration 8 checksum mismatch"
+            );
+        }
+    }
+    if target >= 9 {
+        let checksum = digest(include_str!("0009.sql").as_bytes());
+        if version < 9 {
+            tx.execute_batch(include_str!("0009.sql"))?;
+            tx.execute(
+                "INSERT INTO schema_migrations VALUES (9,?1,?2)",
+                params![checksum, now()],
+            )?;
+            tx.pragma_update(None, "user_version", 9)?;
+        } else {
+            let recorded: String = tx.query_row(
+                "SELECT checksum FROM schema_migrations WHERE version=9",
+                [],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                recorded == checksum,
+                "database migration 9 checksum mismatch"
             );
         }
     }
@@ -439,7 +460,7 @@ mod tests {
         assert_eq!(stream(&db)?, database_id);
         assert_eq!(
             db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))?,
-            8
+            9
         );
         assert_eq!(
             db.query_row(

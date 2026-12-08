@@ -11883,7 +11883,7 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 self.orchestration_view = Some(view.clone());
                 use orchestration_browser::View;
                 let interval = match view {
-                    View::Run { follow: true, .. } => Some(2),
+                    View::Run { follow: true, .. } | View::Review { .. } => Some(2),
                     View::WorkflowDag { .. } | View::WorkflowNode { .. } => Some(1),
                     _ => None,
                 };

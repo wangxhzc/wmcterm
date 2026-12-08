@@ -1,0 +1,70 @@
+schema = 1
+key = "serial_review"
+name = "Serial candidate review"
+max_parallel = 1
+
+[inputs.spec]
+type = "string"
+required = true
+
+[[nodes]]
+id = "plan"
+kind = "agent"
+workspace = "snapshot_read"
+agent = "planner@1"
+prompt = "Plan the task: {{ inputs.spec }}. Return only a JSON object with a steps array of 1 to 8 strings."
+[nodes.outputs.plan]
+type = "string"
+source = "result.plan"
+
+[[nodes]]
+id = "implement"
+kind = "agent"
+workspace = "branch_write"
+agent = "implementer@1"
+needs = ["plan"]
+prompt = "Implement the implement portion of {{ inputs.spec }}. Advisory plan: {{ node_inputs.plan }}"
+[nodes.inputs]
+plan = { ref = "nodes.plan.outputs.plan" }
+[nodes.outputs.commit]
+type = "git_commit"
+source = "managed.commit"
+
+[[nodes]]
+id = "integrate"
+kind = "integrate"
+workspace = "branch_write"
+needs = ["implement"]
+[nodes.inputs]
+implement = { ref = "nodes.implement.outputs.commit" }
+
+[nodes.outputs.snapshot]
+type = "snapshot"
+source = "managed.snapshot"
+
+[[nodes]]
+id = "test"
+kind = "check"
+workspace = "snapshot_read"
+check = "git-diff-check"
+needs = ["integrate"]
+[nodes.inputs]
+snapshot = { ref = "nodes.integrate.outputs.snapshot" }
+
+[[nodes]]
+id = "review"
+kind = "review"
+workspace = "snapshot_read"
+agent = "reviewer@1"
+needs = ["integrate"]
+[nodes.inputs]
+snapshot = { ref = "nodes.integrate.outputs.snapshot" }
+
+[[nodes]]
+id = "approve"
+kind = "gate"
+workspace = "none"
+gate = "review_approval"
+needs = ["test", "review"]
+[nodes.inputs]
+snapshot = { ref = "nodes.integrate.outputs.snapshot" }

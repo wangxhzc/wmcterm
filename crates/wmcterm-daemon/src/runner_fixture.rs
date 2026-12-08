@@ -228,7 +228,11 @@ impl FixtureHost {
                                     thread: "fake-thread".into(),
                                     turn: "fake-turn".into(),
                                     item: "fake-item".into(),
-                                    delta: "Fake provider completed.".into(),
+                                    delta: if claim.definition.role == "planner" {
+                                        json!({"steps":["Inspect fixture inputs","Produce the requested change"]}).to_string()
+                                    } else {
+                                        "Fake provider completed.".into()
+                                    },
                                 }
                             },
                             Event::TurnEnded {

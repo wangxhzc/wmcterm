@@ -189,6 +189,23 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
                 "workflow_revision_id":workflow,"inputs":serde_json::from_str::<Value>(&definition_source(file)?)?,
                 "idempotency_key":key}),
         )?,
+        (
+            "workflow",
+            [
+                "retry-select",
+                task,
+                prior,
+                revision,
+                workflow,
+                file,
+                nodes @ ..,
+            ],
+        ) if !nodes.is_empty() => rpc(
+            "task.retry",
+            json!({"task_id":task,"parent_execution_id":prior,"expected_revision":revision.parse::<i64>()?,
+                "workflow_revision_id":workflow,"inputs":serde_json::from_str::<Value>(&definition_source(file)?)?,
+                "selected_nodes":nodes,"idempotency_key":key}),
+        )?,
         ("schedule", ["create", project, workflow, interval, first_due, file]) => rpc(
             "schedule.create",
             json!({"project_id":project,"workflow_revision_id":workflow,"interval_ms":interval.parse::<i64>()?,
@@ -218,11 +235,15 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
             json!({"schedule_id":id,"expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
         )?,
         ("gate", ["get", node]) => rpc("gate.get", json!({"node_id":node}))?,
-        ("gate", ["resolve", node, execution, revision, decision]) => rpc(
-            "gate.resolve",
-            json!({"node_id":node,"execution_id":execution,"expected_revision":revision.parse::<i64>()?,
-                "decision":decision,"idempotency_key":key}),
-        )?,
+        ("gate", ["resolve", node, execution, revision, decision, review @ ..])
+            if review.len() <= 1 =>
+        {
+            rpc(
+                "gate.resolve",
+                json!({"node_id":node,"execution_id":execution,"expected_revision":revision.parse::<i64>()?,
+                "decision":decision,"expected_review_revision":review.first().map(|value|value.parse::<i64>()).transpose()?,"idempotency_key":key}),
+            )?
+        }
         ("task", ["create", project, title, spec]) => rpc(
             "task.create",
             json!({"project_id":project,"title":title,"spec":spec,"idempotency_key":key}),
@@ -248,6 +269,29 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
             "task.cancel",
             json!({
             "task_id":task,"execution_id":execution,"expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
+        )?,
+        ("integration", ["edit", execution, node, revision]) => rpc(
+            "integration.edit.begin",
+            json!({"execution_id":execution,"node_id":node,
+                "expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
+        )?,
+        (
+            "integration",
+            [
+                action @ ("submit" | "cancel"),
+                execution,
+                node,
+                revision,
+                edit,
+            ],
+        ) => rpc(
+            if *action == "submit" {
+                "integration.edit.submit"
+            } else {
+                "integration.edit.cancel"
+            },
+            json!({"execution_id":execution,"node_id":node,"edit_id":edit,
+                "expected_revision":revision.parse::<i64>()?,"idempotency_key":key}),
         )?,
         ("node", [action @ ("pause" | "resume"), execution, node, revision]) => rpc(
             if *action == "pause" {

@@ -166,6 +166,18 @@ pub(super) fn production_account_available(db: &Connection) -> Result<bool> {
           OR json_extract(r.process_json,'$.restart_scope_empty')=1,0)=0)", [], |r| r.get(0))?)
 }
 
+pub(super) fn production_account_wait(db: &Connection) -> Result<Option<&'static str>> {
+    if !production_account_available(db)? {
+        return Ok(Some("provider_account_scope_unverified"));
+    }
+    let held: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE state IN ('claimed','starting','running','waiting_input','stopping')
+          AND json_extract(effective_json,'$.production_account_slot')=1)",
+        [], |r|r.get(0)
+    )?;
+    Ok(held.then_some("provider_account_busy"))
+}
+
 pub(super) fn inspect(db: &Connection, params: &serde_json::Value) -> Result<serde_json::Value> {
     let id = crate::service::uuid(params, "run_id")?;
     let found = evidence(db, &id)?;

@@ -38,7 +38,8 @@ fn main() -> Result<()> {
     if let Some(
         scope @ ("service" | "project" | "worktree" | "operation" | "task" | "scheduler"
         | "agent-definition" | "workflow" | "artifact" | "gate" | "schedule" | "run"
-        | "session" | "turn" | "execution" | "node" | "request" | "diff" | "review"),
+        | "session" | "turn" | "execution" | "integration" | "node" | "request" | "diff"
+        | "review"),
     ) = mode.as_deref()
     {
         return orchestration_cli::run(scope, env::args().skip(2).collect());
@@ -146,7 +147,7 @@ fn ensure_supported_windows() -> Result<()> {
 
 fn print_help() {
     println!(
-        "Orchestration: service start|status|stop, project register|list|get|pause|resume|archive, worktree create|list|get|remove, operation get, task create|enqueue|retry|get|list|cancel, scheduler status|pause|resume, agent-definition publish|publish-toml|get|list, workflow templates|validate|publish|publish-template|get|list|revoke|enqueue|retry, gate get|resolve, schedule create|update|get|list|pause|resume|disable, execution get|pause|resume, node pause|resume, artifact list|get, run get|list|continue|finish|interrupt|transcript|diagnose|reconcile, session get, turn get|list, request list|reply|allow-once|cancel, diff snapshot|get|list|page|file|untracked|comments|comment|comment-edit|comment-resolve|comment-reopen, review start|get|list|decide|decision"
+        "Orchestration: service start|status|stop, project register|list|get|pause|resume|archive, worktree create|list|get|remove, operation get, task create|enqueue|retry|get|list|cancel, scheduler status|pause|resume, agent-definition publish|publish-toml|get|list, workflow templates|validate|publish|publish-template|get|list|revoke|enqueue|retry|retry-select, gate get|resolve, schedule create|update|get|list|pause|resume|disable, execution get|pause|resume, node pause|resume, integration edit|submit|cancel, artifact list|get, run get|list|continue|finish|interrupt|transcript|diagnose|reconcile, session get, turn get|list, request list|reply|allow-once|cancel, diff snapshot|get|list|page|file|untracked|comments|comment|comment-edit|comment-resolve|comment-reopen, review start|get|list|decide|decision"
     );
     println!(
         "wmcterm - GPU terminal workspace\n\

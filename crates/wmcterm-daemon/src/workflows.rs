@@ -35,6 +35,15 @@ workspace = "none"
 gate = "operator_approval"
 "#;
 
+const TEMPLATES: &[(&str, &str)] = &[
+    ("agent_gate", TEMPLATE),
+    ("serial_review", include_str!("workflow-serial_review.toml")),
+    (
+        "parallel_review",
+        include_str!("workflow-parallel_review.toml"),
+    ),
+];
+
 pub(super) fn dispatch(
     service: &mut Service,
     namespace: &str,
@@ -44,7 +53,9 @@ pub(super) fn dispatch(
     let fixture = service.fixture_provider;
     let db = &mut service.db;
     match method {
-        "workflow.templates" => Ok(json!({"items":[{"key":"agent_gate","toml":TEMPLATE}]})),
+        "workflow.templates" => Ok(
+            json!({"items":TEMPLATES.iter().map(|(key,toml)|json!({"key":key,"toml":toml})).collect::<Vec<_>>()}),
+        ),
         "workflow.validate" => {
             let project = uuid(p, "project_id")?;
             let source = source(p)?;
@@ -62,7 +73,10 @@ pub(super) fn dispatch(
 fn source(p: &Value) -> Result<&str> {
     match (&p["toml"], &p["template"]) {
         (Value::String(source), Value::Null) => Ok(source),
-        (Value::Null, Value::String(key)) if key == "agent_gate" => Ok(TEMPLATE),
+        (Value::Null, Value::String(key)) => TEMPLATES
+            .iter()
+            .find_map(|(name, toml)| (*name == key).then_some(*toml))
+            .context("invalid_params: unknown template"),
         _ => bail!("invalid_params: specify TOML or a known template"),
     }
 }
@@ -97,7 +111,7 @@ fn compile(
             revision_id: Uuid::parse_str(&id)?, definition,
             review_inline: capabilities.capabilities.contains(&Capability::ReviewStart),
         })
-    }, |_| false).map_err(|error| anyhow::anyhow!("invalid_params: {error:#}"))?;
+    }, |recipe| recipe == "git-diff-check").map_err(|error| anyhow::anyhow!("invalid_params: {error:#}"))?;
     ensure!(
         graph.key != "single_agent",
         "invalid_params: reserved workflow key"

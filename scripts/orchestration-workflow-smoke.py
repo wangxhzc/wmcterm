@@ -79,7 +79,7 @@ def workflow_in_gui(options, env, root, task_title, enqueue_payload=None):
                 time.sleep(.3)
                 if title in ("Workflow dependencies", "Workflow node"):
                     options.screenshots.mkdir(parents=True, exist_ok=True)
-                    prefix = "parallel-" if task_title == "parallel" else ""
+                    prefix = f"{task_title}-" if task_title in ("parallel","parallel_review") else ""
                     screenshot = options.screenshots / (prefix + ("dag.png" if title == "Workflow dependencies" else "gate.png"))
                     subprocess.run(["import", "-window", "root", screenshot], env=gui_env, check=True)
                     assert screenshot.stat().st_size > 1000
@@ -138,7 +138,12 @@ os.execv(git[0], git)
         if error:
             assert completed.returncode != 0 and error in completed.stderr, completed
             return
-        completed.check_returncode()
+        try:
+            completed.check_returncode()
+        except subprocess.CalledProcessError as error:
+            if arguments[:2] != ("service", "status"):
+                raise AssertionError(completed.stderr.strip()) from error
+            raise
         return json.loads(completed.stdout)
 
     def available():
@@ -364,6 +369,9 @@ gate = "operator_approval"
             assert merged["state"] == "succeeded"
             candidate = merged["result"]["candidate"]
             assert resolve("rev-parse", candidate["ref"]) == candidate["oid"]
+            snapshot = run("diff","get",candidate["snapshot_id"])
+            assert snapshot["status"]=="ready" and snapshot["head_oid"]==candidate["oid"]
+            assert snapshot["execution_id"]==execution and snapshot["review_artifact"]
             parents = resolve("rev-list", "--parents", "-n1", candidate["oid"]).split()[1:]
             assert parents == list(dict.fromkeys(commit_oids))
             if model:
@@ -409,6 +417,70 @@ gate = "operator_approval"
             run("scheduler", "resume", paused["revision"])
             print("PASS: restart preserves paused branch reservations; cancelling settles them without dispatching Git")
 
+            def exercise_review_templates():
+                for key in ("planner","reviewer"):
+                    source.write_text(agent_source.replace('key = "implementer"',f'key = "{key}"')
+                        .replace('role = "implementer"',f'role = "{key}"')
+                        .replace('sandbox = "workspace"','sandbox = "read_only"'))
+                    run("agent-definition","publish-toml",project,0,source)
+                for template in ("serial_review","parallel_review"):
+                    revision = run("workflow","publish-template",project,0,template)
+                    scratch_tree = run("worktree","create",project,run("project","get",project)["revision"])["worktree_id"]
+                    task = run("task","create",project,scratch_tree,template,"five-role fixture")
+                    payload.write_text(json.dumps({"spec":"measure fixture isolation"}))
+                    reviewed_execution = run("workflow","enqueue",task["id"],task["revision"],revision["id"],payload)["execution_id"]
+                    approval = wait_for(lambda: (entry if (entry := node(reviewed_execution,"approve"))["state"]=="waiting_input" else None),
+                                        seconds=35)
+                    candidate=node(reviewed_execution,"integrate")["result"]["candidate"]
+                    ready_gate=run("gate","get",approval["id"])
+                    review=run("review","get",ready_gate["review"]["id"])
+                    report=node(reviewed_execution,"test")["result"]["test"]
+                    plan=node(reviewed_execution,"plan")
+                    assert json.loads(run("artifact","get",reviewed_execution,plan["id"],"plan")["value"])["steps"]
+                    assert report["exit_code"]==0 and report["candidate_oid"]==candidate["oid"]
+                    assert report["snapshot_id"]==review["snapshot_id"]==candidate["snapshot_id"]
+                    for name,key in (("candidate_snapshot","integrate"),("test_report","test"),("review_findings","review")):
+                        producer=node(reviewed_execution,key)
+                        entry=run("artifact","get",reviewed_execution,producer["id"],name)
+                        assert entry["snapshot_id"]==candidate["snapshot_id"] and len(entry["sha256"])==64
+                        assert run("artifact","list",reviewed_execution)["items"]
+                    if model is not None:
+                        assert model.review_readonly and len(review["result"]["findings"])==1
+                    if options.fixture and template=="serial_review":
+                        test_node=node(reviewed_execution,"test")["id"]
+                        with sqlite3.connect(root/"data"/"state.db") as db:
+                            original=db.execute("SELECT payload FROM workflow_candidate_artifacts WHERE node_id=? AND name='test_report'",(test_node,)).fetchone()[0]
+                            db.execute("UPDATE workflow_candidate_artifacts SET payload=? WHERE node_id=? AND name='test_report'",(b'{"exit_code":0}',test_node))
+                        run("artifact","get",reviewed_execution,test_node,"test_report",error="artifact integrity mismatch")
+                        run("gate","resolve",approval["id"],reviewed_execution,approval["revision"],"approve",ready_gate["review"]["revision"],error="artifact integrity mismatch")
+                        with sqlite3.connect(root/"data"/"state.db") as db:
+                            db.execute("UPDATE workflow_candidate_artifacts SET payload=? WHERE node_id=? AND name='test_report'",(original,test_node))
+                        print("PASS: tampered test data cannot be read or used to approve a candidate")
+                    # Old or missing Review revisions cannot approve the Workflow gate.
+                    run("gate","resolve",approval["id"],reviewed_execution,approval["revision"],"approve",0,error="revision_conflict")
+                    transition="changes_requested" if template=="serial_review" else "approve"
+                    if options.screenshots and template=="parallel_review":
+                        workflow_in_gui(options,env,root,template)
+                    else:
+                        run("gate","resolve",approval["id"],reviewed_execution,approval["revision"],transition,ready_gate["review"]["revision"])
+                    if transition=="changes_requested":
+                        retried=run("workflow","retry-select",task["id"],reviewed_execution,run("task","get",task["id"])["revision"],
+                            revision["id"],payload,"implement")["execution_id"]
+                        assert retried!=reviewed_execution
+                        reused=node(retried,"plan")
+                        assert reused["inherited_node_id"]==plan["id"] and reused["state"]=="skipped"
+                        assert not run("run","list",reused["id"])["items"]
+                        gate=wait_for(lambda:(entry if (entry:=run("gate","get",node(retried,"approve")["id"]))["state"]=="waiting_input" else None),seconds=35)
+                        assert gate["review"]["snapshot_id"]!=candidate["snapshot_id"]
+                        assert run("review","get",review["id"])["state"]=="changes_requested"
+                        run("gate","resolve",gate["id"],retried,gate["revision"],"approve",gate["review"]["revision"])
+                        assert state(retried)["state"]=="succeeded"
+                        print("PASS: explicit selective retry reuses the attested plan and reruns candidate validation")
+                    else:
+                        assert state(reviewed_execution)["state"]=="succeeded"
+                    provider = "real Codex" if model else "Fake Provider"
+                    print(f"PASS: {template} validates the plan, executes a Git check and runs {provider} review on the same candidate")
+
             if model is not None:
                 output = root / "data" / "worktrees" / tree / "workflow-runs.txt"
                 assert output.read_text().splitlines() == ["synthetic DAG tool"] * 2
@@ -432,6 +504,45 @@ gate = "operator_approval"
                     record = run("artifact","get",conflicting,item["id"],"commit")["value"]
                     assert resolve("rev-parse",record["ref"]) == record["oid"]
                 print("PASS: conflicting Git changes block the gate and preserve both source commits and Integration checkout")
+                granted = run("integration","edit",conflicting,blocked["id"],blocked["revision"])
+                edit_id = granted["edit"]["edit_id"]
+                run("integration","edit",conflicting,blocked["id"],blocked["revision"],error="revision_conflict")
+                run("integration","submit",conflicting,blocked["id"],granted["revision"],edit_id,error="conflict marker remains")
+                process.kill()
+                process.wait(timeout=10)
+                process = start()
+                held = node(conflicting,"integrate")
+                assert held["conflict_edit_id"] == edit_id
+                edit_file = Path(granted["edit"]["checkout"]) / "conflict.txt"
+                original = edit_file.read_text()
+                edit_file.unlink()
+                secret = root / "outside-conflict"
+                secret.write_text("synthetic private file")
+                edit_file.symlink_to(secret)
+                run("integration","submit",conflicting,held["id"],held["revision"],edit_id,error="Too many levels")
+                edit_file.unlink()
+                edit_file.write_text(original)
+                cancelled = run("integration","cancel",conflicting,held["id"],held["revision"],edit_id)
+                granted = run("integration","edit",conflicting,held["id"],cancelled["revision"])
+                edit_file.write_text("operator resolution\n")
+                submitted = run("integration","submit",conflicting,held["id"],granted["revision"],granted["edit"]["edit_id"])
+                resolved = wait_for(lambda: (item if (item := node(conflicting,"approve"))["state"]=="waiting_input" else None),seconds=20)
+                candidate = node(conflicting,"integrate")["result"]["candidate"]
+                assert resolve("show",candidate["oid"]+":conflict.txt")=="operator resolution"
+                assert run("diff","get",candidate["snapshot_id"])["head_oid"]==candidate["oid"]
+                assert len(resolve("rev-list","--parents","-n1",candidate["oid"]).split())==3
+                run("gate","resolve",resolved["id"],conflicting,resolved["revision"],"approve")
+                assert state(conflicting)["state"]=="succeeded"
+                assert edit_file.read_text() == "operator resolution\n" and secret.read_text() == "synthetic private file"
+                print("PASS: operator conflict lease survives SIGKILL, rejects stale revision and symlink, and publishes fresh resolved candidate")
+                def review_oid():
+                    with sqlite3.connect(f"file:{root / 'data' / 'state.db'}?mode=ro",uri=True) as db:
+                        result=db.execute("""SELECT a.commit_oid FROM reviews r JOIN diff_review_artifacts a
+                            ON a.snapshot_id=r.snapshot_id WHERE r.state='running' LIMIT 1""").fetchone()
+                        return result[0] if result else None
+                model.workflow_review_oid=review_oid
+                model.review_fixture_file="runner-output"
+                exercise_review_templates()
                 payload.write_text(json.dumps({"spec":"wait for fixture interrupt"}))
                 task, interrupted = enqueue("interrupted")
                 wait_for(model.waiting.is_set)
@@ -449,6 +560,32 @@ gate = "operator_approval"
                 run("workflow","retry",task,interrupted,run("task","get",task)["revision"],serial["id"],payload,
                     error="ambiguous_external_effect")
                 print("PASS: daemon SIGKILL during a real Workflow Turn preserves uncertainty and lease, blocks downstream and retry")
+                workflow.write_text(workflow.read_text().replace("conflict_fixture","partial_crash_fixture")
+                    .replace("conflict writer left:","partial writer left:")
+                    .replace("conflict writer right: measure fixture isolation","wait for fixture interrupt"))
+                partial=run("workflow","publish",project,0,workflow)
+                crash_tree=run("worktree","create",project,run("project","get",project)["revision"])["worktree_id"]
+                model.waiting.clear()
+                model.release.clear()
+                payload.write_text("{}")
+                task=run("task","create",project,crash_tree,"partial parallel crash","cross-process fixture")
+                partial_execution=run("workflow","enqueue",task["id"],task["revision"],partial["id"],payload)["execution_id"]
+                assert model.waiting.wait(12)
+                wait_for(lambda:node(partial_execution,"left")["state"]=="succeeded")
+                completed=node(partial_execution,"left")
+                preserved=run("artifact","get",partial_execution,completed["id"],"commit")
+                right=node(partial_execution,"right")
+                right_run=run("run","list",right["id"])["items"][0]["id"]
+                process.kill()
+                process.wait(timeout=10)
+                model.release.set()
+                process=start()
+                assert state(partial_execution)["state"]=="blocked" and node(partial_execution,"left")["state"]=="succeeded"
+                assert run("artifact","get",partial_execution,completed["id"],"commit")==preserved
+                assert run("run","get",right_run)["state"]=="uncertain" and node(partial_execution,"integrate")["state"]=="pending"
+                with sqlite3.connect(f"file:{root / 'data' / 'state.db'}?mode=ro",uri=True) as db:
+                    assert db.execute("SELECT worktree_id FROM worktree_claims WHERE run_id=?", (right_run,)).fetchone()==(right["worktree_id"],)
+                print("PASS: real parallel partial SIGKILL preserves successful commit artifact, uncertain sibling lease and pending Integration")
                 return
             payload.write_text(json.dumps({"spec": "skip successor", "run_second": False}))
             _, skipped = enqueue("conditional")
@@ -558,6 +695,7 @@ gate = "operator_approval"
             assert node(edited,"integrate")["result"]["reason_code"] == "integration_unverified"
             assert node(edited,"approve")["state"] == "pending"
             print("PASS: external Worktree edits after commit capture block Integration")
+            exercise_review_templates()
             print("PASS: Fake Runner DAG, root inputs, pause, revision binding, gate restart, structured output, skip, cancellation and explicit retry")
     finally:
         if process.poll() is None:
@@ -614,6 +752,8 @@ if __name__ == "__main__":
                 server.parallel_release = threading.Event()
                 server.command = "printf 'synthetic DAG tool\\n' >> /workspace/workflow-runs.txt"
                 def command_for_prompt(prompt):
+                    if "portion of measure fixture isolation" in prompt:
+                        return "printf 'workflow candidate\\n' > /workspace/runner-output"
                     for side in ("left", "right"):
                         if f"parallel writer {side}:" in prompt:
                             return f"printf '%s\\n' {side} > /workspace/{side}.txt"

@@ -444,6 +444,16 @@ fn capture(job: &Job, scratch: &Path) -> Result<FrozenDiff> {
 
 fn finish(db: &mut Connection, job: &Job, result: Result<FrozenDiff>) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    complete_capture(&tx, job, result)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn complete_capture(
+    tx: &rusqlite::Transaction<'_>,
+    job: &Job,
+    result: Result<FrozenDiff>,
+) -> Result<()> {
     let time = now();
     let (status, reason, fingerprint) = match result {
         Ok(diff) => {
@@ -524,14 +534,14 @@ fn finish(db: &mut Connection, job: &Job, result: Result<FrozenDiff>) -> Result<
         }
     };
     if status == "ready" {
-        crate::review::supersede(&tx, &job.id)?;
+        crate::review::supersede(tx, &job.id)?;
     }
-    crate::review::settle_decision(&tx, &job.id, status, reason)?;
+    crate::review::settle_decision(tx, &job.id, status, reason)?;
     let summary = json!({"status":status,"reason_code":reason,"fingerprint":fingerprint});
     tx.execute("UPDATE operation_intents SET state=?2,outcome_json=?3,updated_ms=?4 WHERE id=?1 AND state='dispatching'",
         params![job.operation,if status=="ready" {"done"} else {"failed"},summary.to_string(),time])?;
     store::event(
-        &tx,
+        tx,
         if status == "ready" {
             "diff.ready"
         } else {
@@ -543,8 +553,59 @@ fn finish(db: &mut Connection, job: &Job, result: Result<FrozenDiff>) -> Result<
         &job.project,
         &summary,
     )?;
-    tx.commit()?;
     Ok(())
+}
+
+pub(super) fn publish_candidate(
+    tx: &rusqlite::Transaction<'_>,
+    execution: &str,
+    node: &str,
+    integration: &str,
+    reference: &str,
+    diff: FrozenDiff,
+) -> Result<String> {
+    let (project, worktree, base, epoch): (String, String, String, String) = tx.query_row(
+        "SELECT t.project_id,e.primary_worktree_id,e.base_oid,m.daemon_epoch
+         FROM nodes n JOIN executions e ON e.id=n.execution_id JOIN tasks t ON t.id=e.task_id
+         JOIN service_meta m ON m.singleton=1 WHERE n.id=?1 AND e.id=?2",
+        params![node, execution],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM diff_snapshots WHERE status IN ('pending','capturing','ready')",
+        [],
+        |r| r.get(0),
+    )?;
+    ensure!(count < 128, "candidate snapshot retention quota reached");
+    let id = Uuid::new_v4().to_string();
+    let operation = Uuid::new_v4().to_string();
+    let head = diff.head_oid.clone();
+    let time = now();
+    let input = json!({"execution_id":execution,"node_id":node,"integration_operation_id":integration,
+        "candidate_ref":reference,"candidate_oid":head,"base_oid":base});
+    tx.execute("INSERT INTO operation_intents(id,kind,resource_type,resource_id,daemon_epoch,state,input_json,created_ms,updated_ms)
+        VALUES (?1,'diff.snapshot','snapshot',?2,?3,'dispatching',?4,?5,?5)",params![operation,id,epoch,input.to_string(),time])?;
+    tx.execute("INSERT INTO diff_snapshots(id,execution_id,project_id,worktree_id,operation_id,comparison,include_untracked,base_oid,status,created_ms)
+        VALUES (?1,?2,?3,?4,?5,'base',0,?6,'capturing',?7)",params![id,execution,project,worktree,operation,base,time])?;
+    let job = Job {
+        id: id.clone(),
+        operation,
+        project,
+        path: PathBuf::new(),
+        identity: Vec::new(),
+        base,
+        comparison: Comparison::Base,
+        include_untracked: false,
+        review_artifact: true,
+    };
+    complete_capture(tx, &job, Ok(diff))?;
+    let reviewable: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM diff_review_artifacts WHERE snapshot_id=?1)",
+        [&id],
+        |r| r.get(0),
+    )?;
+    ensure!(reviewable, "candidate review storage quota reached");
+    Ok(id)
 }
 
 pub(super) fn start(service: Arc<Mutex<Service>>) -> thread::JoinHandle<()> {
@@ -598,6 +659,8 @@ pub(super) fn prune(db: &mut Connection, time: i64) -> Result<()> {
             AND NOT EXISTS(SELECT 1 FROM reviews r WHERE r.snapshot_id=d.id)
             AND NOT EXISTS(SELECT 1 FROM review_decisions v WHERE v.validation_snapshot_id=d.id)
             AND NOT EXISTS(SELECT 1 FROM diff_comments c WHERE c.snapshot_id=d.id)
+            AND NOT EXISTS(SELECT 1 FROM workflow_candidate_artifacts a JOIN executions e ON e.id=a.execution_id
+                WHERE a.snapshot_id=d.id AND e.state IN ('queued','running','awaiting_review','blocked','cancelling'))
             ORDER BY d.finished_ms LIMIT 8",
         )?;
         query

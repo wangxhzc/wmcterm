@@ -15,6 +15,7 @@ import shlex
 import subprocess
 import time
 import tempfile
+import uuid
 
 
 WARMUP_SECONDS = 5
@@ -640,16 +641,16 @@ needs = ["left", "right"]
             receipt = root / f"{name}-receipt"
             inputs_ms = []
             def stimulus(index):
-                if index == 8:
+                if index in (8, 26, 44):
                     started = time.monotonic()
-                    send(f"echo received > {shlex.quote(str(receipt))}")
-                    until(lambda: receipt.exists() and receipt.read_text() == "received\n",3)
+                    send(f"echo received >> {shlex.quote(str(receipt))}")
+                    until(lambda: receipt.exists() and receipt.read_text().splitlines() == ["received"] * (len(inputs_ms)+1),3)
                     inputs_ms.append(round((time.monotonic()-started)*1000,1))
                 action(index)
             row = measure(name,terminal_gui,windows,stimulus,PAIR_SECONDS)
             row["terminal_lines_during_sample"] = int(progress.read_text())-started_lines
             row["input_receipt_ms"] = inputs_ms
-            assert row["terminal_lines_during_sample"] >= 4 * TERMINAL_LINES_PER_SECOND and len(inputs_ms)==1
+            assert row["terminal_lines_during_sample"] >= 4 * TERMINAL_LINES_PER_SECOND and len(inputs_ms)==3
             result.append(row)
             return row
 
@@ -661,6 +662,12 @@ needs = ["left", "right"]
         choose(reviewer,"Review history")
         choose(reviewer,review["id"][:8])
         verify_view(reviewer,"Snapshot review")
+        cold = {}
+        for name,gui in (("terminal",terminal_gui),("diff",diff),("review",reviewer)):
+            values=[int(line.split()[2])/1000 for line in gui[1].read_text().splitlines()
+                if line.startswith("wmcterm_frame ")][:50]
+            assert values
+            cold[name]={"frames":len(values),"p99_ms":percentile(values,.99),"max_ms":max(values)}
         hold = cli("scheduler","pause",cli("scheduler","status")["revision"])
         execution = cli("workflow","enqueue",task["id"],task["revision"],wf["id"],inputs)["execution_id"]
         def graph():
@@ -696,15 +703,34 @@ needs = ["left", "right"]
         diff[4]()
         samples = []
         windows = [terminal_gui,diff,reviewer,dag,*chunks]
+        review_receipt = []
+        transitions = 0
         for number in (1,2):
             before = counts()
-            row = sample(f"workflow_mixed_{number}",windows,
-                lambda index: key(diff[2],"key","Down" if index % 16 < 8 else "Up"))
+            def action(index):
+                nonlocal transitions
+                if index % 8 == 2:
+                    gate = next(item for item in graph()["nodes"] if item["key"] == "gate")
+                    verb = "resume" if gate["paused"] else "pause"
+                    cli("node",verb,execution,gate["id"],gate["revision"])
+                    transitions += 1
+                if number == 1 and index == 18:
+                    observed = cli("execution","get",review["execution_id"])
+                    review_receipt.append(rpc(root,"review.decide", {
+                        "execution_id":review["execution_id"],"review_id":review["id"],
+                        "snapshot_id":review["snapshot_id"],"decision":"approved",
+                        "expected_revision":review["revision"],"expected_execution_revision":observed["revision"],
+                        "idempotency_key":str(uuid.uuid4()),
+                    }))
+                key(diff[2],"key","Down" if index % 16 < 8 else "Up")
+            row = sample(f"workflow_mixed_{number}",windows,action)
             after = counts()
             row["transcript_events_before"] = before
             row["transcript_events_after"] = after
             assert all(end-start >= 90 for start,end in zip(before,after))
             samples.append(row)
+        assert len(review_receipt)==1 and transitions>=8
+        until(lambda: cli("review","get",review["id"])["state"]=="approved",12)
         until(lambda: all(cli("run","get",run)["state"]=="completed" for run in pubs),60)
         assert counts()==[1500,1500], counts()
         changes = dag[1].read_text().count("wmcterm_workflow_projection_changed")
@@ -715,8 +741,8 @@ needs = ["left", "right"]
         document = {"adapter":terminal_gui[5],"display":"Mutter headless Xwayland, Vulkan",
             "window_px":[900,620],"terminal_lines_per_second":TERMINAL_LINES_PER_SECOND,"terminal_line_bytes":148,
             "transcript_deltas_per_second_per_run":30,"transcript_persisted_by_run":counts(),
-            "dag_projection_changes":changes,"frame_work_metric":"CPU scene build and render callback",
-            "scenarios":result,"acceptance":acceptance}
+            "dag_projection_changes":changes,"node_control_transitions":transitions,"review_decision":"approved","frame_work_metric":"CPU scene build and render callback",
+            "scenarios":result,"cold_first_50_frames":cold,"acceptance":acceptance}
         write_acceptance_report(args.gpu_report,document)
 
 

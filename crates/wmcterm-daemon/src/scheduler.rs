@@ -32,6 +32,7 @@ pub(super) struct Claim {
     pub review: Option<crate::review::Target>,
 }
 
+#[cfg(test)]
 fn claim(
     db: &mut Connection,
     epoch: &str,
@@ -39,8 +40,22 @@ fn claim(
     last_project: &str,
     provider: &str,
 ) -> Result<Option<Claim>> {
+    claim_for_provider(db, epoch, time, last_project, provider, false)
+}
+
+fn claim_for_provider(
+    db: &mut Connection,
+    epoch: &str,
+    time: i64,
+    last_project: &str,
+    provider: &str,
+    account_slot: bool,
+) -> Result<Option<Claim>> {
     let admitted = Instant::now();
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if account_slot && crate::recovery::production_account_wait(&tx)?.is_some() {
+        return Ok(None);
+    }
     use crate::workflow_runtime::EXECUTION_TOKENS;
     let row = tx.query_row(
         &format!("SELECT t.id,t.project_id,e.id,n.id,n.worktree_id,a.definition_json,w.path,e.frozen_json,n.kind,n.config_json,COALESCE(n.result_json,'null')
@@ -157,7 +172,7 @@ fn claim(
     let run = Uuid::new_v4().to_string();
     tx.execute("INSERT INTO runs (id,node_id,worktree_id,attempt_no,generation,daemon_epoch,state,effective_json,created_ms,deadline_ms)
         VALUES (?1,?2,?3,?4,?4,?5,'claimed',?8,?6,?7)",
-        params![run,node,worktree,generation,epoch,time,time+i64::from(definition.wall_seconds)*1000,json!({"provider":provider,"resources":definition.resources,"soft_token_budget":definition.soft_token_budget}).to_string()])?;
+        params![run,node,worktree,generation,epoch,time,time+i64::from(definition.wall_seconds)*1000,json!({"provider":provider,"production_account_slot":account_slot,"resources":definition.resources,"soft_token_budget":definition.soft_token_budget}).to_string()])?;
     let review = if kind == "review" {
         crate::review::reviewer_policy(&definition)?;
         Some(crate::review::claim(&tx, &node, &run, time)?)
@@ -260,7 +275,38 @@ fn finish(
         }
     }
     if workflow {
-        crate::workflow_runtime::complete_agent(&tx, &claim.node, &claim.run, task_state, time)?;
+        let state = if let Some(review) = &claim.review
+            && task_state == "succeeded"
+        {
+            let reviewed: bool = tx.query_row(
+                "SELECT state='reviewed' FROM reviews WHERE id=?1",
+                [&review.id],
+                |r| r.get(0),
+            )?;
+            if reviewed { "succeeded" } else { "failed" }
+        } else {
+            task_state
+        };
+        if state == "succeeded"
+            && let Some(review) = &claim.review
+        {
+            let raw: String = tx.query_row(
+                "SELECT output_json FROM reviews WHERE id=?1 AND snapshot_id=?2",
+                params![review.id, review.snapshot],
+                |r| r.get(0),
+            )?;
+            let output: serde_json::Value = serde_json::from_str(&raw)?;
+            crate::workflow_runtime::candidate_artifact(
+                &tx,
+                &claim.execution,
+                &claim.node,
+                &review.snapshot,
+                ("review_findings", None, Some(&claim.run)),
+                &output,
+                time,
+            )?;
+        }
+        crate::workflow_runtime::complete_agent(&tx, &claim.node, &claim.run, state, time)?;
         crate::workflow_runtime::advance(&tx, &claim.execution, time)?;
     } else {
         tx.execute(
@@ -368,11 +414,6 @@ impl Scheduler {
             let mut last_project = String::new();
             loop {
                 workers.retain(|handle| !handle.is_finished());
-                // One App Server owns the dedicated account store at a time.
-                if dispatch.production() && !workers.is_empty() && !service.lock().unwrap().stop {
-                    let _ = wake.recv_timeout(Duration::from_millis(250));
-                    continue;
-                }
                 let result = {
                     let mut service = service.lock().unwrap();
                     if service.stop {
@@ -404,12 +445,13 @@ impl Scheduler {
                             }
                             crate::workflow_runtime::sweep(&mut service.db, store::now())?;
                             service.provision_workflow_branches(provider, store::now())?;
-                            claim(
+                            claim_for_provider(
                                 &mut service.db,
                                 &epoch,
                                 store::now(),
                                 &last_project,
                                 provider,
+                                dispatch.production(),
                             )
                         } else {
                             Ok(None)

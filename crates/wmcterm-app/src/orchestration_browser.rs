@@ -31,6 +31,12 @@ pub(crate) enum View {
         task: String,
         id: String,
     },
+    Artifact {
+        execution: String,
+        task: String,
+        node: String,
+        name: String,
+    },
     Run {
         id: String,
         task: String,
@@ -83,6 +89,7 @@ impl View {
             Self::WorkflowCatalog { .. } => ("Workflow revisions", "工作流修订版"),
             Self::WorkflowDag { .. } => ("Workflow dependencies", "工作流依赖"),
             Self::WorkflowNode { .. } => ("Workflow node", "工作流节点"),
+            Self::Artifact { .. } => ("Workflow artifact", "工作流工件"),
             Self::Run { .. } => ("Run and transcript", "运行与记录"),
             Self::Snapshots { .. } => ("Diff snapshots", "变更快照"),
             Self::Diff { .. } => ("Changed files", "变更文件"),
@@ -116,6 +123,7 @@ pub(crate) enum Prompt {
         revision: i64,
         workflow: String,
         parent: Option<String>,
+        selected: Option<Vec<String>>,
     },
     Reconcile {
         run: String,
@@ -192,6 +200,7 @@ impl Prompt {
                 revision,
                 workflow,
                 parent,
+                selected,
             } => match serde_json::from_str::<serde_json::Map<String, Value>>(&input) {
                 Ok(inputs) => {
                     let mut params = json!({"task_id":task,"expected_revision":revision,
@@ -202,6 +211,9 @@ impl Prompt {
                     } else {
                         "task.enqueue"
                     };
+                    if let Some(selected) = selected {
+                        params["selected_nodes"] = json!(selected);
+                    }
                     command(method, params, View::Task(task))
                 }
                 Err(_) => Action::Prompt(Self::WorkflowInputs {
@@ -209,6 +221,7 @@ impl Prompt {
                     revision,
                     workflow,
                     parent,
+                    selected,
                 }),
             },
             Self::Reconcile {
@@ -405,6 +418,39 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     },
                 ));
             }
+            if workflow
+                && matches!(state.as_str(), "failed" | "cancelled")
+                && details["nodes"].as_array().is_some_and(|nodes| {
+                    nodes.iter().any(|node| {
+                        node["workspace"] == "snapshot_read"
+                            && node["kind"] == "agent"
+                            && node["state"] == "succeeded"
+                    })
+                })
+            {
+                let writers: Vec<_> = details["nodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|node| node["kind"] == "agent" && node["workspace"] == "branch_write")
+                    .map(|node| text(node, "key"))
+                    .collect();
+                if !writers.is_empty() {
+                    rows.push(item(
+                        t(
+                            "Reuse the plan and rerun Implementers",
+                            "复用计划并重跑实现节点",
+                        ),
+                        Action::Prompt(Prompt::WorkflowInputs {
+                            task: id.clone(),
+                            revision: number(&task, "revision"),
+                            workflow: text(&details, "workflow_revision_id"),
+                            parent: Some(execution.clone()),
+                            selected: Some(writers),
+                        }),
+                    ));
+                }
+            }
             if !workflow && matches!(state.as_str(), "draft" | "failed" | "cancelled") {
                 rows.push(show(
                     if state == "draft" {
@@ -513,6 +559,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                         revision: *revision,
                         workflow: text(entry, "id"),
                         parent: parent.clone(),
+                        selected: None,
                     }),
                 ));
             }
@@ -616,7 +663,19 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
             }
             for node in graph["nodes"].as_array().into_iter().flatten().take(64) {
                 let id = text(node, "id");
-                let title = format!("{} · {}", text(node, "key"), text(node, "state"));
+                let status = if node["inherited_node_id"].is_string() {
+                    t("Reused", "已复用").to_string()
+                } else if node["paused"] == true {
+                    t("Paused", "已暂停").to_string()
+                } else {
+                    text(node, "state")
+                };
+                let title = format!("{} · {status}", text(node, "key"));
+                let title = if node["dispatch_wait_reason"].is_string() {
+                    format!("{title} · {}", t("Account slot", "账户槽位"))
+                } else {
+                    title
+                };
                 let title = match parents.get(&id) {
                     Some(dependencies) => format!("{title} ← {}", dependencies.join(", ")),
                     None => title,
@@ -672,27 +731,55 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 ));
             }
             if graph["verified_artifacts"] == true
-                && node["state"] == "succeeded"
-                && node["kind"] == "agent"
+                && matches!(node["state"].as_str(), Some("succeeded" | "failed"))
             {
                 let artifacts = rpc(
                     "artifact.list",
                     json!({"execution_id":execution,"node_id":id,"limit":16}),
                 )?;
                 for artifact in items(&artifacts) {
-                    rows.push(item(
+                    rows.push(show(
                         format!(
                             "{} {} · SHA-256 {}",
                             t("Artifact", "工件"),
                             text(artifact, "name"),
                             text(artifact, "sha256")
                         ),
-                        Action::None,
+                        View::Artifact {
+                            execution: execution.clone(),
+                            task: task.clone(),
+                            node: id.clone(),
+                            name: text(artifact, "name"),
+                        },
                     ));
                 }
             }
             if node["kind"] == "gate" {
                 let gate = rpc("gate.get", json!({"node_id":id}))?;
+                if let Some(review) = gate["review"]["id"].as_str() {
+                    rows.push(show(
+                        t("Candidate review findings", "候选审查发现"),
+                        View::Review {
+                            id: review.to_owned(),
+                            execution: execution.clone(),
+                            task: task.clone(),
+                        },
+                    ));
+                    if let Some(test) = graph["nodes"].as_array().into_iter().flatten().find(|n| {
+                        n["kind"] == "check"
+                            && n["result"]["test"]["snapshot_id"] == gate["review"]["snapshot_id"]
+                    }) {
+                        rows.push(show(
+                            t("Candidate test evidence", "候选测试证据"),
+                            View::Artifact {
+                                execution: execution.clone(),
+                                task: task.clone(),
+                                node: text(test, "id"),
+                                name: "test_report".into(),
+                            },
+                        ));
+                    }
+                }
                 if gate["state"] == "waiting_input" && gate["revoked"] == false {
                     for (decision, title) in [
                         ("approve", t("Approve gate", "批准人工门")),
@@ -704,7 +791,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                             command(
                                 "gate.resolve",
                                 json!({"node_id":id,"execution_id":execution,
-                            "expected_revision":gate["revision"],"decision":decision}),
+                            "expected_revision":gate["revision"],"expected_review_revision":gate["review"]["revision"],"decision":decision}),
                                 view.clone(),
                             ),
                         ));
@@ -729,7 +816,42 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 }
             }
             if node["kind"] == "integrate" {
+                if node["state"] == "blocked"
+                    && node["result"]["reason_code"] == "integration_conflict"
+                {
+                    let mut params = json!({"node_id":id,"execution_id":execution,"expected_revision":node["revision"]});
+                    if let Some(edit) = node["conflict_edit_id"].as_str() {
+                        params["edit_id"] = json!(edit);
+                        if node["conflict_edit_kind"] == "workflow.conflict.edit" {
+                            rows.push(item(
+                                t("Submit edited conflict files", "提交已编辑的冲突文件"),
+                                command("integration.edit.submit", params.clone(), view.clone()),
+                            ));
+                        }
+                        rows.push(item(
+                            t("Cancel conflict edit", "取消冲突处理"),
+                            command("integration.edit.cancel", params, view.clone()),
+                        ));
+                    } else {
+                        rows.push(item(
+                            t("Reserve conflict checkout", "认领冲突目录"),
+                            command("integration.edit.begin", params, view.clone()),
+                        ));
+                    }
+                }
                 let candidate = &node["result"]["candidate"];
+                if let Some(snapshot) = candidate["snapshot_id"].as_str() {
+                    rows.push(show(
+                        t("Candidate Diff", "候选变更"),
+                        View::Diff {
+                            snapshot: snapshot.to_owned(),
+                            execution: execution.clone(),
+                            task: task.clone(),
+                            after: 0,
+                            directory: String::new(),
+                        },
+                    ));
+                }
                 if let Some(oid) = candidate["oid"].as_str() {
                     rows.push(item(
                         format!("{} · {oid}", t("Candidate commit", "候选提交")),
@@ -755,10 +877,55 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     ));
                 }
             }
+            if let Some(reason) = node["dispatch_wait_reason"].as_str() {
+                rows.push(item(
+                    if reason == "provider_account_busy" {
+                        t("Waiting for Codex account slot", "等待 Codex 账户槽位")
+                    } else {
+                        t(
+                            "Waiting for the previous Codex scope to be verified",
+                            "等待核实上一 Codex 进程作用域",
+                        )
+                    },
+                    Action::None,
+                ));
+            }
             for key in ["reason_code", "decision"] {
                 if let Some(value) = node["result"][key].as_str() {
                     rows.push(item(value, Action::None));
                 }
+            }
+        }
+        View::Artifact {
+            execution,
+            task,
+            node,
+            name,
+        } => {
+            let artifact = rpc(
+                "artifact.get",
+                json!({"execution_id":execution,"node_id":node,"name":name}),
+            )?;
+            rows.push(show(
+                t("Workflow node", "工作流节点"),
+                View::WorkflowNode {
+                    execution: execution.clone(),
+                    task: task.clone(),
+                    id: node.clone(),
+                },
+            ));
+            rows.push(item(
+                format!("{name} · SHA-256 {}", text(&artifact, "sha256")),
+                Action::None,
+            ));
+            let display = serde_json::to_string_pretty(&artifact["value"]).unwrap_or_default();
+            for line in display.lines().take(48) {
+                let safe: String = line
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(180)
+                    .collect();
+                rows.push(item(safe, Action::None));
             }
         }
         View::Agents {
@@ -1074,8 +1241,8 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 ),
                 Action::None,
             ));
-            if review["state"] == "reviewed" {
-                let ex = rpc("execution.get", json!({"execution_id":execution}))?;
+            let ex = rpc("execution.get", json!({"execution_id":execution}))?;
+            if review["state"] == "reviewed" && ex["workflow"] != true {
                 for (decision, en, zh) in [
                     ("approved", "Approve snapshot", "批准快照"),
                     ("rejected", "Reject snapshot", "拒绝快照"),

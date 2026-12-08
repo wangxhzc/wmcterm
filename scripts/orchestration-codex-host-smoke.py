@@ -71,7 +71,9 @@ class Fixture(BaseHTTPRequestHandler):
         call_id = "host-input" if structured else ("host-approval" if approval else "host-isolation")
         result = next((i for i in inputs if i.get("type") == "function_call_output"
                        and i.get("call_id") == call_id), None)
-        review_oid = getattr(self.server, "review_commit", None)
+        review_oid = getattr(self.server, "review_commit", None) or getattr(
+            self.server, "workflow_review_oid", lambda: None)()
+        review_file = getattr(self.server, "review_fixture_file", "runner-output")
         review = review_oid and review_oid in prompt
         readonly_result = next((i for i in inputs if i.get("type") == "function_call_output"
                                 and i.get("call_id") == "review-readonly"), None)
@@ -95,7 +97,7 @@ class Fixture(BaseHTTPRequestHandler):
             tools = {t.get("name") for t in body.get("tools", [])}
             tool = "exec_command" if "exec_command" in tools else "shell_command"
             assert tool in tools
-            command = "test -f /workspace/runner-output && (if touch /workspace/reviewer-write 2>/dev/null; then echo REVIEW_WRITE_ALLOWED; else echo REVIEW_WRITE_BLOCKED; fi)"
+            command = f"test -f /workspace/{review_file} && (if touch /workspace/reviewer-write 2>/dev/null; then echo REVIEW_WRITE_ALLOWED; else echo REVIEW_WRITE_BLOCKED; fi)"
             if getattr(self.server, "review_stall", False):
                 command += "; sleep 30 </dev/null >/dev/null 2>&1 & echo REVIEW_CHILD=$!"
             item = {"type":"function_call","call_id":"review-readonly","name":tool,
@@ -104,7 +106,7 @@ class Fixture(BaseHTTPRequestHandler):
             evidence = json.dumps(readonly_result.get("output"))
             self.server.review_readonly = "REVIEW_WRITE_BLOCKED" in evidence and "REVIEW_WRITE_ALLOWED" not in evidence
             findings = {"findings":[{"title":"[P2] Check generated output","body":"Synthetic reviewer evidence.","confidence_score":0.95,
-                                      "priority":2,"code_location":{"absolute_file_path":"/workspace/runner-output","line_range":{"start":1,"end":1}}}],
+                                      "priority":2,"code_location":{"absolute_file_path":f"/workspace/{review_file}","line_range":{"start":1,"end":1}}}],
                         "overall_correctness":"patch is incorrect","overall_explanation":"Synthetic reviewer exercise.","overall_confidence_score":0.99}
             for path, line in [("/workspace/not-in-snapshot", 1), ("/workspace/runner-output", 80)]:
                 findings["findings"].append({"title":"[P2] Unverifiable fixture finding","body":"Must stay untrusted.",
@@ -112,6 +114,10 @@ class Fixture(BaseHTTPRequestHandler):
                     "code_location":{"absolute_file_path":path,"line_range":{"start":line,"end":line}}})
             item = {"type":"message","role":"assistant","id":"fixture-review-output",
                     "content":[{"type":"output_text","text":json.dumps(findings)}]}
+        elif "Plan the task:" in prompt:
+            plan = json.dumps({"steps":["Inspect the candidate inputs","Implement the requested fixture change"]})
+            item = {"type":"message","role":"assistant","id":"fixture-plan",
+                    "content":[{"type":"output_text","text":plan}]}
         elif permission and permission_result is None:
             visible = {tool.get("name") for tool in body.get("tools", [])}
             assert "request_permissions" in visible, visible
@@ -157,6 +163,9 @@ class Fixture(BaseHTTPRequestHandler):
             {"type": "response.completed", "response": {"id": "host", "usage": {
                 "input_tokens": 3, "output_tokens": 2, "total_tokens": 5}}},
         ]
+        if item.get("id") == "fixture-plan":
+            frames[1:1] = [{"type":"response.output_item.added","item":dict(item,content=[])},
+                           {"type":"response.output_text.delta","item_id":item["id"],"delta":plan}]
         payload = "".join(f"event: {f['type']}\ndata: {json.dumps(f)}\n\n" for f in frames).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")

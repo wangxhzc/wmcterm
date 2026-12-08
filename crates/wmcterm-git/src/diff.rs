@@ -693,6 +693,8 @@ pub struct WorkflowMergeInput<'a> {
     pub source_branch: &'a str,
 }
 
+pub type ConflictResolution = Vec<(Vec<u8>, Option<String>)>;
+
 pub enum WorkflowMerge {
     Merged(WorkflowCommit),
     Conflict(Vec<Vec<u8>>),
@@ -706,6 +708,7 @@ pub fn merge_workflow_commits(
     inputs: [WorkflowMergeInput<'_>; 2],
     private_ref: &str,
     checkout: &Path,
+    resolution: Option<&ConflictResolution>,
 ) -> Result<WorkflowMerge> {
     validate_workflow_ref(private_ref, "refs/wmcterm/integrations/")?;
     ensure!(
@@ -821,7 +824,63 @@ pub fn merge_workflow_commits(
             "unexpected merge conflict identity"
         );
         check_inputs()?;
-        return Ok(WorkflowMerge::Conflict(conflicts.into_iter().collect()));
+        let Some(resolution) = resolution else {
+            return Ok(WorkflowMerge::Conflict(conflicts.into_iter().collect()));
+        };
+        ensure!(
+            resolution.iter().map(|(name, _)| name).eq(conflicts.iter()),
+            "conflict paths changed since the edit was approved"
+        );
+        for (name, content) in resolution {
+            let relative = path(name)?;
+            let target = checkout.join(relative);
+            ensure!(
+                target
+                    .parent()
+                    .context("missing conflict parent")?
+                    .canonicalize()?
+                    .starts_with(checkout),
+                "conflict path outside the Integration checkout"
+            );
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                ensure!(
+                    meta.is_file(),
+                    "conflict resolution requires a regular file"
+                );
+            }
+            if let Some(content) = content {
+                use std::io::Write;
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&target)?
+                    .write_all(content.as_bytes())?;
+            } else if target.exists() {
+                fs::remove_file(&target)?;
+            }
+            run_with(
+                checkout,
+                &[
+                    OsStr::new("--literal-pathspecs"),
+                    OsStr::new("add"),
+                    OsStr::new("-A"),
+                    OsStr::new("--"),
+                    relative.as_os_str(),
+                ],
+                &env,
+                super::MAX_OUTPUT,
+                false,
+            )?;
+        }
+        ensure!(
+            invoke(&["ls-files", "--unmerged", "-z"])?.is_empty(),
+            "unresolved Integration paths"
+        );
+    } else if resolution.is_some() {
+        bail!("Integration conflict disappeared before replay");
     }
     let tree = oid(invoke(&["write-tree"])?)?;
     let mut args = vec![
@@ -869,4 +928,58 @@ fn publish_private_ref<'a>(
         Some(transaction.into_bytes()),
     )?;
     Ok(())
+}
+
+/// Capture the published candidate without reading any mutable project checkout.
+pub fn freeze_workflow_candidate(
+    repo: &Repository,
+    base: &str,
+    candidate: &str,
+    scratch: &Path,
+) -> Result<FrozenDiff> {
+    ensure!(
+        resolve_commit(&repo.root, candidate)? == candidate,
+        "expected candidate commit OID"
+    );
+    ensure!(
+        resolve_commit(&repo.root, base)? == base,
+        "expected candidate base OID"
+    );
+    let checkout = scratch.join("checkout");
+    let capture = scratch.join("capture");
+    fs::DirBuilder::new().mode(0o700).create(&checkout)?;
+    fs::DirBuilder::new().mode(0o700).create(&capture)?;
+    git(
+        &checkout,
+        &[
+            "init",
+            "--quiet",
+            "--template=",
+            &format!("--object-format={}", repo.object_format),
+        ],
+    )?;
+    let objects = repo.common.join("objects");
+    let raw = objects.as_os_str().as_bytes();
+    ensure!(
+        !raw.iter().any(|byte| matches!(byte, b'\n' | b'\r')),
+        "unsupported repository alternates path"
+    );
+    let mut alternate = raw.to_vec();
+    alternate.push(b'\n');
+    fs::write(checkout.join(".git/objects/info/alternates"), alternate)?;
+    git(
+        &checkout,
+        &["checkout", "--quiet", "--detach", candidate, "--"],
+    )?;
+    let linked = super::discover(&checkout)?;
+    let frozen = freeze(&linked, base, Comparison::Base, false, true, &capture)?;
+    ensure!(
+        frozen.head_oid == candidate && frozen.index_oid == frozen.working_oid,
+        "candidate snapshot differs from checked out commit"
+    );
+    ensure!(
+        frozen.review.is_some(),
+        "candidate review pack exceeds bounds or is unavailable"
+    );
+    Ok(frozen)
 }
