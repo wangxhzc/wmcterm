@@ -328,3 +328,9 @@ Git 采集使用临时 index、私有对象目录、字面路径、固定 Git ar
 受控提交捕获受管分支的已跟踪和未被忽略的新文件，使用私有 index，并限制变更条数及字节数。改动 Gitlink 会阻止发布。Git Worker 关闭外部过滤器配置、hooks、外部 diff、fsmonitor、签名与对象替换。汇合使用新建 Git 配置和隔离 checkout，复核源 Worktree 内容、输入 OID 和基准；私有 ref 发布和源 ref 校验位于同一 Git 事务。冲突目录与原始提交在阻塞后保留。
 
 固定 Codex 0.174.0 的进程内刷新锁保护单个 AuthManager，跨进程文件锁保护凭据 compare-and-save；网络刷新位于文件锁之外。对同一凭据代际同时发起网络刷新缺少生产准入证据。官方外部令牌模式要求 host 承担登录及续期。生产继续由单个 App Server 持有专用 CODEX_HOME，工具进程延续凭据拒绝规则和 scope；本机 SSE 每 Run 使用独立合成 Home 和 cgroup。 [固定版本刷新源码](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/login/src/auth/manager.rs#L3569-L3639) · [固定版本写锁](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/login/src/auth/storage_commit.rs) · [App Server 官方协议](https://learn.chatgpt.com/docs/app-server)
+
+### P4 最终阶段账户与冲突边界
+
+Linux 单用户 P4 经批准按每个专用 ChatGPT 账户一个活动 App Server 验收。账户槽位和 Run 认领在同一 SQLite 事务预留。正常结算前关闭连接并验证进程退出；重启后待核实作用域继续阻止该账户启动新 App Server。Fake 和本机 SSE 仍可独立并行；同账户多个生产 App Server 作为后续增强。
+
+冲突目录以设备和 inode 标识，在归属用户显式租约中使用。提交路径来自 Worker 的原始冲突集合，Linux openat2 限制在目录内并拒绝符号链接和挂载穿越。文件须是拥有者一致的普通 UTF-8 文件，单文件上限 64 KiB，单次提交 512 KiB。Worker 以旧的固定输入在干净目录重放，校验冲突集合，并提交受限内容。原目录、源提交及历史意图保留。

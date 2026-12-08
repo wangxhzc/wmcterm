@@ -440,3 +440,9 @@ P2 的 `scheduler_control` 保存全局暂停与 revision，项目暂停复用 `
 `0008` 新增 `workflow_node_control(node_id, paused_ms)`。节点暂停与 revision、事件同事务写入。迁移 `0001` 至 `0007` 保留原 checksum。工作流资源随 Execution 冻结，预留由 `worktree_claims` 和 `runs.effective_json.resources` 联合计算，包含仍持有租约的 uncertain Run。
 
 `workflow.commit` 归属 Run，登记 Base、源分支和私有 ref，结算后产生 JSON 工件。`workflow.integrate` 归属 Node，记录两路固定 OID 输入和输出 ref。Git 操作开始前持久化意图。失去结算回执时保留操作意图和外部证据。
+
+### 迁移 0009
+
+`workflow_candidate_artifacts` 以联合外键约束 Execution、Node 和 Snapshot。生产者为同一 Node 的操作意图或 Run，触发器校验归属。SQLite BLOB、SHA-256 和长度上限随候选、测试或审查结算提交。历史 P3 快照继续使用原有保留规则；活动工作流引用的快照受额外保留保护。迁移 `0001` 至 `0008` 保持原样。
+
+冲突编辑使用既有操作意图持久化目录租约、提交与取消。提交捕获原登记冲突路径的受限内容和摘要，再由 Worker 在新私有目录重放。SQLite 事务提交前不发布候选。重放时崩溃会保留旧证据，并将已派发操作隔离。

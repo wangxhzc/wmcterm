@@ -274,6 +274,29 @@ Linux 首批实现基于 `a23d6fd`，目录与编译器提交 `b660c8e`，串行
 - 物理 GPU 单元 `wmcterm-verify-p4-dag-gpu-1796653595.service` 退出 0。使用 `WMCTERM_WORKFLOW_GPU=1` 与 `orchestration-runtime-smoke.py --gpu-report FILE`。同一 Intel UHD 730 Vulkan 后台会话的两个配对窗口中，终端 p95 分别从 3.187 到 3.400 ms 和从 3.269 到 3.387 ms，增幅 6.683% 和 3.610%，两轮均满足 20% 附加开销及 P2 7.421 ms 对照。双 Run 各完整持久化 1,500 条增量，混合窗口各输出 900 行 PTY，输入回执 8.3 和 89.5 ms，窗口总峰值 RSS 655.2 和 657.3 MiB。大 Diff 滚动、DAG 更新和两个 Transcript 均参与采样。Review 窗口已打开，两段采样为静态；独立冷启动和高频节点迁移专项仍待验收。[物理 GPU 原始帧数据](benchmarks/p4-physical-gpu-workflow.json)
 - 生产并发上限维持每专用账户一个 App Server。固定源码显示凭据持久化锁与网络刷新边界不同，详细证据见[安全设计](agent-orchestration-security.md)。本轮使用本机 SSE，未发起在线任务。P4 未结项。
 
+### P4 最终阶段验收矩阵
+
+| 任务 | 当前证据 | 仍待验收 |
+| --- | --- | --- |
+| P4-01 | 增加串行和双 Implementer 的五角色模板。现有冻结 DSL、版本和迁移兼容继续通过 | 项目自行配置测试配方的准入 |
+| P4-02 | 真实并行 DAG、同事务资源与账户槽认领。选择性重跑复用同一冻结输入的 Planner 并重跑新候选相关节点。P3 快照、测试报告和审查结果有同批次的生产证据 | 通用文件工件及任意节点子图的选择性重跑 |
+| P4-03 | Fake 和真实 Codex 本机 SSE 走通 Planner、Implementer、Tester、Reviewer 和候选人工门。固定 Tester 检查是真实 Git 调用 | 项目构建及测试套件配方的隔离执行 |
+| P4-04 | 人工续作租约重启保留，拒绝符号链接、未解冲突和旧 revision。私有目录重放发布新候选和 P3 快照，源分支及历史保留 | 续作发布及记录结算间的专门故障组合 |
+| P4-05 | 保留 UTC tick、并行工作流入队、停启和 occurrence 唯一性证据 | 五角色周期触发事务边界注入 |
+| P4-06 | 100 条事务恢复、真实 Git 发布后崩溃及真实并行部分成功与双活动作用域恢复已有证据。单账户一个 App Server 是本期批准范围 | 测试、审查、人工决定及周期批次的完整跨进程故障矩阵 |
+
+- 真正的 Codex 0.174.0 与 Release daemon 本机 SSE 单元 `wmcterm-verify-p4-final-1796693342.service` 退出 0。串行和并行五角色在同一候选上完成实际 Git 检查、只读审查和人工门。要求修改后的新 Execution 复用原计划，生成新快照和审查。另有真实冲突续作、两路活动中 SIGKILL 和一侧已成功另一侧未决的 SIGKILL。
+- Fake Provider 及 Release GUI 在后台 Xvfb 通过工件篡改拒绝、要求修改、选择性重跑及周期五角色恢复。并行审批实际通过原生界面提交。[五角色 DAG](screenshots/p4/five-role-dag.png) · [候选审查门](screenshots/p4/five-role-gate.png)
+- `cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、宿主 `cargo test --offline --workspace`（505 通过、4 项默认忽略）和两个 Release 构建均通过。P1/P2 目录、P3 Diff 与 Review、UI、Runtime Control、Window State 回归通过。P2 审批与 SQLite 故障专项 `wmcterm-verify-close-p2-1796693343.service` 退出 0。
+
+物理 GPU 单元 `wmcterm-verify-p4-final-gpu-1796693229.service` 退出 0。Intel UHD 730 Vulkan、后台 Mutter/Xwayland、900×620 Release 窗口，固定 P2 对照 7.421 ms。暖机配对 p95 为 3.427→3.539 ms（+3.268%）和 3.294→3.470 ms（+5.343%），每段 207 或 208 帧。混合 p99 为 3.858 和 4.053 ms，峰值 RSS 为 655.3 和 657.4 MiB，分别输出 900 行 PTY。冷启动前最多 50 帧的最大值为 Terminal 21.122 ms、Diff 22.899 ms、Review 21.522 ms。
+
+混合负载包含 18 次节点控制变更、动态 Review 决定和两路连续 Transcript。每路 1,500 条已完整持久化。六次混合 PTY 输入回执为 83.6、15.0、9.0、6.7、11.9 和 11.7 ms，约 90 ms 的尾部峰值再次出现。保留 P3 门槛及既有 6.683% 和 3.610% 配对结果。[本轮物理 GPU 数据](benchmarks/p4-physical-gpu-final-phase.json)
+
+执行入口沿用本节宿主临时单元参数，增加 `--setenv=WMCTERM_WORKFLOW_GPU=1`，调用 `scripts/orchestration-runtime-smoke.py --gpu-report FILE`。测试只连接本机 SSE。
+
+本地源码提交 `5de9e2a`，新增迁移 `0009`。生产派发默认关闭。同账户多 App Server 按批准范围保留为后续增强。本阶段无在线模型测试。未满足矩阵中全部原始验收项，P4 未结项。
+
 ## P5 运维、发布与平台扩展
 
 | ID | 任务和交付件 | 依赖 | 验收标准 |

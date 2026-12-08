@@ -125,3 +125,7 @@ JSON 工件的关联身份由 Execution、Node 和声明别名组成。内容用
 ### 私有提交及 Integration 状态
 
 受控提交记录生产 Run、源 Worktree、Base、源分支、发布 ref、commit OID 和 tree OID。Integration Node 从冻结 DAG 的两路提交工件形成新候选。已确认冲突保留 checkout 并阻塞该节点；未验证的上次执行保留 Git ref、操作证据及历史。
+
+### 候选证据与计划复用
+
+候选快照关联 Git 提交及树身份。Tester 和 Reviewer 的证据均引用同一 Execution 的 Snapshot ID，分别保留生产操作和 Run。人工门保存通过核验的候选 OID 与 Review revision。选择性重跑创建带 parent Execution ID 的批次。复用节点通过 inherited_node_id 指向原 Planner，并以复用标记投影；新写节点和审查证据各自结算。

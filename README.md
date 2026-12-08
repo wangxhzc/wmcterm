@@ -908,3 +908,22 @@ The parallel TOML example and candidate review requirements are in the
 [Workflow design](docs/agent-orchestration-workflow.md).
 The production background switch remains off by default. See the
 [P4 acceptance matrix](docs/agent-orchestration-tasks.md#p4-实施与验收矩阵).
+
+For the five-role workflow, publish the read-only Planner and Reviewer as
+`planner@1` and `reviewer@1`, then publish `serial_review` or
+`parallel_review` with `wmcterm workflow publish-template`. The built-in
+Tester runs the fixed `git diff --check` recipe. In the native DAG, the
+approval node links to the checked candidate Diff, test report and review
+findings. Linux production uses one active App Server per dedicated account.
+
+```bash
+wmcterm integration edit EXECUTION_UUID NODE_UUID NODE_REVISION
+wmcterm integration submit EXECUTION_UUID NODE_UUID UPDATED_NODE_REVISION EDIT_UUID
+wmcterm integration cancel EXECUTION_UUID NODE_UUID UPDATED_NODE_REVISION EDIT_UUID
+wmcterm workflow retry-select TASK_UUID PRIOR_EXECUTION_UUID TASK_REVISION WORKFLOW_REVISION_UUID inputs.json implement
+```
+
+Edit the conflict files in the Integration checkout returned by `integration
+edit`. For the parallel template pass `left right` to `retry-select`. The old
+plan can be reused once its inputs and identity match, while all candidate
+work and validation run again. [Workflow examples](docs/agent-orchestration-workflow.md)

@@ -186,3 +186,9 @@ Codex Agent Revision 的 `model` 可为 `default` 或精确的 Provider 模型 I
 `node.pause`、`node.resume` 接受 `execution_id`、`node_id`、`expected_revision` 和幂等键，适用于 `pending` 或 `ready` 节点。活动 Turn 使用现有 Run 控制，待审批节点沿用审批账本和期限。
 
 `execution.get` 返回 `resource_budget`、`reserved_resources` 和每节点的 `paused`。成功的 Integration 结果包含 `candidate.oid`、`tree_oid`、`base_oid` 和 `ref`。阻塞结果提供 `reason_code`，已确认冲突提供路径列表和保留的 checkout。 `service.status.codex_production_parallelism` 给出生产账户并发上限 1 和原因。
+
+### 冲突续作、候选证据及选择性重跑
+
+`integration.edit.begin`、`integration.edit.submit`、`integration.edit.cancel` 接受 Execution、Node、预期 revision 和幂等键。begin 返回目录及 edit ID，submit 和 cancel 额外要求 edit ID。CLI 对应 `wmcterm integration edit|submit|cancel`。节点投影显示待处理操作。普通操作门沿用 P3 前的命令形态；`review_approval` 还要求 `expected_review_revision`，CLI 将该值放在决定参数之后。
+
+`artifact.list/get` 支持 `candidate_snapshot`、`test_report` 和 `review_findings`，附带快照及生产者。普通 JSON 计划与 Git commit 工件继续按原作用域查询。选择性重跑通过 `task.retry.selected_nodes` 表达。 `service.status.codex_production_parallelism.wait_reason` 以及就绪 Node 的 `dispatch_wait_reason` 区分账户忙与旧进程作用域待核实。

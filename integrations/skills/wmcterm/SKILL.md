@@ -484,3 +484,9 @@ occurrences and blocked reason. A newly created schedule is paused by default.
 Enable a recurring schedule only when the user authorizes its timing, inputs,
 workflow and possible provider consumption. Keep previous Run and lease
 evidence when uncertain; request coordination before retrying.
+
+Workflow conflict continuation uses `wmcterm integration edit EXECUTION NODE
+REVISION` to reserve the checkout and `wmcterm integration submit EXECUTION
+NODE REVISION EDIT_ID` after explicit operator edits. A Workflow Review gate
+requires the Review revision from `wmcterm gate get NODE`. See the CLI help
+for the scoped `workflow retry-select` form.

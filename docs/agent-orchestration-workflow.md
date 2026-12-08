@@ -223,3 +223,11 @@ right = { ref = "nodes.right.outputs.commit" }
 Worker 在隔离 checkout 按固定 OID 汇合并发布私有候选 ref。操作门同意时重新验证候选身份并记录 OID 和 ref。用于同一候选的测试报告、P3 Snapshot 与 Reviewer Gate 待接合。
 
 可选的顶层 `[resources]` 接受 `cpu_millicores`、`memory_mib`、`pids`。1000 mCPU、1024 MiB、256 PIDs 允许两个默认资源 Run 同时派发。单节点无法满足预算时发布失败；容量不足时后续派发等待预留释放。各 Runner 的 cgroup 继续执行独立硬限制。汇总 Token 使用各 Session 的累计高水位，已发出的并行请求可能造成软预算超额。
+
+### 五角色模板与选择性重跑
+
+生产执行由已发布的 `planner@1`、`implementer@1`、`reviewer@1` 提供。Planner 以只读、单 Turn 在干净的基准 Worktree 生成含 1 至 8 个步骤的 JSON 计划。计划只提供文本建议。Implementer 从受控分支提交产物，串行模板生成单输入候选，并行模板合并两个固定源 OID。
+
+Tester 执行服务允许的固定 `git-diff-check` 配方。记录 argv、退出码、十秒时限、输出上限、Base、候选 OID 和 Snapshot ID。本配方覆盖 Git 差异的空白和冲突标记检查；项目级构建和测试配方待独立准入。Reviewer 使用同一 P3 快照的只读 review/start 路径。人工门校验候选 ref、快照、测试报告、审查结果及 Review revision。
+
+`workflow retry-select` 首批支持显式选中全部 Implementer。新 Execution 只有在工作流 revision、基准、主 Worktree、冻结输入及 Planner revision 相同且源工件摘要通过时才复用原计划。新节点标有原 Node ID，且无新 Run。所有写节点、Integration、Tester、Reviewer 和人工门重新运行。未知写者或 Git 意图继续阻断重跑。
