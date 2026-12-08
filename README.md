@@ -740,8 +740,27 @@ execution requires the later execution safety gate.
 
 ### Linux task catalog and Runtime previews
 
-Use **Open Project Tasks** in the command palette to browse registered projects,
-create a draft, inspect a Run, or review its output and pending requests. CLI
+Use **Projects** in the title bar or **Open Project Tasks** in the command
+palette to open project management. The project overview shows the checkout,
+base ref, and managed Worktrees. Task lists show status, priority, and the latest
+execution, with status filters and pagination. Open a draft to edit its title,
+instructions, or priority. Press Escape to return to the terminal. Opening
+**Projects** again returns to the previous management page.
+
+**Register Current Workspace as Project** previews the Git checkout, branch,
+and HEAD before registration. An existing repository opens its registered project.
+
+Open **Background Codex Setup** from the command palette or project management on
+Linux. Enter the supported Codex executable and the port of an existing trusted
+loopback CONNECT proxy. Drain the user service before changing the dedicated
+account or dispatch settings. Browser authorization uses the dedicated daemon
+account. The GUI writes a single user service override after explicit
+confirmation, and starting the service is a separate confirmed action. The service
+still checks its production admission conditions on startup. Units with existing
+overrides can continue to be configured using the documented CLI procedure.
+
+Use project management to create a draft, inspect a Run, or review its output
+and pending requests. CLI
 navigation includes `wmcterm task list PROJECT_UUID`, `wmcterm execution get
 EXECUTION_UUID`, `wmcterm run list NODE_UUID`, and `wmcterm run transcript
 RUN_UUID`. Scheduler and project pause controls are persistent.

@@ -1,13 +1,27 @@
 //! Native Task and Run workspace projections for the independent orchestration service.
 
-use crate::i18n::Language;
+use crate::{
+    i18n::Language,
+    production_setup::{self, Operation, Setup},
+};
 use serde_json::{Value, json};
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum View {
     Projects,
+    Project(String),
+    RegisterProject {
+        path: String,
+        name: String,
+    },
     Tasks(String),
+    TaskPage {
+        project: String,
+        state: Option<&'static str>,
+        page: Option<String>,
+    },
+    CodexSetup(Setup),
     RetryPreview(Value),
     TestRecipes {
         project: String,
@@ -90,13 +104,29 @@ pub(crate) enum View {
 }
 
 impl View {
+    pub(crate) fn is_management(&self) -> bool {
+        matches!(
+            self,
+            Self::Projects
+                | Self::Project(_)
+                | Self::RegisterProject { .. }
+                | Self::Tasks(_)
+                | Self::TaskPage { .. }
+                | Self::Task(_)
+                | Self::CodexSetup(_)
+        )
+    }
+
     pub(crate) fn title(&self, language: Language) -> &'static str {
         let title = match self {
             Self::Projects => ("Project tasks", "项目任务"),
+            Self::Project(_) => ("Project overview", "项目概览"),
+            Self::RegisterProject { .. } => ("Register a project", "注册项目"),
+            Self::CodexSetup(_) => ("Background Codex", "后台 Codex"),
             Self::TestRecipes { .. } => ("Project test recipes", "项目测试配方"),
             Self::TestRecipe { .. } => ("Test recipe revision", "测试配方修订版"),
             Self::RetryPreview(_) => ("Selective retry preview", "选择性重跑预览"),
-            Self::Tasks(_) => ("Tasks", "任务"),
+            Self::Tasks(_) | Self::TaskPage { .. } => ("Tasks", "任务"),
             Self::Task(_) => ("Task and execution", "任务与执行批次"),
             Self::Agents { .. } => ("Select an Agent revision", "选择 Agent 修订版"),
             Self::WorkflowCatalog { .. } => ("Workflow revisions", "工作流修订版"),
@@ -124,6 +154,11 @@ pub(crate) enum Action {
         view: View,
     },
     Prompt(Prompt),
+    OpenCheckout {
+        name: String,
+        path: String,
+    },
+    Production(Operation, Setup),
     None,
 }
 
@@ -131,6 +166,17 @@ pub(crate) enum Action {
 pub(crate) enum Prompt {
     TaskTitle(String),
     TaskSpec(String, String),
+    EditTask {
+        id: String,
+        revision: i64,
+        title: String,
+        spec: String,
+        priority: i64,
+        field: &'static str,
+    },
+    CodexExecutable(Setup),
+    CodexPort(Setup),
+    ConfirmProduction(Operation, Setup),
     RetryNodes {
         task: String,
         revision: i64,
@@ -176,6 +222,36 @@ impl Prompt {
         match self {
             Self::TaskTitle(_) => label(lang, "Task title", "任务标题"),
             Self::TaskSpec(..) => label(lang, "Task instructions", "任务说明"),
+            Self::EditTask { field: "title", .. } => label(lang, "Task title", "任务标题"),
+            Self::EditTask {
+                field: "priority", ..
+            } => label(lang, "Priority (1–5)", "优先级（1–5）"),
+            Self::EditTask { .. } => label(lang, "Task instructions", "任务说明"),
+            Self::CodexExecutable(_) => label(
+                lang,
+                "Absolute path to supported Codex executable",
+                "输入支持的 Codex 可执行文件绝对路径",
+            ),
+            Self::CodexPort(_) => label(
+                lang,
+                "Port of your existing local CONNECT proxy",
+                "输入已有本机 CONNECT 代理的端口",
+            ),
+            Self::ConfirmProduction(Operation::Enable, _) => label(
+                lang,
+                "Type ENABLE to allow queued tasks to run when the service starts",
+                "输入 ENABLE 确认服务启动后可执行排队任务",
+            ),
+            Self::ConfirmProduction(Operation::Start, _) => label(
+                lang,
+                "Type START to start the service; enabled dispatch can run queued tasks",
+                "输入 START 启动服务，已启用的派发可执行排队任务",
+            ),
+            Self::ConfirmProduction(_, _) => label(
+                lang,
+                "Type CONFIRM to apply this action",
+                "输入 CONFIRM 执行此操作",
+            ),
             Self::RetryNodes { .. } => label(
                 lang,
                 "Node keys, separated by spaces",
@@ -210,8 +286,67 @@ impl Prompt {
         }
     }
 
+    pub(crate) fn initial(&self) -> String {
+        match self {
+            Self::EditTask {
+                field: "title",
+                title,
+                ..
+            } => title.clone(),
+            Self::EditTask {
+                field: "priority",
+                priority,
+                ..
+            } => priority.to_string(),
+            Self::EditTask { spec, .. } => spec.clone(),
+            Self::CodexExecutable(setup) => setup.executable.clone(),
+            Self::CodexPort(setup) => setup.port.clone(),
+            _ => String::new(),
+        }
+    }
+
     pub(crate) fn submit(self, input: String) -> Action {
         match self {
+            Self::CodexExecutable(mut setup) => {
+                setup.executable = input.trim().to_owned();
+                setup.notice = None;
+                Action::Show(View::CodexSetup(setup))
+            }
+            Self::CodexPort(mut setup) => {
+                setup.port = input.trim().to_owned();
+                setup.notice = None;
+                Action::Show(View::CodexSetup(setup))
+            }
+            Self::ConfirmProduction(operation, setup) => {
+                let expected = match operation {
+                    Operation::Enable => "ENABLE",
+                    Operation::Start => "START",
+                    _ => "CONFIRM",
+                };
+                if input.trim() == expected {
+                    Action::Production(operation, setup)
+                } else {
+                    Action::Show(View::CodexSetup(setup))
+                }
+            }
+            Self::EditTask {
+                id,
+                revision,
+                field,
+                ..
+            } => {
+                let mut params = json!({"task_id":id,"expected_revision":revision});
+                params[field] = if field == "priority" {
+                    input
+                        .trim()
+                        .parse::<i64>()
+                        .ok()
+                        .map_or(Value::Null, |priority| json!(priority))
+                } else {
+                    json!(input)
+                };
+                command("task.update", params, View::Task(id))
+            }
             Self::TaskTitle(project) => Action::Prompt(Self::TaskSpec(project, input)),
             Self::TaskSpec(project, title) => command(
                 "task.create",
@@ -353,6 +488,9 @@ fn item(title: impl Into<String>, action: Action) -> Row {
         action,
     }
 }
+pub(crate) fn prepend_error(rows: &mut Vec<Row>, error: String) {
+    rows.insert(0, item(error, Action::None));
+}
 fn show(title: impl Into<String>, view: View) -> Row {
     item(title, Action::Show(view))
 }
@@ -377,69 +515,466 @@ fn items(page: &Value) -> impl Iterator<Item = &Value> {
     page["items"].as_array().into_iter().flatten()
 }
 
+fn state_label(state: &str, lang: Language) -> &str {
+    match state {
+        "enabled" => label(lang, "Enabled", "已启用"),
+        "paused" => label(lang, "Paused", "已暂停"),
+        "archived" => label(lang, "Archived", "已归档"),
+        "ready" => label(lang, "Ready", "就绪"),
+        "draft" => label(lang, "Draft", "草稿"),
+        "queued" => label(lang, "Queued", "排队中"),
+        "running" => label(lang, "Running", "运行中"),
+        "blocked" => label(lang, "Blocked", "已阻塞"),
+        "awaiting_review" => label(lang, "Awaiting review", "待审查"),
+        "succeeded" => label(lang, "Succeeded", "已成功"),
+        "failed" => label(lang, "Failed", "失败"),
+        "cancelled" => label(lang, "Cancelled", "已取消"),
+        state => state,
+    }
+}
+
+fn dispatch_reason<'a>(status: &Value, lang: Language) -> &'a str {
+    match status["reason_code"].as_str() {
+        Some("production_dispatch_disabled") => {
+            label(lang, "Background dispatch is off", "后台派发未启用")
+        }
+        Some("restore_requires_readmission") => label(
+            lang,
+            "Restored data requires readmission",
+            "恢复数据后需要重新准入",
+        ),
+        Some("production_storage_unavailable") => {
+            label(lang, "Background storage unavailable", "后台存储不可用")
+        }
+        Some("production_scope_unverified") => label(
+            lang,
+            "Previous runner ownership needs verification",
+            "需要核查旧 Runner 进程归属",
+        ),
+        _ if status["dispatch_enabled"] == true => {
+            label(lang, "Background dispatch enabled", "后台派发已启用")
+        }
+        _ => label(lang, "Background dispatch unavailable", "后台派发不可用"),
+    }
+}
+
+fn load_tasks(
+    project: &str,
+    state: Option<&'static str>,
+    page: Option<&str>,
+    lang: Language,
+) -> Result<Vec<Row>, String> {
+    let t = |en, zh| label(lang, en, zh);
+    let view = View::TaskPage {
+        project: project.into(),
+        state,
+        page: page.map(str::to_owned),
+    };
+    let project_info = rpc("project.get", json!({"project_id":project}))?;
+    let mut rows = vec![
+        item(text(&project_info, "name"), Action::None),
+        show(
+            t("Project overview", "项目概览"),
+            View::Project(project.into()),
+        ),
+        item(
+            t("Create draft task", "创建任务草稿"),
+            Action::Prompt(Prompt::TaskTitle(project.into())),
+        ),
+        show(t("Refresh", "刷新"), view),
+    ];
+    if state.is_some() {
+        rows.push(show(
+            t("Clear task status filter", "清除任务状态筛选"),
+            View::Tasks(project.into()),
+        ));
+    } else {
+        for state in [
+            "draft",
+            "queued",
+            "running",
+            "awaiting_review",
+            "blocked",
+            "failed",
+            "succeeded",
+            "cancelled",
+        ] {
+            rows.push(show(
+                format!("{} · {}", t("Filter", "筛选"), state_label(state, lang)),
+                View::TaskPage {
+                    project: project.into(),
+                    state: Some(state),
+                    page: None,
+                },
+            ));
+        }
+    }
+    let tasks = rpc(
+        "task.list",
+        json!({"project_id":project,"state":state,"page_token":page,"limit":40}),
+    )?;
+    for task in items(&tasks) {
+        let task_state = text(task, "state");
+        let mut title = format!(
+            "{} · {} · P{}",
+            text(task, "title"),
+            state_label(&task_state, lang),
+            number(task, "priority")
+        );
+        if let Some(execution_no) = task["execution_no"].as_i64() {
+            let execution_state = text(task, "execution_state");
+            title.push_str(&format!(
+                " · {} #{execution_no} {}",
+                t("Execution", "批次"),
+                state_label(&execution_state, lang)
+            ));
+        }
+        if let Some(worktree) = task["worktree_id"].as_str() {
+            title.push_str(&format!(
+                " · Worktree {}",
+                worktree.chars().take(8).collect::<String>()
+            ));
+        }
+        rows.push(show(title, View::Task(text(task, "id"))));
+    }
+    if items(&tasks).next().is_none() {
+        rows.push(item(t("No matching tasks", "没有匹配的任务"), Action::None));
+    }
+    if let Some(token) = tasks["next_page_token"].as_str() {
+        rows.push(show(
+            t("Next page", "下一页"),
+            View::TaskPage {
+                project: project.into(),
+                state,
+                page: Some(token.into()),
+            },
+        ));
+    }
+    if page.is_some() {
+        rows.push(show(
+            t("First page", "返回第一页"),
+            View::TaskPage {
+                project: project.into(),
+                state,
+                page: None,
+            },
+        ));
+    }
+    Ok(rows)
+}
+
+fn load_setup(rows: &mut Vec<Row>, setup: &Setup, lang: Language) {
+    let t = |en, zh| label(lang, en, zh);
+    let setup = production_setup::remembered(setup);
+    let refresh = show(t("Refresh", "刷新"), View::CodexSetup(setup.clone()));
+    rows[0] = refresh;
+    rows.push(show(t("Projects", "项目列表"), View::Projects));
+    if let Some(notice) = &setup.notice {
+        rows.insert(0, item(notice, Action::None));
+    }
+    if !cfg!(target_os = "linux") {
+        rows.push(item(
+            t(
+                "Background Codex is available on Linux",
+                "后台 Codex 支持 Linux",
+            ),
+            Action::None,
+        ));
+        return;
+    }
+    let service = production_setup::status(&setup);
+    let state = service
+        .as_ref()
+        .map(|status| status.state.as_str())
+        .unwrap_or("");
+    rows.push(item(
+        format!("{} · {state}", t("User service", "用户服务")),
+        Action::None,
+    ));
+    match service.as_ref() {
+        Ok(status) => {
+            match &status.account {
+                Ok(authenticated) => {
+                    let auth = match authenticated {
+                        Some(true) => t("Dedicated account authorized", "专用账户已授权"),
+                        Some(false) => t("Dedicated account needs authorization", "专用账户待授权"),
+                        None => t(
+                            "Enter the Codex executable to check the account",
+                            "输入 Codex 路径以查询专用账户",
+                        ),
+                    };
+                    rows.push(item(auth, Action::None));
+                }
+                Err(error) => rows.push(item(format!("{error:#}"), Action::None)),
+            }
+            if status.configured {
+                rows.push(item(
+                    t("GUI dispatch override configured", "已配置 GUI 派发设置"),
+                    Action::None,
+                ));
+            }
+        }
+        Err(error) => rows.push(item(error.to_string(), Action::None)),
+    }
+    rows.push(item(
+        format!(
+            "{} · {}",
+            t("Codex executable", "Codex 可执行文件"),
+            setup.executable
+        ),
+        Action::Prompt(Prompt::CodexExecutable(setup.clone())),
+    ));
+    rows.push(item(
+        format!(
+            "{} · {}",
+            t("Local CONNECT proxy port", "本机 CONNECT 代理端口"),
+            setup.port
+        ),
+        Action::Prompt(Prompt::CodexPort(setup.clone())),
+    ));
+    if matches!(state, "inactive" | "failed") {
+        rows.push(item(
+            t(
+                "Authorize dedicated account in browser",
+                "在浏览器授权专用账户",
+            ),
+            Action::Production(Operation::Login, setup.clone()),
+        ));
+        rows.push(item(
+            t("Sign out dedicated account", "退出专用账户"),
+            Action::Prompt(Prompt::ConfirmProduction(Operation::Logout, setup.clone())),
+        ));
+        let configured = service.as_ref().is_ok_and(|status| status.configured);
+        let (title, operation) = if configured {
+            (
+                t("Disable background dispatch", "禁用后台派发"),
+                Operation::Disable,
+            )
+        } else {
+            (
+                t(
+                    "Configure and enable background dispatch",
+                    "配置并启用后台派发",
+                ),
+                Operation::Enable,
+            )
+        };
+        rows.push(item(
+            title,
+            Action::Prompt(Prompt::ConfirmProduction(operation, setup.clone())),
+        ));
+        rows.push(item(
+            t("Start user service", "启动用户服务"),
+            Action::Prompt(Prompt::ConfirmProduction(Operation::Start, setup.clone())),
+        ));
+    } else if state == "active" {
+        rows.push(item(
+            t("Drain and stop user service", "等待活动任务结束并停止服务"),
+            Action::Prompt(Prompt::ConfirmProduction(Operation::Drain, setup.clone())),
+        ));
+    }
+    rows.push(item(
+        t("Check running service diagnostics", "查看后台服务诊断"),
+        Action::Production(Operation::Diagnose, setup),
+    ));
+}
+
 pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
     let t = |en, zh| label(lang, en, zh);
     let mut rows = vec![show(t("Refresh", "刷新"), view.clone())];
     match view {
         View::Projects => {
-            let status = rpc("scheduler.status", json!({}))?;
-            let label = if status["paused"] == true {
-                t("Resume scheduler", "恢复调度")
-            } else {
-                t("Pause scheduler", "暂停调度")
-            };
-            let method = if status["paused"] == true {
-                "scheduler.resume"
-            } else {
-                "scheduler.pause"
-            };
-            rows.push(item(
-                label,
-                command(
-                    method,
-                    json!({"expected_revision":status["revision"]}),
-                    view.clone(),
-                ),
+            rows.push(show(
+                t("Background Codex setup", "后台 Codex 设置"),
+                View::CodexSetup(Setup::default()),
             ));
-            if status["dispatch_enabled"] == false {
+            match rpc("scheduler.status", json!({})) {
+                Ok(status) => {
+                    let (title, method) = if status["paused"] == true {
+                        (t("Resume scheduler", "恢复调度"), "scheduler.resume")
+                    } else {
+                        (t("Pause scheduler", "暂停调度"), "scheduler.pause")
+                    };
+                    rows.push(item(
+                        title,
+                        command(
+                            method,
+                            json!({"expected_revision":status["revision"]}),
+                            view.clone(),
+                        ),
+                    ));
+                    if status["dispatch_enabled"] == false {
+                        rows.push(item(dispatch_reason(&status, lang), Action::None));
+                    }
+                }
+                Err(error) => rows.push(item(
+                    format!("{} · {error}", t("Service unavailable", "后台服务不可用"),),
+                    Action::None,
+                )),
+            }
+            if let Ok(page) = rpc("project.list", json!({"limit":100})) {
+                for project in items(&page) {
+                    rows.push(show(
+                        format!(
+                            "{} · {} · {}",
+                            text(project, "name"),
+                            state_label(&text(project, "state"), lang),
+                            text(project, "checkout_label")
+                        ),
+                        View::Project(text(project, "id")),
+                    ));
+                }
+                if items(&page).next().is_none() {
+                    rows.push(item(
+                        t(
+                            "Register a workspace from the command palette",
+                            "从命令面板注册当前工作区",
+                        ),
+                        Action::None,
+                    ));
+                }
+            }
+        }
+        View::RegisterProject { path, name } => {
+            rows.push(show(t("Projects", "项目列表"), View::Projects));
+            match rpc("project.preview", json!({"path":path})) {
+                Ok(preview) => {
+                    rows.push(item(
+                        format!("{} · {}", name, text(&preview, "checkout_path")),
+                        Action::None,
+                    ));
+                    rows.push(item(
+                        format!(
+                            "{} · {} · {}",
+                            t("HEAD", "当前 HEAD"),
+                            text(&preview, "branch"),
+                            text(&preview, "base_oid")
+                        ),
+                        Action::None,
+                    ));
+                    if let Some(id) = preview["existing_project_id"].as_str() {
+                        rows.push(show(
+                            t("Open existing project", "打开已注册项目"),
+                            View::Project(id.into()),
+                        ));
+                    } else {
+                        rows.push(item(
+                            t("Confirm registration", "确认注册"),
+                            command(
+                                "project.register",
+                                json!({"path":preview["checkout_path"],"name":name,
+                                "expected_base_oid":preview["base_oid"],
+                                "expected_repository_identity":preview["repository_identity"]}),
+                                View::Projects,
+                            ),
+                        ));
+                    }
+                }
+                Err(error) => rows.push(item(error, Action::None)),
+            }
+        }
+        View::Project(id) => {
+            let project = rpc("project.get", json!({"project_id":id}))?;
+            let name = text(&project, "name");
+            rows.insert(
+                0,
+                item(
+                    format!("{} · {}", name, state_label(&text(&project, "state"), lang)),
+                    Action::None,
+                ),
+            );
+            rows.push(show(t("All projects", "项目列表"), View::Projects));
+            rows.push(show(t("Tasks", "任务列表"), View::Tasks(id.clone())));
+            rows.push(show(
+                t("Test recipes", "测试配方"),
+                View::TestRecipes {
+                    project: id.clone(),
+                    page: None,
+                },
+            ));
+            rows.push(item(
+                format!(
+                    "{} · {}",
+                    t("Checkout", "检出目录"),
+                    text(&project, "checkout_label")
+                ),
+                Action::None,
+            ));
+            rows.push(item(
+                format!(
+                    "{} · {}",
+                    t("Base ref", "基准引用"),
+                    text(&project, "base_ref")
+                ),
+                Action::None,
+            ));
+            if let Some(path) = project["checkout_path"].as_str() {
                 rows.push(item(
-                    t(
-                        "Production execution is locked pending isolation verification",
-                        "生产执行已锁定，等待隔离验证",
+                    t("Open project terminal", "打开项目终端"),
+                    Action::OpenCheckout {
+                        name,
+                        path: path.into(),
+                    },
+                ));
+            }
+            if let Ok(status) = rpc("scheduler.status", json!({})) {
+                rows.push(show(
+                    dispatch_reason(&status, lang),
+                    View::CodexSetup(Setup::default()),
+                ));
+            }
+            if project["state"] != "archived" {
+                let paused = project["state"] == "paused";
+                rows.push(item(
+                    if paused {
+                        t("Resume this project", "恢复此项目")
+                    } else {
+                        t("Pause this project", "暂停此项目")
+                    },
+                    command(
+                        "project.update",
+                        json!({"project_id":id,"expected_revision":project["revision"],
+                        "state": if paused { "enabled" } else { "paused" }}),
+                        view.clone(),
+                    ),
+                ));
+                rows.push(item(
+                    t("Create managed Worktree", "创建受管 Worktree"),
+                    command(
+                        "worktree.create",
+                        json!({"project_id":id,"expected_revision":project["revision"]}),
+                        view.clone(),
+                    ),
+                ));
+            }
+            let worktrees = rpc("worktree.list", json!({"project_id":id,"limit":100}))?;
+            rows.push(item(t("Managed Worktrees", "受管 Worktree"), Action::None));
+            for tree in items(&worktrees) {
+                rows.push(item(
+                    format!(
+                        "{} · {} · {}",
+                        text(tree, "branch_ref"),
+                        state_label(&text(tree, "state"), lang),
+                        text(tree, "path_label")
                     ),
                     Action::None,
                 ));
             }
-            for project in items(&rpc("project.list", json!({"limit":100}))?) {
-                rows.push(show(
-                    text(project, "name"),
-                    View::Tasks(text(project, "id")),
+            if items(&worktrees).next().is_none() {
+                rows.push(item(
+                    t("No managed Worktrees", "暂无受管 Worktree"),
+                    Action::None,
                 ));
             }
         }
-        View::Tasks(project) => {
-            rows.push(show(
-                t("Project test recipes", "项目测试配方"),
-                View::TestRecipes {
-                    project: project.clone(),
-                    page: None,
-                },
-            ));
-
-            rows.push(show(t("Projects", "项目"), View::Projects));
-            rows.push(item(
-                t("Create draft task", "创建任务草稿"),
-                Action::Prompt(Prompt::TaskTitle(project.clone())),
-            ));
-            for task in items(&rpc(
-                "task.list",
-                json!({"project_id":project,"limit":100}),
-            )?) {
-                rows.push(show(
-                    format!("{} · {}", text(task, "title"), text(task, "state")),
-                    View::Task(text(task, "id")),
-                ));
-            }
+        View::Tasks(project) => return load_tasks(project, None, None, lang),
+        View::TaskPage {
+            project,
+            state,
+            page,
+        } => return load_tasks(project, *state, page.as_deref(), lang),
+        View::CodexSetup(setup) => {
+            load_setup(&mut rows, setup, lang);
         }
         View::Task(id) => {
             let task = rpc("task.get", json!({"task_id":id}))?;
@@ -455,7 +990,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
             rows.insert(
                 0,
                 item(
-                    format!("{} · {}", text(&task, "title"), state),
+                    format!("{} · {}", text(&task, "title"), state_label(&state, lang)),
                     Action::None,
                 ),
             );
@@ -463,6 +998,66 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 t("All project tasks", "项目任务列表"),
                 View::Tasks(project.clone()),
             ));
+            let priority = number(&task, "priority");
+            rows.push(item(
+                format!("{} · {priority}", t("Priority", "优先级")),
+                Action::None,
+            ));
+            if let Some(tree) = details["primary_worktree_id"]
+                .as_str()
+                .or(task["requested_worktree_id"].as_str())
+            {
+                rows.push(item(format!("Worktree · {tree}"), Action::None));
+            }
+            if let Some(node) = details["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|node| node["dispatch_wait_reason"].is_string())
+            {
+                rows.push(item(
+                    format!(
+                        "{} · {}",
+                        t("Dispatch blocked", "等待派发"),
+                        text(node, "dispatch_wait_reason")
+                    ),
+                    Action::None,
+                ));
+            } else if matches!(state.as_str(), "draft" | "queued")
+                && let Ok(status) = rpc("scheduler.status", json!({}))
+                && status["dispatch_enabled"] == false
+            {
+                rows.push(show(
+                    dispatch_reason(&status, lang),
+                    View::CodexSetup(Setup::default()),
+                ));
+            }
+            let spec = text(&task, "spec");
+            for line in spec.lines().filter(|line| !line.trim().is_empty()).take(8) {
+                rows.push(item(
+                    line.chars().take(240).collect::<String>(),
+                    Action::None,
+                ));
+            }
+            if state == "draft" {
+                for (field, title) in [
+                    ("title", t("Edit task title", "编辑标题")),
+                    ("spec", t("Edit task instructions", "编辑任务说明")),
+                    ("priority", t("Edit priority", "编辑优先级")),
+                ] {
+                    rows.push(item(
+                        title,
+                        Action::Prompt(Prompt::EditTask {
+                            id: id.clone(),
+                            revision: number(&task, "revision"),
+                            title: text(&task, "title"),
+                            spec: spec.clone(),
+                            priority,
+                            field,
+                        }),
+                    ));
+                }
+            }
             if state == "draft" || workflow && matches!(state.as_str(), "failed" | "cancelled") {
                 rows.push(show(
                     t("Select Workflow revision", "选择工作流修订版"),

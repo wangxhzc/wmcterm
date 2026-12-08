@@ -249,12 +249,22 @@ fn list_tasks(db: &Connection, p: &Value) -> Result<Value> {
     let project = uuid(p, "project_id")?;
     let limit = p["limit"].as_i64().unwrap_or(25).clamp(1, 100);
     let after = p["page_token"].as_str().unwrap_or_default();
-    let mut stmt=db.prepare("SELECT id,title,priority,state,revision FROM tasks WHERE project_id=?1 AND id>?2 ORDER BY id LIMIT ?3")?;
+    let state = p["state"].as_str();
+    let mut stmt = db.prepare(
+        "SELECT tasks.id,title,priority,tasks.state,tasks.revision,
+            COALESCE(e.primary_worktree_id,tasks.requested_worktree_id),e.execution_no,e.state
+         FROM tasks LEFT JOIN executions e ON e.id=(
+            SELECT id FROM executions WHERE task_id=tasks.id ORDER BY execution_no DESC LIMIT 1
+         )
+         WHERE project_id=?1 AND tasks.id>?2 AND (?4 IS NULL OR tasks.state=?4)
+         ORDER BY tasks.id LIMIT ?3",
+    )?;
     let mut items = stmt
-        .query_map(params![project, after, limit + 1], |r| {
+        .query_map(params![project, after, limit + 1, state], |r| {
             Ok(json!({"id":r.get::<_,String>(0)?,
         "title":r.get::<_,String>(1)?,"priority":r.get::<_,i64>(2)?,"state":r.get::<_,String>(3)?,
-        "revision":r.get::<_,i64>(4)?}))
+        "revision":r.get::<_,i64>(4)?,"worktree_id":r.get::<_,Option<String>>(5)?,
+        "execution_no":r.get::<_,Option<i64>>(6)?,"execution_state":r.get::<_,Option<String>>(7)?}))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let next = if items.len() > limit as usize {

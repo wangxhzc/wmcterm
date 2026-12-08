@@ -289,12 +289,31 @@ impl Service {
                     p["limit"].as_i64().unwrap_or(50).clamp(1, 200),
                 )
             }
+            "project.preview" => {
+                let repo = git::discover(Path::new(field(p, "path")?))?;
+                let oid = git::resolve_commit(&repo.root, "HEAD")?;
+                let existing: Option<String> = self.db.query_row(
+                    "SELECT projects.id FROM projects JOIN repositories ON repository_id=repositories.id WHERE identity_key=?1",
+                    [repo.identity.as_bytes()], |row| row.get(0),
+                ).optional()?;
+                Ok(json!({"checkout_path":repo.root.to_str(), "base_oid":oid,
+                    "branch":git::head_label(&repo.root)?, "repository_identity":repo.identity,"existing_project_id":existing}))
+            }
             "project.register" => store::mutate(&mut self.db, namespace, method, p, |tx| {
                 let checkout = Path::new(field(p, "path")?);
                 let repo = git::discover(checkout)?;
                 let name = field(p, "name")?;
                 let base = p["base_ref"].as_str().unwrap_or("HEAD");
-                git::resolve_commit(&repo.root, base)?;
+                let oid = git::resolve_commit(&repo.root, base)?;
+                ensure!(
+                    p["expected_base_oid"].is_null() || p["expected_base_oid"] == oid,
+                    "checkout HEAD changed; preview the project again"
+                );
+                ensure!(
+                    p["expected_repository_identity"].is_null()
+                        || p["expected_repository_identity"] == repo.identity,
+                    "repository changed; preview the project again"
+                );
                 let existing: Option<String> = tx.query_row("SELECT projects.id FROM projects JOIN repositories ON repository_id=repositories.id WHERE identity_key=?1",
                     [repo.identity.as_bytes()], |row|row.get(0)).optional()?;
                 if let Some(id) = existing {

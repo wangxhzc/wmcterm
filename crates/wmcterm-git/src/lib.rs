@@ -251,6 +251,11 @@ pub fn discover(path: &Path) -> Result<Repository> {
     })
 }
 
+pub fn head_label(path: &Path) -> Result<String> {
+    let bytes = line(git(path, &["rev-parse", "--abbrev-ref", "HEAD"])?)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub fn resolve_commit(path: &Path, reference: &str) -> Result<String> {
     validate_config(path)?;
     let oid = String::from_utf8(line(git(

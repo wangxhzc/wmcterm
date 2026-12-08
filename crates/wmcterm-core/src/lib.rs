@@ -1127,6 +1127,11 @@ impl Default for ActionRegistry {
                     command: || AppCommand::App(AppAction::CommandPalette),
                 },
                 BuiltinAction {
+                    id: "orchestration.codex_setup",
+                    title: "Background Codex Setup",
+                    command: || AppCommand::App(AppAction::CommandPalette),
+                },
+                BuiltinAction {
                     id: "orchestration.diff.toggle_layout",
                     title: "Toggle Diff Layout",
                     command: || AppCommand::App(AppAction::CommandPalette),

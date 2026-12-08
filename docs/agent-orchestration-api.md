@@ -113,6 +113,8 @@ P1/P2 基线采用快照加短轮询。快照一次读取受限范围并返回 `
 
 Linux 的 `wmctermd` 在私有数据目录下使用 `daemon.sock` 和 `SO_PEERCRED`。一个连接先握手，再执行一个请求。客户端按需发起新连接，事件使用 `events.list` 分批续读。P1 项目/Worktree 列表使用 ID 作为继续读取的游标，保留全量事件。项目更新使用顶层的 `name`、`base_ref`、`state`、`path` 可选字段。路径输入目前接受 UTF-8 字符串；项目 `checkout_path` 可为空，非 UTF-8 路径仍可按 ID 查询显示标签。备份、事件裁剪、push 和全局 Scheduler RPC 按后续阶段启用。GUI 的原有控制 socket 与协议维持各自的路由。
 
+`project.preview` 接收绝对路径 `path`，返回 Git 检出目录、当前分支、HEAD OID、仓库身份和已注册项目 ID。注册可附带 `expected_base_oid` 和 `expected_repository_identity`，服务在写入前复核预览。任务列表可指定 `state` 并继续使用 ID 游标，新增 `worktree_id`、`execution_no` 和 `execution_state` 字段用于列表展示。
+
 ### P2 已启用的数据接口
 
 当前 daemon 额外开放 `agent_definition.publish/get/list`、`task.create/get/list/enqueue/cancel/retry`、`execution.get` 和 `scheduler.status/pause/resume`。发布请求的 `definition` 为有界 JSON，`expected_revision=0` 表示首次创建。同一 key 的后续发布创建新 revision。P2 首个模板只允许一个 Agent 节点，入队需要明确 Agent revision 和已有的 ready Worktree。Scheduler 状态包含 `dispatch_enabled=false` 和 `production_isolation_unverified`；恢复全局开关不绕开安全门。Task/Worktree 绑定及已持久化的旧 epoch 写租约按 fail-closed 处理。

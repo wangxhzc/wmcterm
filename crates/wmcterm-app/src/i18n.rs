@@ -593,6 +593,7 @@ impl Language {
         }
         match id {
             "orchestration.tasks" => "打开项目任务",
+            "orchestration.codex_setup" => "后台 Codex 设置",
             "orchestration.diff.toggle_layout" => "切换差异布局",
             "project.navigate" => "打开已注册项目",
             "project.register_directory" => "注册当前工作区为项目",

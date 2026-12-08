@@ -81,17 +81,28 @@ def test(daemon, cli, root, gui, require_nul, p2_catalog):
         second = subprocess.run([daemon, "run"], env=env, capture_output=True, timeout=5)
         assert second.returncode != 0 and b"already in use" in second.stderr
         assert run_cli("service", "status")["agent_execution_enabled"] is False
+        preview = rpc("project.preview", path=str(repo))
+        assert preview["checkout_path"] == str(repo)
+        assert preview["base_oid"] == oid
+        assert preview["branch"] == git("rev-parse", "--abbrev-ref", "HEAD")
+        assert preview["existing_project_id"] is None
+        stale = rpc("project.register", path=str(repo), name="Stale preview",
+                    expected_base_oid="0" * 40, idempotency_key=str(uuid.uuid4()))
+        assert stale.get("code") is not None and not run_cli("project", "list")["items"]
         project = run_cli("project", "register", str(repo), "Fixture project")
         assert run_cli("project", "list")["items"][0]["id"] == project["id"]
+        assert rpc("project.preview", path=str(repo))["existing_project_id"] == project["id"]
         if gui:
             for key, value in (("XDG_RUNTIME_DIR", "runtime"), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "gui-data")):
                 directory = root / value
                 directory.mkdir(mode=0o700)
                 env[key] = str(directory)
-            env.update(WGPU_BACKEND="gl", WMCTERM_UI_LANGUAGE="en")
+            env.update(WGPU_BACKEND="gl", WMCTERM_UI_LANGUAGE="en", WMCTERM_FRAME_METRICS="1")
             for key in ("WMCTERM_CONTROL_SOCKET", "WMCTERM_SOCKET", "WMCTERM_WORKSPACE_ID", "WMCTERM_PANE_ID", "WMCTERM_SURFACE_ID"):
                 env.pop(key, None)
-            app = subprocess.Popen([cli, "gui"], cwd=root, env=env)
+            gui_log = root / "workbench-gui.log"
+            with gui_log.open("w") as output:
+                app = subprocess.Popen([cli, "gui"], cwd=root, env=env, stderr=output)
             processes.append(app)
             def window():
                 return subprocess.run(["xdotool", "search", "--name", "^wmcterm$"], capture_output=True, text=True).stdout.strip()
@@ -106,8 +117,41 @@ def test(daemon, cli, root, gui, require_nul, p2_catalog):
             subprocess.run(["xdotool", "key", "Return"], check=True)
             wait_for(lambda: any(item["name"] == "Fixture project" and Path(item["cwd"]) == repo
                                  for item in run_cli("workspace", "list")))
+            def key(*keys):
+                subprocess.run(["xdotool", "key", "--clearmodifiers", *keys], check=True)
+
+            def select(label):
+                subprocess.run(["xdotool", "type", "--clearmodifiers", label], check=True)
+                key("Return")
+                time.sleep(0.6)
+
+            key("ctrl+shift+p")
+            select("Open Project Tasks")
+            select("Fixture project")
+            select("Tasks")
+            select("Create draft task")
+            select("GUI draft")
+            select("Original instructions")
+            def drafts():
+                return rpc("task.list", project_id=project["id"], state="draft")["items"]
+
+            wait_for(drafts)
+            draft = drafts()[0]
+            select("Filter")
+            select("GUI draft")
+            select("Edit task title")
+            key("ctrl+a")
+            select("Edited GUI draft")
+            wait_for(lambda: rpc("task.get", task_id=draft["id"])["title"] == "Edited GUI draft")
+            key("Escape")
+            key("ctrl+shift+p")
+            select("Background Codex Setup")
+            wait_for(lambda: "wmcterm_view Background Codex" in gui_log.read_text())
+            assert run_cli("service", "status")["execution_block_reason"] == "production_dispatch_disabled"
+            key("Escape")
             app.terminate()
             app.wait(timeout=5)
+            print("PASS: project management GUI, draft create/filter/edit, and Codex setup navigation")
         assert rpc("project.update", project_id=project["id"], expected_revision=0,
                    idempotency_key=str(uuid.uuid4()), state="paused")["code"] == -32013
         paused = run_cli("project", "pause", project["id"], "1")
@@ -149,6 +193,10 @@ def test(daemon, cli, root, gui, require_nul, p2_catalog):
                        agent_revision_id=revision["id"], idempotency_key=str(uuid.uuid4()))
             execution = rpc("task.enqueue", **enq)
             assert execution == rpc("task.enqueue", **enq) and execution["state"] == "queued"
+            listed = rpc("task.list", project_id=project["id"], state="queued")["items"]
+            assert len(listed) == 1 and listed[0]["id"] == task["id"]
+            assert listed[0]["worktree_id"] == tree["id"] and listed[0]["execution_state"] == "queued"
+            assert not rpc("task.list", project_id=project["id"], state="running")["items"]
             frozen = rpc("execution.get", execution_id=execution["execution_id"])
             assert frozen["primary_worktree_id"] == frozen["nodes"][0]["worktree_id"] == tree["id"]
             assert frozen["nodes"][0]["agent_revision_id"] == revision["id"]

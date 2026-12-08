@@ -10,6 +10,7 @@ mod i18n;
 #[cfg(test)]
 mod input_regression;
 mod orchestration_browser;
+mod production_setup;
 mod rpc;
 mod session_persistence;
 mod session_start_guard;
@@ -305,7 +306,10 @@ enum UserEvent {
         refresh: bool,
         result: Result<Vec<orchestration_browser::Row>, String>,
     },
-    ProjectCatalog(Result<Vec<wmcterm_orchestration::Project>, String>),
+    ProjectCatalog {
+        generation: u64,
+        result: Result<Vec<wmcterm_orchestration::Project>, String>,
+    },
 }
 
 const UNMODIFIED_TAB_FOCUS_GRACE: std::time::Duration = std::time::Duration::from_millis(120);
@@ -623,6 +627,7 @@ enum NavigationHover {
 #[derive(Clone, Copy)]
 enum TitlebarAction {
     ToggleSidebar,
+    ToggleProjects,
     ToggleNotifications,
     Minimize,
     ToggleMaximize,
@@ -1084,6 +1089,7 @@ struct WmctermApplication {
     palette_scroll: usize,
     palette_query: TextEditor,
     orchestration_view: Option<orchestration_browser::View>,
+    last_project_view: Option<orchestration_browser::View>,
     orchestration_generation: u64,
     orchestration_refresh_in_flight: bool,
     orchestration_rows: Option<Result<Vec<orchestration_browser::Row>, String>>,
@@ -1328,6 +1334,7 @@ impl WmctermApplication {
             palette_scroll: 0,
             palette_query: TextEditor::default(),
             orchestration_view: None,
+            last_project_view: None,
             orchestration_generation: 0,
             orchestration_refresh_in_flight: false,
             orchestration_rows: None,
@@ -2437,6 +2444,9 @@ impl WmctermApplication {
                 Key::Named(NamedKey::Escape) => {
                     self.prompt = None;
                     self.agent_input_edit = None;
+                    if self.orchestration_prompt.take().is_some() {
+                        self.palette_visible = self.orchestration_rows.is_some();
+                    }
                     self.rebuild_scene();
                 }
                 Key::Named(NamedKey::Enter) => self.submit_prompt(),
@@ -2606,6 +2616,19 @@ impl WmctermApplication {
             return;
         }
         if self.palette_visible {
+            if let Some(shortcut) = shortcut_for_event(event, self.modifiers) {
+                let action = self.keybindings.action_for(&shortcut);
+                if action == Some("command.palette")
+                    || (action.is_none()
+                        && self.config.ui.legacy_shortcuts
+                        && self.modifiers.control_key()
+                        && self.modifiers.shift_key()
+                        && physical_ascii_character(event.physical_key) == Some('p'))
+                {
+                    self.set_command_palette_visible(false);
+                    return;
+                }
+            }
             if matches!(
                 self.orchestration_view,
                 Some(orchestration_browser::View::Patch { .. })
@@ -2668,9 +2691,7 @@ impl WmctermApplication {
                     return;
                 }
                 Key::Named(NamedKey::Escape) => {
-                    self.palette_visible = false;
-                    self.palette_hover = None;
-                    self.rebuild_scene();
+                    self.set_command_palette_visible(false);
                     return;
                 }
                 Key::Named(NamedKey::Backspace) => {
@@ -2768,15 +2789,7 @@ impl WmctermApplication {
                         return;
                     }
                     Some('p') => {
-                        self.project_catalog = None;
-                        self.orchestration_rows = None;
-                        self.orchestration_view = None;
-                        self.palette_visible = !self.palette_visible;
-                        self.palette_query.clear();
-                        self.palette_index = 0;
-                        self.palette_scroll = 0;
-                        self.palette_hover = None;
-                        self.rebuild_scene();
+                        self.set_command_palette_visible(true);
                         return;
                     }
                     Some('w') => {
@@ -3114,13 +3127,48 @@ impl WmctermApplication {
         let Some(action) = actions.get(index) else {
             return;
         };
+        if action.0.is_empty() {
+            return;
+        }
         let action_id = action.0.clone();
         self.palette_visible = false;
         self.palette_hover = None;
         self.execute_action(&action_id);
     }
 
+    fn set_command_palette_visible(&mut self, visible: bool) {
+        // A pending RPC may still finish, but its result belongs to the view
+        // being dismissed and must not reopen it or replace a newer view.
+        self.orchestration_generation = self.orchestration_generation.wrapping_add(1);
+        self.orchestration_loading = false;
+        self.orchestration_refresh_in_flight = false;
+        self.orchestration_refresh = None;
+        self.orchestration_rows = None;
+        self.orchestration_view = None;
+        self.project_catalog_loading = false;
+        self.project_catalog = None;
+        self.palette_visible = visible;
+        self.palette_query.clear();
+        self.palette_index = 0;
+        self.palette_scroll = 0;
+        self.palette_hover = None;
+        self.rebuild_scene();
+    }
+
     fn palette_actions(&self, registry: &ActionRegistry) -> Vec<(String, String)> {
+        if self.project_catalog_loading
+            || (self.orchestration_loading && !self.orchestration_refresh_in_flight)
+        {
+            return vec![(
+                String::new(),
+                orchestration_browser::label(
+                    self.language,
+                    "Loading…  Esc to close",
+                    "正在加载…  按 Esc 关闭",
+                )
+                .into(),
+            )];
+        }
         let query = self.palette_query.text().to_lowercase();
         if let Some(rows) = &self.orchestration_rows {
             return match rows {
@@ -3172,28 +3220,19 @@ impl WmctermApplication {
             .collect()
     }
 
-    fn request_project_catalog(&mut self, register: bool) {
+    fn request_project_catalog(&mut self) {
         if self.project_catalog_loading {
             return;
         }
-        let registration = if register {
-            let Some(workspace) = self.state.active_workspace() else {
-                return;
-            };
-            Some(
-                serde_json::json!({"path":workspace.cwd.to_str(),"name":workspace.name,
-                "idempotency_key":uuid::Uuid::new_v4()}),
-            )
-        } else {
-            None
-        };
         self.project_catalog_loading = true;
+        self.orchestration_generation = self.orchestration_generation.wrapping_add(1);
+        let generation = self.orchestration_generation;
+        self.palette_visible = true;
+        self.palette_scroll = 0;
+        self.rebuild_scene();
         let proxy = self.proxy.clone();
         thread::spawn(move || {
             let result = (|| {
-                if let Some(params) = registration {
-                    wmcterm_orchestration::call("project.register", params)?;
-                }
                 let mut projects = Vec::new();
                 let mut token = serde_json::Value::Null;
                 loop {
@@ -3212,7 +3251,7 @@ impl WmctermApplication {
                 }
                 Ok(projects)
             })();
-            let _ = proxy.send_event(UserEvent::ProjectCatalog(result));
+            let _ = proxy.send_event(UserEvent::ProjectCatalog { generation, result });
         });
     }
 
@@ -3258,13 +3297,33 @@ impl WmctermApplication {
                 self.rebuild_scene();
             }
             Action::Prompt(prompt) => {
+                let initial = prompt.initial();
                 self.orchestration_prompt = Some(prompt);
                 self.prompt = Some(TextPrompt {
                     kind: PromptKind::Orchestration,
-                    editor: TextEditor::new(String::new()),
+                    editor: TextEditor::new(initial),
                     error: None,
                 });
                 self.rebuild_scene();
+            }
+            Action::OpenCheckout { name, path } => {
+                if let Ok(cwd) = std::fs::canonicalize(path)
+                    && cwd.is_dir()
+                {
+                    self.set_command_palette_visible(false);
+                    self.create_workspace_at(name, cwd);
+                } else {
+                    self.palette_visible = true;
+                    self.rebuild_scene();
+                }
+            }
+            Action::Production(operation, setup) => {
+                self.load_orchestration(
+                    orchestration_browser::View::CodexSetup(setup),
+                    None,
+                    Some(operation),
+                    false,
+                );
             }
             Action::Show(view) => self.load_orchestration_view(view, None, false),
             Action::Command {
@@ -3281,6 +3340,16 @@ impl WmctermApplication {
         command: Option<(&'static str, Value)>,
         refresh: bool,
     ) {
+        self.load_orchestration(view, command, None, refresh);
+    }
+
+    fn load_orchestration(
+        &mut self,
+        mut view: orchestration_browser::View,
+        command: Option<(&'static str, Value)>,
+        production: Option<production_setup::Operation>,
+        refresh: bool,
+    ) {
         if self.orchestration_loading && (refresh || !self.orchestration_refresh_in_flight) {
             return;
         }
@@ -3288,15 +3357,39 @@ impl WmctermApplication {
         self.orchestration_refresh_in_flight = refresh;
         self.orchestration_generation = self.orchestration_generation.wrapping_add(1);
         let generation = self.orchestration_generation;
+        if !refresh {
+            self.palette_visible = true;
+            self.palette_scroll = 0;
+            self.rebuild_scene();
+        }
         let proxy = self.proxy.clone();
         let language = self.language;
         thread::spawn(move || {
             let _worker = FramePhase::new("rpc_worker");
+            if let (Some(operation), orchestration_browser::View::CodexSetup(setup)) =
+                (production, &mut view)
+            {
+                setup.notice = Some(match production_setup::perform(operation, setup) {
+                    Ok(message) if !message.is_empty() => message,
+                    Ok(_) => {
+                        orchestration_browser::label(language, "Request completed", "操作已完成")
+                            .into()
+                    }
+                    Err(error) => format!("{error:#}"),
+                });
+            }
             let action = match command {
                 Some((method, params)) => wmcterm_orchestration::call(method, params).map(|_| ()),
                 None => Ok(()),
             };
-            let result = action.and_then(|()| orchestration_browser::load(&view, language));
+            let mut result = orchestration_browser::load(&view, language);
+            if let Err(error) = action {
+                if let Ok(rows) = &mut result {
+                    orchestration_browser::prepend_error(rows, error);
+                } else {
+                    result = Err(error);
+                }
+            }
             let _ = proxy.send_event(UserEvent::OrchestrationBrowser {
                 generation,
                 view,
@@ -3342,18 +3435,23 @@ impl WmctermApplication {
                     self.load_orchestration_view(view, None, false);
                 }
             }
-            "project.navigate" => self.request_project_catalog(false),
-            "project.register_directory" => self.request_project_catalog(true),
+            "orchestration.codex_setup" => self.load_orchestration_view(
+                orchestration_browser::View::CodexSetup(production_setup::Setup::default()),
+                None,
+                false,
+            ),
+            "project.navigate" => self.request_project_catalog(),
+            "project.register_directory" => {
+                if let Some(workspace) = self.state.active_workspace() {
+                    let view = orchestration_browser::View::RegisterProject {
+                        path: workspace.cwd.to_str().unwrap_or_default().into(),
+                        name: workspace.name.clone(),
+                    };
+                    self.load_orchestration_view(view, None, false);
+                }
+            }
             "command.palette" => {
-                self.project_catalog = None;
-                self.orchestration_rows = None;
-                self.orchestration_view = None;
-                self.palette_visible = !self.palette_visible;
-                self.palette_query.clear();
-                self.palette_index = 0;
-                self.palette_scroll = 0;
-                self.palette_hover = None;
-                self.rebuild_scene();
+                self.set_command_palette_visible(!self.palette_visible);
             }
             "workspace.new" => self.new_workspace(),
             "workspace.close" => self.request_close_workspace(),
@@ -3692,6 +3790,18 @@ impl WmctermApplication {
         let visible = action_count.min(self.palette_capacity());
         let command = self.titlebar_command_bounds();
         if self.orchestration_rows.is_some() {
+            if self
+                .orchestration_view
+                .as_ref()
+                .is_some_and(orchestration_browser::View::is_management)
+            {
+                return ui::Bounds {
+                    x: 0.0,
+                    y: 86.0,
+                    width: self.window_size.width as f32,
+                    height: (self.window_size.height as f32 - 86.0).max(66.0),
+                };
+            }
             let width = (self.window_size.width as f32 - 48.0).clamp(280.0, 1000.0);
             return ui::Bounds {
                 x: (self.window_size.width as f32 - width) / 2.0,
@@ -3867,7 +3977,7 @@ impl WmctermApplication {
             (TitlebarAction::ToggleMaximize, "□".to_owned(), false),
             (TitlebarAction::Close, "×".to_owned(), false),
         ];
-        actions
+        let mut buttons: Vec<_> = actions
             .into_iter()
             .zip(ui::titlebar_chrome_layout(self.window_size.width as f32))
             .map(|((action, label, active), bounds)| TitlebarButton {
@@ -3876,12 +3986,40 @@ impl WmctermApplication {
                 bounds,
                 active,
             })
-            .collect()
+            .collect();
+        let command = self.titlebar_command_bounds();
+        if command.x >= 124.0 {
+            buttons.push(TitlebarButton {
+                action: TitlebarAction::ToggleProjects,
+                label: orchestration_browser::label(self.language, "Projects", "项目").into(),
+                bounds: ui::Bounds {
+                    x: command.x - 84.0,
+                    y: command.y,
+                    width: 72.0,
+                    height: command.height,
+                },
+                active: self.palette_visible && self.orchestration_rows.is_some(),
+            });
+        }
+        buttons
     }
 
     fn execute_titlebar_action(&mut self, action: TitlebarAction) {
         match action {
             TitlebarAction::ToggleSidebar => self.execute_action("sidebar.toggle"),
+            TitlebarAction::ToggleProjects => {
+                if self.palette_visible
+                    && (self.orchestration_rows.is_some() || self.orchestration_loading)
+                {
+                    self.set_command_palette_visible(false);
+                } else {
+                    let view = self
+                        .last_project_view
+                        .clone()
+                        .unwrap_or(orchestration_browser::View::Projects);
+                    self.load_orchestration_view(view, None, false);
+                }
+            }
             TitlebarAction::ToggleNotifications => self.execute_action("notifications.toggle"),
             TitlebarAction::Minimize => {
                 if let Some(renderer) = &self.renderer {
@@ -6940,6 +7078,13 @@ impl WmctermApplication {
             return true;
         }
         if self.palette_visible {
+            if self.titlebar_buttons().iter().any(|button| {
+                matches!(button.action, TitlebarAction::ToggleProjects)
+                    && button.bounds.contains(x, y)
+            }) {
+                self.execute_titlebar_action(TitlebarAction::ToggleProjects);
+                return true;
+            }
             let registry = ActionRegistry::default();
             let actions = self.palette_actions(&registry);
             let capacity = self.palette_capacity();
@@ -6964,10 +7109,9 @@ impl WmctermApplication {
                 return true;
             }
             if !panel.contains(x, y) {
-                self.palette_visible = false;
-                self.palette_hover = None;
-                self.palette_query.clear_preedit();
-                self.rebuild_scene();
+                if self.orchestration_rows.is_none() && !self.orchestration_loading {
+                    self.set_command_palette_visible(false);
+                }
                 return true;
             }
             if panel.contains(x, y)
@@ -11882,6 +12026,9 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 }
                 self.orchestration_view = Some(view.clone());
                 use orchestration_browser::View;
+                if !matches!(view, View::CodexSetup(_) | View::RegisterProject { .. }) {
+                    self.last_project_view = Some(view.clone());
+                }
                 let interval = match view {
                     View::Run { follow: true, .. } | View::Review { .. } => Some(2),
                     View::WorkflowDag { .. } | View::WorkflowNode { .. } => Some(1),
@@ -11912,7 +12059,10 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 }
                 self.rebuild_scene();
             }
-            UserEvent::ProjectCatalog(result) => {
+            UserEvent::ProjectCatalog { generation, result } => {
+                if generation != self.orchestration_generation {
+                    return;
+                }
                 self.project_catalog_loading = false;
                 self.orchestration_rows = None;
                 self.orchestration_view = None;
