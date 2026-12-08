@@ -135,6 +135,19 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
             json!({"project_id":project,"expected_revision":revision.parse::<i64>()?,
                 "toml":definition_source(file)?,"idempotency_key":key}),
         )?,
+        ("test-recipe", ["publish", project, file]) => rpc(
+            "test_recipe.publish",
+            json!({"project_id":project,"definition":serde_json::from_str::<Value>(&definition_source(file)?)?,
+                "idempotency_key":key}),
+        )?,
+        ("test-recipe", ["list", project, page @ ..]) if page.len() <= 1 => rpc(
+            "test_recipe.list",
+            json!({"project_id":project,"page_token":page.first()}),
+        )?,
+        ("test-recipe", ["get", project, reference]) => rpc(
+            "test_recipe.get",
+            json!({"project_id":project,"reference":reference}),
+        )?,
         ("workflow", ["templates"]) => rpc("workflow.templates", json!({}))?,
         ("workflow", ["validate", project, file]) => rpc(
             "workflow.validate",
@@ -192,7 +205,7 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
         (
             "workflow",
             [
-                "retry-select",
+                action @ ("retry-select" | "retry-preview"),
                 task,
                 prior,
                 revision,
@@ -201,7 +214,11 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
                 nodes @ ..,
             ],
         ) if !nodes.is_empty() => rpc(
-            "task.retry",
+            if *action == "retry-preview" {
+                "task.retry.preview"
+            } else {
+                "task.retry"
+            },
             json!({"task_id":task,"parent_execution_id":prior,"expected_revision":revision.parse::<i64>()?,
                 "workflow_revision_id":workflow,"inputs":serde_json::from_str::<Value>(&definition_source(file)?)?,
                 "selected_nodes":nodes,"idempotency_key":key}),
@@ -312,6 +329,10 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
         ("artifact", ["get", execution, node, name]) => rpc(
             "artifact.get",
             json!({"execution_id":execution,"node_id":node,"name":name}),
+        )?,
+        ("artifact", ["get", execution, node, name, offset]) => rpc(
+            "artifact.get",
+            json!({"execution_id":execution,"node_id":node,"name":name,"offset":offset.parse::<u64>()?}),
         )?,
         ("execution", ["get", id]) => rpc("execution.get", json!({"execution_id":id}))?,
         ("run", ["continue", id, session, revision, text]) => rpc(

@@ -107,6 +107,9 @@ fn serve(root: std::path::PathBuf, uid: u32, dispatch: Dispatch) -> Result<()> {
         if Instant::now() >= next_prune {
             next_prune = Instant::now() + Duration::from_secs(60);
             let mut state = service.lock().unwrap();
+            if let Err(error) = crate::workflow_files::prune(&state.db, store::now()) {
+                crate::runner::log_runtime_error("workflow_file_prune", None, &error);
+            }
             if let Err(error) = crate::diff::prune(&mut state.db, store::now()) {
                 crate::runner::log_runtime_error("prune_diff", None, &error);
             }

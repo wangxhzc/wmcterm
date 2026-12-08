@@ -912,7 +912,11 @@ The production background switch remains off by default. See the
 For the five-role workflow, publish the read-only Planner and Reviewer as
 `planner@1` and `reviewer@1`, then publish `serial_review` or
 `parallel_review` with `wmcterm workflow publish-template`. The built-in
-Tester runs the fixed `git diff --check` recipe. In the native DAG, the
+Tester runs a fixed `git diff --check` baseline. To require project-specific
+tests, publish a versioned recipe with `wmcterm test-recipe publish PROJECT_UUID recipe.json`
+and set the workflow check to its `key@version`. The daemon runs the recipe against the
+read-only candidate and publishes required step outcomes and declared files. Browse
+recipes in the native project task view or with `wmcterm test-recipe list PROJECT_UUID`. In the native DAG, the
 approval node links to the checked candidate Diff, test report and review
 findings. Linux production uses one active App Server per dedicated account.
 
@@ -920,10 +924,13 @@ findings. Linux production uses one active App Server per dedicated account.
 wmcterm integration edit EXECUTION_UUID NODE_UUID NODE_REVISION
 wmcterm integration submit EXECUTION_UUID NODE_UUID UPDATED_NODE_REVISION EDIT_UUID
 wmcterm integration cancel EXECUTION_UUID NODE_UUID UPDATED_NODE_REVISION EDIT_UUID
-wmcterm workflow retry-select TASK_UUID PRIOR_EXECUTION_UUID TASK_REVISION WORKFLOW_REVISION_UUID inputs.json implement
+wmcterm workflow retry-preview TASK_UUID PRIOR_EXECUTION_UUID TASK_REVISION WORKFLOW_REVISION_UUID inputs.json left
+wmcterm workflow retry-select TASK_UUID PRIOR_EXECUTION_UUID TASK_REVISION WORKFLOW_REVISION_UUID inputs.json left
+wmcterm artifact get EXECUTION_UUID NODE_UUID FILE_NAME 0
 ```
 
 Edit the conflict files in the Integration checkout returned by `integration
-edit`. For the parallel template pass `left right` to `retry-select`. The old
-plan can be reused once its inputs and identity match, while all candidate
-work and validation run again. [Workflow examples](docs/agent-orchestration-workflow.md)
+edit`. Select one or more node keys to rerun. The daemon revalidates the
+source artifacts, extends the selection to affected nodes, and creates a new
+execution. Review the calculated scope before confirming in the native GUI.
+[Workflow examples](docs/agent-orchestration-workflow.md)

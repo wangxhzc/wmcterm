@@ -192,3 +192,16 @@ Codex Agent Revision 的 `model` 可为 `default` 或精确的 Provider 模型 I
 `integration.edit.begin`、`integration.edit.submit`、`integration.edit.cancel` 接受 Execution、Node、预期 revision 和幂等键。begin 返回目录及 edit ID，submit 和 cancel 额外要求 edit ID。CLI 对应 `wmcterm integration edit|submit|cancel`。节点投影显示待处理操作。普通操作门沿用 P3 前的命令形态；`review_approval` 还要求 `expected_review_revision`，CLI 将该值放在决定参数之后。
 
 `artifact.list/get` 支持 `candidate_snapshot`、`test_report` 和 `review_findings`，附带快照及生产者。普通 JSON 计划与 Git commit 工件继续按原作用域查询。选择性重跑通过 `task.retry.selected_nodes` 表达。 `service.status.codex_production_parallelism.wait_reason` 以及就绪 Node 的 `dispatch_wait_reason` 区分账户忙与旧进程作用域待核实。
+
+### 测试配方、文件读取与重跑预览
+
+| 方法 | 输入 | 返回或准入 |
+| --- | --- | --- |
+| `test_recipe.publish` | `project_id`、`definition`、`idempotency_key` | `reference`、`sha256`。相同项目的同一版本只可发布一次 |
+| `test_recipe.list` | `project_id`、可选 `page_token` | 配方名称、版本引用、摘要和续页令牌 |
+| `test_recipe.get` | `project_id`、`reference` | 校验摘要后的不可变定义 |
+| `artifact.get` | `execution_id`、`node_id`、`name`，文件可选 `offset` | 文件返回 8 KiB 字节数组、摘要、总字节数、类型及 `next_offset` |
+| `task.retry.preview` | 与选择性重跑相同的任务、父批次、修订和输入 | 在回滚事务中计算闭包，返回 `selected_nodes`、`rerun_nodes`、`reused_nodes` |
+| `task.retry` | 可选 `selected_nodes` 和 `expected_retry_plan` | 确认时重新计算，预览失效返回 `revision_conflict`，新批次持久记录重跑范围及原始工件来源 |
+
+历史 `test_report` 保持 Git 检查字段。项目检查增加 `project_test.steps`，包含 argv、资源、退出状态、超时、清场及有界输出摘要。

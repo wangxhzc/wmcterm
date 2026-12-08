@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use uuid::Uuid;
@@ -143,6 +143,23 @@ pub(super) fn plan(
     let mut active_agent = false;
     for compiled in workflow.nodes {
         let node = compiled.node;
+        let recipe = node
+            .check
+            .as_deref()
+            .filter(|key| *key != "git-diff-check")
+            .map(|key| crate::test_recipe::get(db, project, key))
+            .transpose()?;
+        ensure!(
+            recipe
+                .as_ref()
+                .zip(workflow.resources.as_ref())
+                .is_none_or(|(recipe, budget)| recipe.fits(budget)),
+            "invalid_state: test recipe exceeds Workflow resource budget"
+        );
+        ensure!(
+            !node.outputs.contains_key("test_report"),
+            "invalid_state: test_report is reserved"
+        );
         ensure!(
             (node.kind == Kind::Agent
                 && matches!(
@@ -156,8 +173,8 @@ pub(super) fn plan(
                     ))
                 || (node.kind == Kind::Gate)
                 || (node.kind == Kind::Check
-                    && node.check.as_deref() == Some("git-diff-check")
-                    && node.outputs.is_empty()
+                    && (node.check.as_deref() == Some("git-diff-check") || recipe.is_some())
+                    && (node.outputs.is_empty() || recipe.is_some())
                     && node.timeout_seconds.is_none())
                 || (node.kind == Kind::Review
                     && node.workspace == Workspace::SnapshotRead
@@ -180,6 +197,10 @@ pub(super) fn plan(
         );
         ensure!(
             node.outputs.values().all(|output| {
+                if let Some(name) = output.source.strip_prefix("file.") {
+                    return node.kind == Kind::Check && output.kind == ValueType::Artifact
+                        && recipe.as_ref().is_some_and(|recipe| recipe.files.contains_key(name));
+                }
                 matches!(
                     (output.source.as_str(), output.kind),
                     ("result.status", ValueType::String)
@@ -231,7 +252,7 @@ pub(super) fn plan(
         nodes.push(PlannedNode {
             id, key: node.id, kind: node.kind, agent, parents,
             config: json!({"workflow_v1":true,"workspace":node.workspace,"when":node.when,"prompt_template":node.prompt,
-                           "timeout_seconds":node.timeout_seconds,"gate_policy":node.gate,"allow_skipped":allowed,"bindings":node.inputs,"outputs":node.outputs}),
+                           "timeout_seconds":node.timeout_seconds,"test_recipe":recipe,"gate_policy":node.gate,"allow_skipped":allowed,"bindings":node.inputs,"outputs":node.outputs}),
         });
     }
     ensure!(
@@ -331,6 +352,7 @@ struct RuntimeNode {
     prepared_prompt: Option<String>,
     prepared_integration: Option<Value>,
     prepared_snapshot: Option<Value>,
+    prepared_files: Option<Value>,
     worktree_uncertain: bool,
     paused: bool,
     inherited_node: Option<String>,
@@ -391,6 +413,33 @@ fn prepare_node(node: &mut RuntimeNode, inputs: &Inputs<'_>) -> Result<bool> {
             candidate["snapshot_id"].is_string() && candidate["oid"].is_string(),
             "invalid candidate snapshot output"
         );
+        if node.kind == "check" && !node.config["test_recipe"].is_null() {
+            let mut files = serde_json::Map::new();
+            for (name, binding) in bindings
+                .iter()
+                .filter(|(name, _)| name.as_str() != "snapshot")
+            {
+                let reference = binding
+                    .reference
+                    .as_deref()
+                    .context("missing file reference")?;
+                let ["nodes", producer, "outputs", artifact] =
+                    reference.split('.').collect::<Vec<_>>()[..]
+                else {
+                    bail!("invalid file input reference");
+                };
+                let item = inputs
+                    .outputs
+                    .get(producer)
+                    .and_then(|outputs| outputs.get(artifact))
+                    .filter(|item| {
+                        item["kind"] == "file" && item["snapshot_id"] == candidate["snapshot_id"]
+                    })
+                    .context("missing compatible file artifact")?;
+                files.insert(name.clone(), item.clone());
+            }
+            node.prepared_files = Some(Value::Object(files));
+        }
         node.prepared_snapshot = Some(candidate.clone());
         return Ok(true);
     }
@@ -539,6 +588,7 @@ fn set_node(
                 params![review,execution,snapshot,node.id,time])?;
             result["dispatch_prompt"] = json!("Review the frozen Workflow candidate.");
         }
+        result["file_inputs"] = node.prepared_files.take().unwrap_or(Value::Null);
         result["snapshot_id"] = json!(snapshot);
         result["candidate"] = candidate;
     }
@@ -653,11 +703,13 @@ pub(super) fn artifact_query(db: &Connection, method: &str, request: &Value) -> 
                 .transpose()?;
             let limit = request["limit"].as_i64().unwrap_or(50).clamp(1, 100) as usize;
             let mut statement = db.prepare(&format!(
-                "SELECT page_key,node_id,name,id,digest,bytes,run_id,created_ms,snapshot,operation FROM (
+                "SELECT page_key,node_id,name,id,digest,bytes,run_id,created_ms,snapshot,operation,media_type FROM (
                     SELECT n.id||':'||l.name page_key,n.id node_id,l.name,a.id,a.digest,a.bytes,r.id run_id,
-                        p.created_ms,NULL snapshot,NULL operation {ARTIFACT_SCOPE} WHERE e.id=?1
+                        p.created_ms,NULL snapshot,NULL operation,'application/json' media_type {ARTIFACT_SCOPE} WHERE e.id=?1
                     UNION ALL SELECT node_id||':'||name,node_id,name,id,sha256,length(payload),run_id,created_ms,
-                        snapshot_id,operation_id FROM workflow_candidate_artifacts WHERE execution_id=?1)
+                        snapshot_id,operation_id,'application/json' FROM workflow_candidate_artifacts WHERE execution_id=?1
+                    UNION ALL SELECT node_id||':'||name,node_id,name,id,sha256,bytes,NULL,created_ms,
+                        snapshot_id,operation_id,media_type FROM workflow_file_artifacts WHERE execution_id=?1)
                  WHERE page_key>?2 AND (?4 IS NULL OR node_id=?4) ORDER BY page_key LIMIT ?3"
             ))?;
             let mut items = statement
@@ -667,7 +719,7 @@ pub(super) fn artifact_query(db: &Connection, method: &str, request: &Value) -> 
                     "name":row.get::<_,String>(2)?,"artifact_id":row.get::<_,String>(3)?,
                     "sha256":row.get::<_,String>(4)?,"bytes":row.get::<_,u64>(5)?,
                     "producer_run_id":row.get::<_,Option<String>>(6)?,"created_ms":row.get::<_,i64>(7)?,
-                    "media_type":"application/json","execution_id":execution,"snapshot_id":row.get::<_,Option<String>>(8)?,"producer_operation_id":row.get::<_,Option<String>>(9)?}),
+                    "media_type":row.get::<_,String>(10)?,"execution_id":execution,"snapshot_id":row.get::<_,Option<String>>(8)?,"producer_operation_id":row.get::<_,Option<String>>(9)?}),
                     )
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -684,6 +736,9 @@ pub(super) fn artifact_query(db: &Connection, method: &str, request: &Value) -> 
             let name = crate::service::field(request, "name")?;
             if let Some(item) = candidate_payload(db, &execution, &node, name)? {
                 return Ok(item);
+            }
+            if let Some(file) = crate::workflow_files::load(db, &execution, &node, name)? {
+                return crate::workflow_files::page(file, request);
             }
             let (id, digest, size, payload, run): (String, String, usize, Vec<u8>, String) = db
                 .query_row(
@@ -825,6 +880,7 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
                 prepared_prompt: None,
                 prepared_integration: None,
                 prepared_snapshot: None,
+                prepared_files: None,
                 worktree_uncertain: row.get(7)?,
                 paused: row.get(8)?,
                 inherited_node: row.get(9)?,
@@ -979,9 +1035,9 @@ pub(super) fn advance(tx: &Transaction<'_>, execution: &str, time: i64) -> Resul
         "queued"
     } else if has("failed")
         || has("cancelled")
-        || !nodes
-            .iter()
-            .any(|node| node.kind == "agent" && node.state == "succeeded")
+        || !nodes.iter().any(|node| {
+            node.kind == "agent" && (node.state == "succeeded" || node.inherited_node.is_some())
+        })
     {
         "failed"
     } else {
@@ -1126,19 +1182,23 @@ pub(super) fn dispatch(service: &mut Service, ns: &str, method: &str, p: &Value)
                         && findings["value"]["snapshot_id"] == snapshot,
                     "invalid_state: Workflow Review candidate differs"
                 );
-                let test_node: Option<String> = tx
-                    .query_row(
-                        "SELECT n.id FROM node_edges edge JOIN nodes n ON n.id=edge.parent_id
-                    WHERE edge.child_id=?1 AND n.kind='check' AND n.state='succeeded'
-                    AND json_extract(n.result_json,'$.test.snapshot_id')=?2 LIMIT 1",
-                        params![id, snapshot],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let test_node =
-                    test_node.context("invalid_state: candidate has no passed trusted test")?;
-                let test = candidate_payload(tx, execution, &test_node, "test_report")?
-                    .context("invalid_state: trusted test report missing")?;
+                let mut checks = tx.prepare(
+                    "SELECT n.id,n.state,n.config_json FROM node_edges edge JOIN nodes n ON n.id=edge.parent_id
+                     WHERE edge.child_id=?1 AND n.kind='check' ORDER BY n.id",
+                )?;
+                let checks = checks
+                    .query_map([&id], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                ensure!(
+                    !checks.is_empty(),
+                    "invalid_state: candidate has no trusted tests"
+                );
                 let (head,base,producer,pack,digest):(String,String,String,Vec<u8>,String)=tx.query_row(
                     "SELECT s.head_oid,s.base_oid,json_extract(o.input_json,'$.node_id'),a.pack,a.pack_digest
                      FROM diff_snapshots s JOIN diff_review_artifacts a ON a.snapshot_id=s.id
@@ -1154,13 +1214,25 @@ pub(super) fn dispatch(service: &mut Service, ns: &str, method: &str, p: &Value)
                         && candidate["value"]["base_oid"] == base,
                     "invalid_state: frozen candidate evidence changed"
                 );
-                ensure!(
-                    test["snapshot_id"] == snapshot
-                        && test["value"]["candidate_oid"] == head
-                        && test["value"]["base_oid"] == base
-                        && test["value"]["exit_code"] == 0,
-                    "invalid_state: candidate has no passed trusted test"
-                );
+                for (test_node, state, config) in checks {
+                    let test = candidate_payload(tx, execution, &test_node, "test_report")?
+                        .context("invalid_state: trusted test report missing")?;
+                    ensure!(
+                        state == "succeeded"
+                            && test["snapshot_id"] == snapshot
+                            && test["value"]["candidate_oid"] == head
+                            && test["value"]["base_oid"] == base
+                            && test["value"]["exit_code"] == 0,
+                        "invalid_state: candidate has no passed trusted test"
+                    );
+                    let config: Value = serde_json::from_str(&config)?;
+                    if !config["test_recipe"].is_null() {
+                        crate::test_recipe::verify_report(
+                            &config["test_recipe"],
+                            &test["value"]["project_test"],
+                        )?;
+                    }
+                }
                 let mapped = match action {
                     "approve" => "approved",
                     "reject" => "rejected",
@@ -1369,57 +1441,169 @@ pub(super) fn node_control(
     })
 }
 
-pub(super) fn inherit_planner(
+pub(super) fn plan_selective_retry(
     tx: &Transaction<'_>,
     execution: &str,
     parent: &str,
     selected: &Value,
     now: i64,
-) -> Result<()> {
-    let chosen: std::collections::BTreeSet<String> = serde_json::from_value(selected.clone())?;
-    let mut statement = tx.prepare(
-        "SELECT node_key FROM nodes WHERE execution_id=?1 AND kind='agent'
-         AND json_extract(config_json,'$.workspace')='branch_write' ORDER BY node_key",
-    )?;
-    let writers = statement
-        .query_map([execution], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+) -> Result<Value> {
+    let selection: Vec<String> = serde_json::from_value(selected.clone())?;
+    let mut rerun: BTreeSet<_> = selection.iter().cloned().collect();
     ensure!(
-        !writers.is_empty() && chosen == writers,
-        "invalid_state: selective retry currently requires selecting every Implementer"
+        !rerun.is_empty() && rerun.len() == selection.len(),
+        "invalid_state: select distinct workflow nodes"
     );
-    let (node,source,project):(String,String,String)=tx.query_row(
-        "SELECT next.id,old.id,t.project_id FROM executions e
-          JOIN executions prior ON prior.id=e.parent_execution_id AND prior.id=?2 AND prior.task_id=e.task_id
-          JOIN tasks t ON t.id=e.task_id JOIN nodes next ON next.execution_id=e.id
-          JOIN nodes old ON old.execution_id=prior.id AND old.node_key=next.node_key
-          AND old.agent_revision_id=next.agent_revision_id
-          WHERE e.id=?1 AND e.workflow_revision_id=prior.workflow_revision_id AND e.base_oid=prior.base_oid
+    let (unchanged, project, base): (bool, String, String) = tx.query_row(
+        "SELECT COALESCE(e.workflow_revision_id=prior.workflow_revision_id AND e.base_oid=prior.base_oid
           AND e.primary_worktree_id=prior.primary_worktree_id
           AND json_extract(e.frozen_json,'$.workflow_inputs')=json_extract(prior.frozen_json,'$.workflow_inputs')
-          AND json_extract(e.frozen_json,'$.spec')=json_extract(prior.frozen_json,'$.spec')
-          AND next.kind='agent' AND old.state='succeeded' AND old.inherited_node_id IS NULL
-          AND json_extract(next.config_json,'$.workspace')='snapshot_read'
-          AND NOT EXISTS(SELECT 1 FROM node_edges d WHERE d.child_id=next.id)
-          AND EXISTS(SELECT 1 FROM json_each(next.config_json,'$.outputs') a WHERE json_extract(a.value,'$.source')='result.plan')",
+          AND json_extract(e.frozen_json,'$.spec')=json_extract(prior.frozen_json,'$.spec'),0),t.project_id,e.base_oid
+          FROM executions e JOIN executions prior ON prior.id=e.parent_execution_id AND prior.id=?2
+          AND prior.task_id=e.task_id JOIN tasks t ON t.id=e.task_id WHERE e.id=?1",
         params![execution,parent],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
-    ).context("invalid_state: no Planner artifact with unchanged inputs and policy")?;
-    let outputs = verified_outputs(tx, &source)?;
-    ensure!(
-        outputs.as_object().is_some_and(|items| !items.is_empty()),
-        "invalid_state: Planner artifact integrity failed"
-    );
-    let revision:i64=tx.query_row("UPDATE nodes SET state='skipped',inherited_node_id=?2,finished_ms=?3,
-        revision=revision+1,result_json=json_object('reason_code','verified_plan_reused','source_node_id',?2) WHERE id=?1 RETURNING revision",
-        params![node,source,now],|r|r.get(0))?;
-    store::event(
-        tx,
-        "workflow.node_reused",
-        "node",
-        &node,
-        revision,
-        &project,
-        &json!({"source_node_id":source,"parent_execution_id":parent,"selected_nodes":selected}),
     )?;
-    Ok(())
+    let mut stmt = tx.prepare(
+        "SELECT n.node_key,n.id,n.config_json,old.id,COALESCE(old.inherited_node_id,old.id),
+            COALESCE(json_remove(old.config_json,'$.allow_skipped','$.test_recipe')=json_remove(n.config_json,'$.allow_skipped','$.test_recipe')
+                AND n.kind='agent' AND old.agent_revision_id=n.agent_revision_id
+                AND (old.state='succeeded' OR old.inherited_node_id IS NOT NULL),0)
+          FROM nodes n LEFT JOIN nodes old ON old.execution_id=?2 AND old.node_key=n.node_key
+          WHERE n.execution_id=?1 ORDER BY n.node_key",
+    )?;
+    let nodes = stmt
+        .query_map(params![execution, parent], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, bool>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(
+        rerun
+            .iter()
+            .all(|key| nodes.iter().any(|node| &node.0 == key)),
+        "invalid_state: selected node is absent from the frozen workflow"
+    );
+    let mut reusable = BTreeMap::new();
+    for (key, id, config, old, source, policy_matches) in nodes {
+        if rerun.contains(&key) {
+            continue;
+        }
+        let config: Value = serde_json::from_str(&config)?;
+        let Some((old, source)) = old.zip(source).filter(|_| unchanged && policy_matches) else {
+            rerun.insert(key);
+            continue;
+        };
+        let output = verified_outputs(tx, &source)?;
+        let mut commit = false;
+        let complete = config["outputs"].as_object().is_some_and(|declared| {
+            !declared.is_empty()
+                && declared.iter().all(|(name, spec)| {
+                    let Some(value) = output.get(name).filter(|value| !value.is_null()) else {
+                        return false;
+                    };
+                    match spec["source"].as_str() {
+                        Some("managed.commit") if config["workspace"] == "branch_write" => {
+                            commit = true;
+                            pinned_reusable_commit(tx, &project, &source, &base, value)
+                                .unwrap_or(false)
+                        }
+                        Some(source) if source.starts_with("result.") => true,
+                        _ => false,
+                    }
+                })
+        }) && (config["workspace"] == "snapshot_read" || commit);
+        if complete {
+            reusable.insert(key, (id, old, source));
+        } else {
+            rerun.insert(key);
+        }
+    }
+    let mut stmt = tx.prepare(
+        "SELECT child.node_key,parent.node_key FROM node_edges edge
+         JOIN nodes child ON child.id=edge.child_id JOIN nodes parent ON parent.id=edge.parent_id
+         WHERE edge.execution_id=?1",
+    )?;
+    let edges = stmt
+        .query_map([execution], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    loop {
+        let required: Vec<_> = edges
+            .iter()
+            .filter_map(|(child, parent)| rerun.contains(parent).then_some(child.clone()))
+            .collect();
+        let before = rerun.len();
+        rerun.extend(required);
+        if rerun.len() == before {
+            break;
+        }
+    }
+
+    let mut reused = BTreeMap::new();
+    for (key, (id, old, source)) in reusable {
+        if rerun.contains(&key) {
+            continue;
+        }
+        let evidence = json!({"reason_code":"verified_artifacts_reused","source_node_id":source,
+            "parent_node_id":old,"parent_execution_id":parent});
+        let revision: i64 = tx.query_row(
+            "UPDATE nodes SET state='skipped',inherited_node_id=?2,finished_ms=?3,
+                revision=revision+1,result_json=?4 WHERE id=?1 RETURNING revision",
+            params![id, source, now, evidence.to_string()],
+            |r| r.get(0),
+        )?;
+        store::event(
+            tx,
+            "workflow.node_reused",
+            "node",
+            &id,
+            revision,
+            &project,
+            &evidence,
+        )?;
+        reused.insert(key, evidence);
+    }
+    let plan = json!({"parent_execution_id":parent,"selected_nodes":selection,
+        "rerun_nodes":rerun,"reused_nodes":reused});
+    tx.execute(
+        "UPDATE executions SET frozen_json=json_set(frozen_json,'$.selective_retry',json(?2)) WHERE id=?1",
+        params![execution,plan.to_string()],
+    )?;
+    Ok(plan)
+}
+
+fn pinned_reusable_commit(
+    db: &Connection,
+    project: &str,
+    producer: &str,
+    base: &str,
+    artifact: &Value,
+) -> Result<bool> {
+    let worktree = uuid(artifact, "worktree_id")?;
+    let (path, branch): (Vec<u8>, String) = db.query_row(
+        "SELECT w.path,w.branch_ref FROM nodes n JOIN worktrees w ON w.id=n.worktree_id
+         WHERE n.id=?1 AND w.id=?2 AND w.project_id=?3 AND w.origin='managed' AND w.state='ready'
+         AND NOT EXISTS(SELECT 1 FROM worktree_claims c WHERE c.worktree_id=w.id)",
+        params![producer, worktree, project],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let repository = crate::service::repository(db, project)?;
+    let reference = crate::service::field(artifact, "ref")?;
+    let oid = crate::service::field(artifact, "oid")?;
+    let checkout = Path::new(std::ffi::OsStr::from_bytes(&path));
+    Ok(artifact["kind"] == "git_commit"
+        && artifact["base_oid"] == base && artifact["source_ref"] == branch
+        && reference.starts_with("refs/wmcterm/commits/")
+            // Every integration validates the source Worktree again before publishing the candidate.
+        && wmcterm_git::discover(checkout)?.identity == repository.identity
+        && wmcterm_git::resolve_commit(checkout, "HEAD")? == base
+        && wmcterm_git::resolve_commit(&repository.root, &branch)? == base
+        && wmcterm_git::resolve_commit(&repository.root, reference)? == oid)
 }

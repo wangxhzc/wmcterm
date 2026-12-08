@@ -123,6 +123,11 @@ impl Service {
 
     pub fn dispatch(&mut self, namespace: &str, method: &str, p: &Value) -> Result<Value> {
         match method {
+            "test_recipe.publish" => store::mutate(&mut self.db, namespace, method, p, |tx| {
+                crate::test_recipe::publish(tx, p)
+            }),
+            "test_recipe.list" => crate::test_recipe::list(&self.db, p),
+            "test_recipe.get" => crate::test_recipe::query(&self.db, p),
             "artifact.list" | "artifact.get" => {
                 crate::workflow_runtime::artifact_query(&self.db, method, p)
             }
@@ -147,7 +152,7 @@ impl Service {
 
             "service.hello" => Ok(
                 json!({"protocol":{"major":1,"minor":0}, "instance_id":self.epoch,
-                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests","diff_snapshots","workflow_catalog","workflow_schedules","workflow_artifacts","workflow_node_control","workflow_resource_budget"],
+                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests","diff_snapshots","workflow_catalog","workflow_schedules","workflow_artifacts","workflow_node_control","workflow_resource_budget","project_test_recipes","workflow_file_artifacts","workflow_retry_preview"],
                 "limits":{"frame_bytes":wmcterm_orchestration::MAX_FRAME}}),
             ),
             "service.status" => {

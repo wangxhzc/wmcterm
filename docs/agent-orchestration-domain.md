@@ -129,3 +129,9 @@ JSON 工件的关联身份由 Execution、Node 和声明别名组成。内容用
 ### 候选证据与计划复用
 
 候选快照关联 Git 提交及树身份。Tester 和 Reviewer 的证据均引用同一 Execution 的 Snapshot ID，分别保留生产操作和 Run。人工门保存通过核验的候选 OID 与 Review revision。选择性重跑创建带 parent Execution ID 的批次。复用节点通过 inherited_node_id 指向原 Planner，并以复用标记投影；新写节点和审查证据各自结算。
+
+### 项目配方与选择性重跑
+
+项目配方修订定义有序步骤、必需条件、资源限制和预分配文件。确定性 Tester 的证据由操作意图关联生产 Node 和 Snapshot。文件工件拥有独立内容摘要、类型、大小、候选和来源。
+
+选择性重跑建立同一 Task 的新 Execution。选定节点、受影响的下游、经核验的来源及复用证据分别记录。复用节点的 `inherited_node_id` 指向实际生产节点，Run 历史仍保留在原批次。未满足复用约束的节点重新执行，未协调的外部副作用继续阻止重跑。

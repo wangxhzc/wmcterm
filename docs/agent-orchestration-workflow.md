@@ -231,3 +231,45 @@ Worker 在隔离 checkout 按固定 OID 汇合并发布私有候选 ref。操作
 Tester 执行服务允许的固定 `git-diff-check` 配方。记录 argv、退出码、十秒时限、输出上限、Base、候选 OID 和 Snapshot ID。本配方覆盖 Git 差异的空白和冲突标记检查；项目级构建和测试配方待独立准入。Reviewer 使用同一 P3 快照的只读 review/start 路径。人工门校验候选 ref、快照、测试报告、审查结果及 Review revision。
 
 `workflow retry-select` 首批支持显式选中全部 Implementer。新 Execution 只有在工作流 revision、基准、主 Worktree、冻结输入及 Planner revision 相同且源工件摘要通过时才复用原计划。新节点标有原 Node ID，且无新 Run。所有写节点、Integration、Tester、Reviewer 和人工门重新运行。未知写者或 Git 意图继续阻断重跑。
+
+### 项目测试配方与文件工件
+
+操作员用 `wmcterm test-recipe publish PROJECT_UUID recipe.json` 发布项目级不可变修订。示例配方在冻结源码目录运行一个明确的工程测试，并将报告写入独立文件槽位：
+
+```json
+{
+  "key": "project-tests",
+  "name": "Project tests",
+  "version": 1,
+  "files": {"report": "text/plain"},
+  "steps": [
+    {
+      "argv": ["/usr/bin/python3", "/src/tests/run.py", "--report", "/outputs/report"],
+      "cwd": ".",
+      "required": true,
+      "timeout_seconds": 60,
+      "resources": {"cpu_millicores": 500, "memory_mib": 512, "pids": 64}
+    }
+  ]
+}
+```
+
+在五角色模板的 `test` 节点改用以下配方和输出，保留汇合节点及人工门的现有依赖：
+
+```toml
+[[nodes]]
+id = "test"
+kind = "check"
+workspace = "snapshot_read"
+check = "project-tests@1"
+needs = ["integrate"]
+[nodes.inputs]
+snapshot = { ref = "nodes.integrate.outputs.snapshot" }
+[nodes.outputs.report]
+type = "artifact"
+source = "file.report"
+```
+
+下游配方通过直接依赖中的 `{ ref = "nodes.test.outputs.report" }` 绑定，按输入别名从 `/artifacts` 读取。工件必须属于同一 Execution 和同一 Snapshot。每个步骤有独立的临时 `/scratch` 和 `/tmp`，需要跨步保留的数据通过已授权的输出槽位传递。人工门检查直属测试节点的所有必需步骤及同一候选的 Reviewer 证据。
+
+选择性重跑支持显式选择一个或多个节点。预览给出下游闭包和拟复用的源节点。平台复用通过策略及哈希核验的只读 Agent 输出和仍有效的固定提交，重新执行其余节点。测试、审查和人工门为新批次重新结算。并行分支的原始 Worktree 由 Integration 在汇合时重新核实。

@@ -49,6 +49,12 @@ pub(super) fn dispatch(
         "agent_definition.list" => list_revisions(db, &uuid(params, "project_id")?),
         "task.update" => store::mutate(db, namespace, method, params, |tx| update(tx, params)),
         "task.create" => store::mutate(db, namespace, method, params, |tx| create(tx, params)),
+        "task.retry.preview" => {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let result = enqueue(&tx, params, true)?;
+            tx.rollback()?;
+            Ok(result["selective_retry"].clone())
+        }
         "task.enqueue" | "task.retry" => store::mutate(db, namespace, method, params, |tx| {
             enqueue(tx, params, method == "task.retry")
         }),
@@ -503,6 +509,7 @@ pub(super) fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Va
         selected.is_none() || parent.is_some() && plan.is_some(),
         "invalid_state: selective retry requires a prior Workflow Execution"
     );
+    let mut retry_plan = None;
     let execution = Uuid::new_v4().to_string();
     let node = plan
         .as_ref()
@@ -533,13 +540,19 @@ pub(super) fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Va
     if let Some(plan) = &plan {
         plan.insert_nodes(tx, &execution, &worktree, &dir, due)?;
         if let Some(selected) = selected {
-            crate::workflow_runtime::inherit_planner(
+            retry_plan = Some(crate::workflow_runtime::plan_selective_retry(
                 tx,
                 &execution,
                 parent.as_deref().unwrap_or_default(),
                 selected,
                 timestamp,
-            )?;
+            )?);
+            if let Some(preview) = p.get("expected_retry_plan") {
+                ensure!(
+                    retry_plan.as_ref() == Some(preview),
+                    "revision_conflict: selective retry plan changed"
+                );
+            }
         }
     } else {
         tx.execute("INSERT INTO nodes (id,execution_id,node_key,worktree_id,agent_revision_id,kind,state,config_json,ready_at_ms)
@@ -565,7 +578,7 @@ pub(super) fn enqueue(tx: &Transaction<'_>, p: &Value, retry: bool) -> Result<Va
     )?;
     Ok(
         json!({"task_id":task_id,"execution_id":execution,"node_id":node,"revision":enqueued_revision,
-        "state":queued["state"],"event_seq":event,"dispatch_enabled":false}),
+        "state":queued["state"],"event_seq":event,"dispatch_enabled":false,"selective_retry":retry_plan}),
     )
 }
 
@@ -687,6 +700,14 @@ pub(super) fn read_execution(db: &Connection, id: &str) -> Result<Value> {
             "SELECT json_extract(frozen_json,'$.soft_token_budget') FROM executions WHERE id=?1",
             [id], |row|row.get::<_, Option<u64>>(0),
         )?.into();
+    }
+    let retry: Option<String> = db.query_row(
+        "SELECT json_extract(frozen_json,'$.selective_retry') FROM executions WHERE id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    if let Some(retry) = retry {
+        value["selective_retry"] = serde_json::from_str(&retry)?;
     }
     value["nodes"]=json!(stmt.query_map([id],|r| Ok(json!({"id":r.get::<_,String>(0)?,"key":r.get::<_,String>(1)?,
         "worktree_id":r.get::<_,Option<String>>(2)?,"agent_revision_id":r.get::<_,Option<String>>(3)?,

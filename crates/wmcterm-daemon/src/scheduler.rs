@@ -68,6 +68,10 @@ fn claim_for_provider(
           AND e.desired_state='run' AND t.desired_state='run'
           AND NOT EXISTS(SELECT 1 FROM workflow_execution_control c WHERE c.execution_id=e.id)
           AND NOT EXISTS(SELECT 1 FROM workflow_node_control c WHERE c.node_id=n.id)
+          AND NOT EXISTS (SELECT 1 FROM nodes check_node JOIN operation_intents op ON op.resource_id=check_node.id
+              WHERE check_node.execution_id=e.id AND op.resource_type='node'
+              AND op.kind='workflow.check' AND op.state IN ('dispatching','uncertain')
+              AND json_type(check_node.config_json,'$.test_recipe')='object')
           AND NOT EXISTS (
               SELECT 1 FROM json_each(e.frozen_json,'$.resources') budget
               WHERE budget.key IN ('cpu_millicores','memory_mib','pids')

@@ -731,10 +731,7 @@ fn validate_node(
                 "read-only snapshot input required"
             );
             if let Some(key) = &node.check {
-                ensure!(
-                    valid_key(key) && trusted_check(key),
-                    "check recipe is not approved"
-                );
+                ensure!(trusted_check(key), "check recipe is not approved");
             }
         }
         Integrate => ensure!(

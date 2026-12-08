@@ -92,7 +92,7 @@ pub(super) fn start(service: Arc<Mutex<Service>>) -> thread::JoinHandle<()> {
                         );
                     }
                 }
-                Ok(Some(TrustedJob::Check(job))) => {
+                Ok(Some(TrustedJob::Check(mut job))) => {
                     let result = job.run();
                     let mut service = service.lock().unwrap();
                     if let Err(error) = job.settle(&mut service.db, result) {
@@ -631,6 +631,10 @@ struct CheckJob {
     oid: String,
     reference: String,
     repository: Repository,
+    root: PathBuf,
+    recipe: Option<(crate::test_recipe::Recipe, String, Vec<u8>)>,
+    inputs: std::collections::BTreeMap<String, Vec<u8>>,
+    outputs: std::collections::BTreeMap<String, (String, String)>,
 }
 
 fn claim_check(service: &mut Service) -> Result<Option<CheckJob>> {
@@ -640,8 +644,10 @@ fn claim_check(service: &mut Service) -> Result<Option<CheckJob>> {
     let tx = service
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let item:Option<(String,String,String,String,String,String,String)>=tx.query_row(
-        "SELECT n.id,e.id,t.project_id,s.id,s.base_oid,s.head_oid,json_extract(op.input_json,'$.candidate_ref')
+    #[allow(clippy::type_complexity)]
+    let item:Option<(String,String,String,String,String,String,String,Option<String>)>=tx.query_row(
+        "SELECT n.id,e.id,t.project_id,s.id,s.base_oid,s.head_oid,json_extract(op.input_json,'$.candidate_ref'),
+        n.config_json -> 'test_recipe'
         FROM nodes n JOIN executions e ON e.id=n.execution_id JOIN tasks t ON t.id=e.task_id
         JOIN projects p ON p.id=t.project_id JOIN workflow_revisions w ON w.id=e.workflow_revision_id
         JOIN diff_snapshots s ON s.id=json_extract(n.result_json,'$.snapshot_id') AND s.execution_id=e.id AND s.status='ready'
@@ -652,15 +658,88 @@ fn claim_check(service: &mut Service) -> Result<Option<CheckJob>> {
         AND NOT EXISTS(SELECT 1 FROM workflow_execution_control WHERE execution_id=e.id)
         AND NOT EXISTS(SELECT 1 FROM workflow_node_control WHERE node_id=n.id)
         AND NOT EXISTS(SELECT 1 FROM nodes b WHERE b.execution_id=e.id AND b.state='blocked')
-        ORDER BY e.created_ms,n.id LIMIT 1",[],
-        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
-    let Some((node, execution, project, snapshot, base, oid, reference)) = item else {
+        AND n.ready_at_ms<=?1 AND e.not_before_ms<=?1
+        AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks ancestor ON ancestor.id=d.requires_task_id
+            WHERE d.task_id=t.id AND ancestor.state!='succeeded')
+        AND (json_type(n.config_json,'$.test_recipe') IS NOT 'object' OR NOT EXISTS(
+            SELECT 1 FROM worktree_claims c JOIN runs r ON r.id=c.run_id JOIN nodes active ON active.id=r.node_id
+            WHERE active.execution_id=e.id))
+        ORDER BY e.created_ms,n.id LIMIT 1",[store::now()],
+        |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).optional()?;
+    let Some((node, execution, project, snapshot, base, oid, reference, recipe)) = item else {
         return Ok(None);
     };
     let repository = crate::service::repository(&tx, &project)?;
     let operation = Uuid::new_v4().to_string();
     let time = store::now();
-    let input = json!({"snapshot_id":snapshot,"base_oid":base,"candidate_oid":oid,"recipe":"git-diff-check"});
+    let definition: Option<crate::test_recipe::Recipe> =
+        serde_json::from_str(recipe.as_deref().unwrap_or("null"))?;
+    let input = json!({"snapshot_id":snapshot,"base_oid":base,"candidate_oid":oid,
+        "recipe":definition.as_ref().map(serde_json::to_value).transpose()?.unwrap_or(json!("git-diff-check"))});
+    let recipe = definition
+        .map(|definition| -> Result<_> {
+            let (commit, pack, digest): (String, Vec<u8>, String) = tx.query_row(
+            "SELECT commit_oid,pack,pack_digest FROM diff_review_artifacts WHERE snapshot_id=?1",
+            [&snapshot], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        )?;
+            ensure!(
+                store::digest(&pack) == digest,
+                "invalid test snapshot digest"
+            );
+            Ok((definition, commit, pack))
+        })
+        .transpose()?;
+    let (config, prepared): (String, String) = tx.query_row(
+        "SELECT config_json,result_json FROM nodes WHERE id=?1",
+        [&node],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let config: Value = serde_json::from_str(&config)?;
+    let prepared: Value = serde_json::from_str(&prepared)?;
+    let inputs = match crate::workflow_files::for_consumer(
+        &tx,
+        &execution,
+        &node,
+        &snapshot,
+        &prepared["file_inputs"],
+    ) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            crate::runner::log_runtime_error("workflow_file_input", None, &error);
+            record(
+                &tx,
+                &execution,
+                &node,
+                &project,
+                "blocked",
+                time,
+                &json!({"reason_code":"workflow_file_input_unverified"}),
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
+    };
+    let mut outputs = std::collections::BTreeMap::new();
+    if let Some((definition, _, _)) = &recipe
+        && let Some(specs) = config["outputs"].as_object()
+    {
+        for (name, spec) in specs {
+            let alias = crate::service::field(spec, "source")?
+                .strip_prefix("file.")
+                .context("unsupported check output")?;
+            outputs.insert(
+                name.clone(),
+                (
+                    alias.to_owned(),
+                    definition
+                        .files
+                        .get(alias)
+                        .context("file is not authorized by the frozen recipe")?
+                        .clone(),
+                ),
+            );
+        }
+    }
     tx.execute("INSERT INTO operation_intents (id,kind,resource_type,resource_id,daemon_epoch,state,input_json,created_ms,updated_ms)
         VALUES (?1,'workflow.check','node',?2,?3,'dispatching',?4,?5,?5)",
         params![operation,node,service.epoch,input.to_string(),time])?;
@@ -684,11 +763,15 @@ fn claim_check(service: &mut Service) -> Result<Option<CheckJob>> {
         oid,
         reference,
         repository,
+        root: service.root.clone(),
+        recipe,
+        inputs,
+        outputs,
     }))
 }
 
 impl CheckJob {
-    fn run(&self) -> Result<i32> {
+    fn run(&mut self) -> Result<crate::test_recipe::TestResult> {
         ensure!(
             wmcterm_git::resolve_commit(&self.repository.root, &self.reference)? == self.oid,
             "candidate ref changed before test"
@@ -698,19 +781,49 @@ impl CheckJob {
             wmcterm_git::resolve_commit(&self.repository.root, &self.reference)? == self.oid,
             "candidate ref changed during test"
         );
-        Ok(exit)
+        let mut report = json!({"snapshot_id":self.snapshot,"candidate_oid":self.oid,"base_oid":self.base,"exit_code":exit,
+            "argv":["git","diff","--no-ext-diff","--no-textconv","--check",&self.base,&self.oid,"--"],
+            "timeout_seconds":10,"output_limit_bytes":2097152});
+        let mut files = Default::default();
+        if let Some((recipe, commit, pack)) = self.recipe.take() {
+            let tests = crate::test_recipe::execute(
+                &recipe,
+                &self.root,
+                &self.operation,
+                &commit,
+                pack,
+                std::mem::take(&mut self.inputs),
+            )?;
+            ensure!(
+                wmcterm_git::resolve_commit(&self.repository.root, &self.reference)? == self.oid,
+                "candidate ref changed during recipe test"
+            );
+            if exit == 0 {
+                report["exit_code"] = tests.report["exit_code"].clone();
+            }
+            report["project_test"] = tests.report;
+            files = tests.files;
+        }
+        Ok(crate::test_recipe::TestResult { report, files })
     }
 
-    fn settle(self, db: &mut Connection, result: Result<i32>) -> Result<()> {
+    fn settle(
+        self,
+        db: &mut Connection,
+        result: Result<crate::test_recipe::TestResult>,
+    ) -> Result<()> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let time = store::now();
-        let (operation_state, node_state, test) = match result {
-            Ok(exit) => (
+        let (operation_state, node_state, mut test, files) = match result {
+            Ok(result) => (
                 "done",
-                if exit == 0 { "succeeded" } else { "failed" },
-                json!({"snapshot_id":self.snapshot,"candidate_oid":self.oid,"base_oid":self.base,"exit_code":exit,
-                    "argv":["git","diff","--no-ext-diff","--no-textconv","--check",&self.base,&self.oid,"--"],
-                    "timeout_seconds":10,"output_limit_bytes":2097152}),
+                if result.report["exit_code"] == 0 {
+                    "succeeded"
+                } else {
+                    "failed"
+                },
+                result.report,
+                result.files,
             ),
             Err(error) => {
                 crate::runner::log_runtime_error("workflow_check_execute", None, &error);
@@ -718,9 +831,37 @@ impl CheckJob {
                     "uncertain",
                     "blocked",
                     json!({"reason_code":"workflow_test_unverified","snapshot_id":self.snapshot}),
+                    Default::default(),
                 )
             }
         };
+        let cancelling: bool = tx.query_row(
+            "SELECT state='cancelling' FROM nodes WHERE id=?1",
+            [&self.node],
+            |r| r.get(0),
+        )?;
+        let mut node_state = if cancelling && operation_state == "done" {
+            "cancelled"
+        } else {
+            node_state
+        };
+        if node_state == "succeeded" && !self.outputs.is_empty() {
+            let total: usize = tx.query_row(
+                "SELECT COALESCE(sum(length(payload)),0) FROM workflow_file_artifacts",
+                [],
+                |row| row.get(0),
+            )?;
+            let new_bytes = self
+                .outputs
+                .values()
+                .filter_map(|(alias, _)| files.get(alias))
+                .map(Vec::len)
+                .sum::<usize>();
+            if total.saturating_add(new_bytes) > 64 * 1024 * 1024 {
+                node_state = "failed";
+                test["reason_code"] = json!("workflow_file_capacity_exceeded");
+            }
+        }
         tx.execute("UPDATE operation_intents SET state=?1,outcome_json=?2,updated_ms=?3
             WHERE id=?4 AND state='dispatching' AND daemon_epoch=(SELECT daemon_epoch FROM service_meta WHERE singleton=1)",
             params![operation_state,test.to_string(),time,self.operation])?;
@@ -735,6 +876,34 @@ impl CheckJob {
                 time,
             )?;
         }
+        let mut outputs = serde_json::Map::new();
+        if node_state == "succeeded" {
+            for (name, (alias, mime)) in self.outputs {
+                let bytes = files.get(&alias).context("required recipe file missing")?;
+                let hash = store::digest(bytes);
+                let id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO workflow_file_artifacts (id,execution_id,node_id,snapshot_id,operation_id,name,media_type,payload,bytes,sha256,created_ms) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,length(?8),?9,?10)",
+                    params![
+                        id,
+                        self.execution,
+                        self.node,
+                        self.snapshot,
+                        self.operation,
+                        name,
+                        mime,
+                        bytes,
+                        hash,
+                        time
+                    ],
+                )?;
+                outputs.insert(
+                    name.clone(),
+                    json!({"kind":"file","artifact_id":id,"sha256":hash,"name":name,
+                    "node_id":self.node,"snapshot_id":self.snapshot}),
+                );
+            }
+        }
         record(
             &tx,
             &self.execution,
@@ -742,7 +911,7 @@ impl CheckJob {
             &self.project,
             node_state,
             time,
-            &json!({"operation_id":self.operation,"test":test,"reason_code":test["reason_code"]}),
+            &json!({"operation_id":self.operation,"test":test,"reason_code":test["reason_code"],"outputs":outputs}),
         )?;
         tx.commit()?;
         Ok(())

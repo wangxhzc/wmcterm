@@ -37,7 +37,7 @@ def wait_for(check, seconds=10):
     raise AssertionError("fixture did not reach expected state")
 
 
-def workflow_in_gui(options, env, root, task_title, enqueue_payload=None):
+def workflow_in_gui(options, env, root, task_title, enqueue_payload=None, review_path=None):
     gui_env = {**env, "DISPLAY": os.environ["DISPLAY"], "XAUTHORITY": os.environ["XAUTHORITY"],
                "WGPU_BACKEND": "gl", "WMCTERM_UI_LANGUAGE": "en", "WMCTERM_FRAME_METRICS": "1"}
     for name in ("XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
@@ -63,7 +63,9 @@ def workflow_in_gui(options, env, root, task_title, enqueue_payload=None):
             key("key", "ctrl+shift+p")
             time.sleep(.3)
             path = [("orchestration.tasks","Project tasks"),("repo","Tasks"),(task_title,"Task and execution")]
-            if enqueue_payload is None:
+            if review_path is not None:
+                path += review_path
+            elif enqueue_payload is None:
                 path += [("Workflow dependencies","Workflow dependencies"),("approve","Workflow node")]
             else:
                 path += [("Select Workflow revision","Workflow revisions"),("serial_fixture",None)]
@@ -74,15 +76,23 @@ def workflow_in_gui(options, env, root, task_title, enqueue_payload=None):
                     try:
                         wait_for(lambda: f"wmcterm_view {title}" in (root / "frames.log").read_text())
                     except AssertionError as error:
+                        if review_path is not None:
+                            subprocess.run(["import", "-window", "root", options.screenshots / "failed-navigation.png"], env=gui_env)
                         raise AssertionError(f"expected {title} after {entry!r}: "
                                              + (root / "frames.log").read_text()[-4000:]) from error
                 time.sleep(.3)
-                if title in ("Workflow dependencies", "Workflow node"):
+                if review_path is None and title in ("Workflow dependencies", "Workflow node"):
                     options.screenshots.mkdir(parents=True, exist_ok=True)
                     prefix = f"{task_title}-" if task_title in ("parallel","parallel_review") else ""
                     screenshot = options.screenshots / (prefix + ("dag.png" if title == "Workflow dependencies" else "gate.png"))
                     subprocess.run(["import", "-window", "root", screenshot], env=gui_env, check=True)
                     assert screenshot.stat().st_size > 1000
+            if review_path is not None:
+                options.screenshots.mkdir(parents=True, exist_ok=True)
+                screenshot=options.screenshots / ("retry-preview.png" if title=="Selective retry preview" else "file-artifact.png")
+                subprocess.run(["import","-window","root",screenshot],env=gui_env,check=True)
+                assert screenshot.stat().st_size>1000
+                return
             choice, title = ("Approve gate","Workflow node") if enqueue_payload is None else (
                 enqueue_payload,"Task and execution")
             key("type", "--clearmodifiers", choice)
@@ -418,6 +428,7 @@ gate = "operator_approval"
             print("PASS: restart preserves paused branch reservations; cancelling settles them without dispatching Git")
 
             def exercise_review_templates():
+                nonlocal process
                 for key in ("planner","reviewer"):
                     source.write_text(agent_source.replace('key = "implementer"',f'key = "{key}"')
                         .replace('role = "implementer"',f'role = "{key}"')
@@ -458,18 +469,34 @@ gate = "operator_approval"
                         print("PASS: tampered test data cannot be read or used to approve a candidate")
                     # Old or missing Review revisions cannot approve the Workflow gate.
                     run("gate","resolve",approval["id"],reviewed_execution,approval["revision"],"approve",0,error="revision_conflict")
-                    transition="changes_requested" if template=="serial_review" else "approve"
-                    if options.screenshots and template=="parallel_review":
+                    transition="changes_requested" if template=="serial_review" or model is not None else "approve"
+                    if options.screenshots and model is None and template=="parallel_review":
                         workflow_in_gui(options,env,root,template)
                     else:
                         run("gate","resolve",approval["id"],reviewed_execution,approval["revision"],transition,ready_gate["review"]["revision"])
                     if transition=="changes_requested":
+                        current_revision=run("task","get",task["id"])["revision"]
+                        selected="implement" if template=="serial_review" else "left"
+                        preview=run("workflow","retry-preview",task["id"],reviewed_execution,current_revision,
+                                    revision["id"],payload,selected)
+                        assert preview["selected_nodes"]==[selected] and "plan" in preview["reused_nodes"],preview
+                        assert {selected,"integrate","test","review","approve"} == set(preview["rerun_nodes"]),preview
+                        assert run("task","get",task["id"])["execution_id"]==reviewed_execution
+                        if options.screenshots and selected=="left":
+                            workflow_in_gui(options, env, root, template, review_path=[
+                                ("Select nodes to rerun", None),("left", None),
+                                (payload.read_text(), "Selective retry preview"),
+                            ])
                         retried=run("workflow","retry-select",task["id"],reviewed_execution,run("task","get",task["id"])["revision"],
-                            revision["id"],payload,"implement")["execution_id"]
+                            revision["id"],payload,selected)["execution_id"]
                         assert retried!=reviewed_execution
                         reused=node(retried,"plan")
                         assert reused["inherited_node_id"]==plan["id"] and reused["state"]=="skipped"
                         assert not run("run","list",reused["id"])["items"]
+                        if selected=="left":
+                            right=node(retried,"right")
+                            assert right["inherited_node_id"]==node(reviewed_execution,"right")["id"],preview
+                            assert not run("run","list",right["id"])["items"]
                         gate=wait_for(lambda:(entry if (entry:=run("gate","get",node(retried,"approve")["id"]))["state"]=="waiting_input" else None),seconds=35)
                         assert gate["review"]["snapshot_id"]!=candidate["snapshot_id"]
                         assert run("review","get",review["id"])["state"]=="changes_requested"
@@ -480,6 +507,168 @@ gate = "operator_approval"
                         assert state(reviewed_execution)["state"]=="succeeded"
                     provider = "real Codex" if model else "Fake Provider"
                     print(f"PASS: {template} validates the plan, executes a Git check and runs {provider} review on the same candidate")
+                if model is not None:
+                    recipe_path = root / "recipe.json"
+                    recipe_workflow = root / "recipe-workflow.toml"
+                    hidden = root / "outside-sandbox"
+                    hidden.write_text("synthetic sentinel")
+
+                    def step(argv, *, required=True, timeout=4):
+                        return {"argv": argv, "cwd": ".", "required": required, "timeout_seconds": timeout,
+                                "resources": {"cpu_millicores": 300, "memory_mib": 256, "pids": 24}}
+
+                    for key, steps, files in [
+                        ("build-report", [
+                            step(["/usr/bin/python3", "-c",
+                                  "from pathlib import Path; import socket, os; "
+                                  f"assert not Path({str(hidden)!r}).exists(); "
+                                  f"assert not Path({str(root / 'data' / 'state.db')!r}).exists(); "
+                                  f"assert not Path({str(repo)!r}).exists(); "
+                                  "assert not Path('/src/.git').exists(); "
+                                  "assert Path('/src/runner-output').is_file(); "
+                                  "assert not os.access('/src', os.W_OK); "
+                                  "assert not os.access('/src/runner-output', os.W_OK); "
+                                  f"assert socket.socket().connect_ex(('127.0.0.1', {model.server_port})) != 0; "
+                                  "Path('/outputs/result').write_bytes(bytes([0, 128, 255]))"]),
+                            step(["/usr/bin/false"], required=False),
+                            step(["/usr/bin/sleep", "30"], required=False, timeout=1),
+                        ], {"result":"application/octet-stream"}),
+                        ("verify-report", [
+                            step(["/usr/bin/python3","-c",
+                                  "from pathlib import Path; assert Path('/artifacts/report').read_bytes() == bytes([0,128,255])"]),
+                        ], {}),
+                        ("required-failure",[step(["/usr/bin/false"])], {}),
+                    ]:
+                        recipe_path.write_text(json.dumps(dict(key=key,name=key,version=1,steps=steps,files=files)))
+                        assert run("test-recipe","publish",project,recipe_path)["reference"] == key + "@1"
+                        assert run("test-recipe","get",project,key + "@1")["steps"] == steps
+                    for failed in (False, True):
+                        graph = next(t["toml"] for t in templates if t["key"]=="serial_review")
+                        graph = graph.replace('key = "serial_review"',
+                            'key = "recipe_failure"' if failed else 'key = "recipe_transfer"')
+                        graph = graph.replace('check = "git-diff-check"',
+                            'check = "required-failure@1"' if failed else 'check = "build-report@1"')
+                        if not failed:
+                            graph = graph.replace('[[nodes]]\nid = "review"', '''[nodes.outputs.binary]
+type = "artifact"
+source = "file.result"
+
+[[nodes]]
+id = "verify"
+kind = "check"
+workspace = "snapshot_read"
+check = "verify-report@1"
+needs = ["integrate", "test"]
+[nodes.inputs]
+snapshot = { ref = "nodes.integrate.outputs.snapshot" }
+report = { ref = "nodes.test.outputs.binary" }
+
+[[nodes]]
+id = "review"''').replace('needs = ["test", "review"]', 'needs = ["test", "verify", "review"]')
+                        recipe_workflow.write_text(graph)
+                        version=run("workflow","publish",project,0,recipe_workflow)
+                        recipe_tree=run("worktree","create",project,run("project","get",project)["revision"])["worktree_id"]
+                        task=run("task","create",project,recipe_tree,graph.split('"')[1],"recipe fixture")
+                        payload.write_text(json.dumps({"spec":"measure fixture isolation"}))
+                        execution=run("workflow","enqueue",task["id"],task["revision"],version["id"],payload)["execution_id"]
+                        wait_for(lambda: node(execution,"test")["state"] in ("succeeded","failed","blocked"),seconds=30)
+                        test_node=node(execution,"test")
+                        report=test_node["result"]["test"].get("project_test")
+                        assert report, test_node
+                        if failed:
+                            assert test_node["state"]=="failed" and report["steps"][0]["exit_code"]==1
+                            assert node(execution,"approve")["state"]!="waiting_input"
+                        else:
+                            assert test_node["state"]=="succeeded",test_node
+                            assert [item["passed"] for item in report["steps"]]==[True,False,False]
+                            assert report["steps"][1]["exit_code"]==1 and report["steps"][2]["timed_out"]
+                            item = run("artifact","get",execution,test_node["id"],"binary")
+                            assert item["content"]==[0,128,255] and item["media_type"]=="application/octet-stream"
+                            assert any(entry["name"]=="binary" and entry["media_type"]=="application/octet-stream"
+                                       for entry in run("artifact","list",execution)["items"])
+                            if options.screenshots:
+                                workflow_in_gui(options, env, root, "recipe_transfer", review_path=[
+                                    ("Workflow dependencies", "Workflow dependencies"), ("test · succeeded", "Workflow node"),
+                                    ("binary", "Workflow artifact"),
+                                ])
+                            run("artifact","get",reviewed_execution,test_node["id"],"binary",error="artifact not found")
+                            with sqlite3.connect(root/"data"/"state.db") as db:
+                                try:
+                                    db.execute("UPDATE workflow_file_artifacts SET payload=? WHERE id=?",(b"xxx",item["artifact_id"]))
+                                except sqlite3.IntegrityError:
+                                    pass
+                                else:
+                                    raise AssertionError("published file payload was mutable")
+                            wait_for(lambda: node(execution,"verify")["state"]=="succeeded",seconds=20)
+                            gate = wait_for(lambda: entry if (entry:=node(execution,"approve"))["state"]=="waiting_input" else None, seconds=20)
+                            current=run("gate","get",gate["id"])
+                            run("gate","resolve",gate["id"],execution,gate["revision"],"approve",current["review"]["revision"])
+                    print("PASS: isolated project recipes, required and optional results, timeout, binary file transfer and candidate-bound approval")
+
+                    recipe_path.write_text(json.dumps({
+                        "key":"hold-report","name":"hold-report","version":1,"files":{"result":"text/plain"},
+                        "steps":[step(["/usr/bin/sh","-c","printf written > /outputs/result; exec /usr/bin/sleep 30"], timeout=20)],
+                    }))
+                    run("test-recipe","publish",project,recipe_path)
+                    recipe_workflow.write_text(next(t["toml"] for t in templates if t["key"]=="serial_review")
+                        .replace('key = "serial_review"', 'key = "interrupt_recipe"')
+                        .replace('check = "git-diff-check"', 'check = "hold-report@1"')
+                        .replace('[[nodes]]\nid = "review"', '[nodes.outputs.binary]\ntype = "artifact"\nsource = "file.result"\n\n[[nodes]]\nid = "review"'))
+                    version=run("workflow","publish",project,0,recipe_workflow)
+                    recipe_tree=run("worktree","create",project,run("project","get",project)["revision"])["worktree_id"]
+                    task=run("task","create",project,recipe_tree,"interrupted recipe","recipe fixture")
+                    execution=run("workflow","enqueue",task["id"],task["revision"],version["id"],payload)["execution_id"]
+                    test=wait_for(lambda: entry if (entry:=node(execution,"test"))["state"]=="running" else None,seconds=30)
+                    op=test["result"]["operation_id"]
+                    generated=root / "data" / "test-scratch" / op / "outputs" / "result"
+                    wait_for(lambda: generated.is_file() and generated.read_text()=="written",seconds=6)
+                    process.kill()
+                    assert process.wait(timeout=10)==-9
+                    process=start()
+                    assert node(execution,"test")["state"]=="blocked"
+                    assert run("operation","get",op)["state"]=="uncertain"
+                    run("artifact","get",execution,test["id"],"binary",error="artifact not found")
+                    assert node(execution,"approve")["state"]!="waiting_input"
+                    run("workflow","retry-select",task["id"],execution,run("task","get",task["id"])["revision"],
+                        version["id"],payload,"test", error="ambiguous_external_effect")
+                    print("PASS: SIGKILL after mounted output write leaves no published file artifact and blocks retry")
+
+                    recipe_path.write_text(json.dumps({
+                        "key":"hold-report","name":"hold-report","version":2,"files":{"result":"text/plain"},
+                        "steps":[step(["/usr/bin/sh","-c","printf written > /outputs/result; exec /usr/bin/sleep 2"])],
+                    }))
+                    run("test-recipe","publish",project,recipe_path)
+                    recipe_workflow.write_text(recipe_workflow.read_text().replace('key = "interrupt_recipe"',
+                        'key = "sqlite_recipe"').replace('check = "hold-report@1"', 'check = "hold-report@2"'))
+                    version=run("workflow","publish",project,0,recipe_workflow)
+                    recipe_tree=run("worktree","create",project,run("project","get",project)["revision"])["worktree_id"]
+                    task=run("task","create",project,recipe_tree,"SQLite recipe fault","recipe fixture")
+                    pause=run("scheduler","pause",run("scheduler","status")["revision"])
+                    execution=run("workflow","enqueue",task["id"],task["revision"],version["id"],payload)["execution_id"]
+                    assert all(ch in "0123456789abcdef-" for ch in execution)
+                    with sqlite3.connect(root/"data"/"state.db") as db:
+                        db.execute(f"""CREATE TRIGGER injected_file_settlement_failure
+                            BEFORE INSERT ON workflow_file_artifacts WHEN NEW.execution_id='{execution}'
+                            BEGIN SELECT RAISE(ABORT, 'injected file settlement write failure'); END""")
+                    run("scheduler","resume",pause["revision"])
+                    test=wait_for(lambda: entry if (entry:=node(execution,"test"))["state"]=="running" else None,seconds=30)
+                    op=test["result"]["operation_id"]
+                    generated=root / "data" / "test-scratch" / op / "outputs" / "result"
+                    wait_for(lambda: generated.is_file() and generated.read_text()=="written",seconds=6)
+                    wait_for(lambda: not generated.exists(),seconds=10)
+                    assert run("operation","get",op)["state"]=="dispatching"
+                    assert run("artifact","list",execution)["items"]
+                    assert not any(item["node_id"]==test["id"] for item in run("artifact","list",execution)["items"])
+                    process.kill()
+                    assert process.wait(timeout=10)==-9
+                    with sqlite3.connect(root/"data"/"state.db") as db:
+                        db.execute("DROP TRIGGER injected_file_settlement_failure")
+                    process=start()
+                    assert node(execution,"test")["state"]=="blocked"
+                    assert run("operation","get",op)["state"]=="uncertain"
+                    assert node(execution,"approve")["state"]!="waiting_input"
+                    print("PASS: file settlement SQL abort rolls back the report, node completion, artifact and downstream dispatch")
+
 
             if model is not None:
                 output = root / "data" / "worktrees" / tree / "workflow-runs.txt"

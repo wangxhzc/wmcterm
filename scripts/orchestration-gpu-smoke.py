@@ -640,16 +640,33 @@ needs = ["left", "right"]
             started_lines = int(progress.read_text())
             receipt = root / f"{name}-receipt"
             inputs_ms = []
+            inputs_timing = []
             def stimulus(index):
                 if index in (8, 26, 44):
                     started = time.monotonic()
                     send(f"echo received >> {shlex.quote(str(receipt))}")
-                    until(lambda: receipt.exists() and receipt.read_text().splitlines() == ["received"] * (len(inputs_ms)+1),3)
-                    inputs_ms.append(round((time.monotonic()-started)*1000,1))
+                    rpc_done = time.monotonic()
+                    polls = 0
+
+                    def has_receipt():
+                        nonlocal polls
+                        polls += 1
+                        return receipt.exists() and receipt.read_text().splitlines() == ["received"] * (len(inputs_ms)+1)
+
+                    until(has_receipt, 3)
+                    observed = time.monotonic()
+                    inputs_ms.append(round((observed-started)*1000,1))
+                    inputs_timing.append({
+                        "cli_spawn_and_rpc_ms": round((rpc_done-started)*1000, 2),
+                        "rpc_return_to_file_observed_ms": round((observed-rpc_done)*1000, 2),
+                        "receipt_polls": polls,
+                        "poll_sleep_ms": 80,
+                    })
                 action(index)
             row = measure(name,terminal_gui,windows,stimulus,PAIR_SECONDS)
             row["terminal_lines_during_sample"] = int(progress.read_text())-started_lines
             row["input_receipt_ms"] = inputs_ms
+            row["input_receipt_timing"] = inputs_timing
             assert row["terminal_lines_during_sample"] >= 4 * TERMINAL_LINES_PER_SECOND and len(inputs_ms)==3
             result.append(row)
             return row

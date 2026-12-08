@@ -111,7 +111,7 @@ fn compile(
             revision_id: Uuid::parse_str(&id)?, definition,
             review_inline: capabilities.capabilities.contains(&Capability::ReviewStart),
         })
-    }, |recipe| recipe == "git-diff-check").map_err(|error| anyhow::anyhow!("invalid_params: {error:#}"))?;
+    }, |recipe| recipe == "git-diff-check" || crate::test_recipe::get(db, project, recipe).is_ok()).map_err(|error| anyhow::anyhow!("invalid_params: {error:#}"))?;
     ensure!(
         graph.key != "single_agent",
         "invalid_params: reserved workflow key"

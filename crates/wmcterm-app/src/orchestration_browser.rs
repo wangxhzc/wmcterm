@@ -8,6 +8,15 @@ use unicode_width::UnicodeWidthChar;
 pub(crate) enum View {
     Projects,
     Tasks(String),
+    RetryPreview(Value),
+    TestRecipes {
+        project: String,
+        page: Option<String>,
+    },
+    TestRecipe {
+        project: String,
+        reference: String,
+    },
     Task(String),
     Agents {
         task: String,
@@ -36,6 +45,7 @@ pub(crate) enum View {
         task: String,
         node: String,
         name: String,
+        offset: u64,
     },
     Run {
         id: String,
@@ -83,6 +93,9 @@ impl View {
     pub(crate) fn title(&self, language: Language) -> &'static str {
         let title = match self {
             Self::Projects => ("Project tasks", "项目任务"),
+            Self::TestRecipes { .. } => ("Project test recipes", "项目测试配方"),
+            Self::TestRecipe { .. } => ("Test recipe revision", "测试配方修订版"),
+            Self::RetryPreview(_) => ("Selective retry preview", "选择性重跑预览"),
             Self::Tasks(_) => ("Tasks", "任务"),
             Self::Task(_) => ("Task and execution", "任务与执行批次"),
             Self::Agents { .. } => ("Select an Agent revision", "选择 Agent 修订版"),
@@ -118,6 +131,12 @@ pub(crate) enum Action {
 pub(crate) enum Prompt {
     TaskTitle(String),
     TaskSpec(String, String),
+    RetryNodes {
+        task: String,
+        revision: i64,
+        workflow: String,
+        parent: String,
+    },
     WorkflowInputs {
         task: String,
         revision: i64,
@@ -157,6 +176,11 @@ impl Prompt {
         match self {
             Self::TaskTitle(_) => label(lang, "Task title", "任务标题"),
             Self::TaskSpec(..) => label(lang, "Task instructions", "任务说明"),
+            Self::RetryNodes { .. } => label(
+                lang,
+                "Node keys, separated by spaces",
+                "输入节点标识，以空格分隔",
+            ),
             Self::WorkflowInputs { .. } => label(
                 lang,
                 "Workflow inputs as JSON",
@@ -195,6 +219,30 @@ impl Prompt {
                  "title":title,"spec":input}),
                 View::Tasks(project),
             ),
+            Self::RetryNodes {
+                task,
+                revision,
+                workflow,
+                parent,
+            } => {
+                let nodes: Vec<_> = input.split_whitespace().map(str::to_owned).collect();
+                if nodes.is_empty() {
+                    Action::Prompt(Self::RetryNodes {
+                        task,
+                        revision,
+                        workflow,
+                        parent,
+                    })
+                } else {
+                    Action::Prompt(Self::WorkflowInputs {
+                        task,
+                        revision,
+                        workflow,
+                        parent: Some(parent),
+                        selected: Some(nodes),
+                    })
+                }
+            }
             Self::WorkflowInputs {
                 task,
                 revision,
@@ -213,6 +261,7 @@ impl Prompt {
                     };
                     if let Some(selected) = selected {
                         params["selected_nodes"] = json!(selected);
+                        return Action::Show(View::RetryPreview(params));
                     }
                     command(method, params, View::Task(task))
                 }
@@ -369,6 +418,14 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
             }
         }
         View::Tasks(project) => {
+            rows.push(show(
+                t("Project test recipes", "项目测试配方"),
+                View::TestRecipes {
+                    project: project.clone(),
+                    page: None,
+                },
+            ));
+
             rows.push(show(t("Projects", "项目"), View::Projects));
             rows.push(item(
                 t("Create draft task", "创建任务草稿"),
@@ -418,38 +475,26 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     },
                 ));
             }
-            if workflow
-                && matches!(state.as_str(), "failed" | "cancelled")
-                && details["nodes"].as_array().is_some_and(|nodes| {
-                    nodes.iter().any(|node| {
-                        node["workspace"] == "snapshot_read"
-                            && node["kind"] == "agent"
-                            && node["state"] == "succeeded"
-                    })
-                })
-            {
-                let writers: Vec<_> = details["nodes"]
+            if workflow && matches!(state.as_str(), "failed" | "cancelled") {
+                let keys: Vec<_> = details["nodes"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|node| node["kind"] == "agent" && node["workspace"] == "branch_write")
                     .map(|node| text(node, "key"))
                     .collect();
-                if !writers.is_empty() {
-                    rows.push(item(
-                        t(
-                            "Reuse the plan and rerun Implementers",
-                            "复用计划并重跑实现节点",
-                        ),
-                        Action::Prompt(Prompt::WorkflowInputs {
-                            task: id.clone(),
-                            revision: number(&task, "revision"),
-                            workflow: text(&details, "workflow_revision_id"),
-                            parent: Some(execution.clone()),
-                            selected: Some(writers),
-                        }),
-                    ));
-                }
+                rows.push(item(
+                    format!(
+                        "{} · {}",
+                        t("Select nodes to rerun", "选择重跑节点"),
+                        keys.join(" ")
+                    ),
+                    Action::Prompt(Prompt::RetryNodes {
+                        task: id.clone(),
+                        revision: number(&task, "revision"),
+                        workflow: text(&details, "workflow_revision_id"),
+                        parent: execution.clone(),
+                    }),
+                ));
             }
             if !workflow && matches!(state.as_str(), "draft" | "failed" | "cancelled") {
                 rows.push(show(
@@ -750,6 +795,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                             task: task.clone(),
                             node: id.clone(),
                             name: text(artifact, "name"),
+                            offset: 0,
                         },
                     ));
                 }
@@ -776,6 +822,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                                 task: task.clone(),
                                 node: text(test, "id"),
                                 name: "test_report".into(),
+                                offset: 0,
                             },
                         ));
                     }
@@ -901,10 +948,11 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
             task,
             node,
             name,
+            offset,
         } => {
             let artifact = rpc(
                 "artifact.get",
-                json!({"execution_id":execution,"node_id":node,"name":name}),
+                json!({"execution_id":execution,"node_id":node,"name":name,"offset":offset}),
             )?;
             rows.push(show(
                 t("Workflow node", "工作流节点"),
@@ -918,6 +966,42 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 format!("{name} · SHA-256 {}", text(&artifact, "sha256")),
                 Action::None,
             ));
+            if let Some(content) = artifact["content"].as_array() {
+                rows.push(item(
+                    format!(
+                        "{} · {} B",
+                        text(&artifact, "media_type"),
+                        artifact["bytes"]
+                    ),
+                    Action::None,
+                ));
+                let prefix: Vec<u8> = content
+                    .iter()
+                    .take(256)
+                    .filter_map(|byte| byte.as_u64().map(|value| value as u8))
+                    .collect();
+                let sample = String::from_utf8_lossy(&prefix);
+                for line in sample.lines().take(12) {
+                    let safe: String = line
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .take(120)
+                        .collect();
+                    rows.push(item(safe, Action::None));
+                }
+            }
+            if let Some(next) = artifact["next_offset"].as_u64() {
+                rows.push(show(
+                    t("Next file page", "下一页文件内容"),
+                    View::Artifact {
+                        execution: execution.clone(),
+                        task: task.clone(),
+                        node: node.clone(),
+                        name: name.clone(),
+                        offset: next,
+                    },
+                ));
+            }
             let display = serde_json::to_string_pretty(&artifact["value"]).unwrap_or_default();
             for line in display.lines().take(48) {
                 let safe: String = line
@@ -927,6 +1011,102 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     .collect();
                 rows.push(item(safe, Action::None));
             }
+        }
+        View::TestRecipes { project, page } => {
+            rows.push(show(
+                t("Project tasks", "项目任务"),
+                View::Tasks(project.clone()),
+            ));
+            let catalog = rpc(
+                "test_recipe.list",
+                json!({"project_id":project,"page_token":page}),
+            )?;
+            for recipe in items(&catalog) {
+                let reference = text(recipe, "reference");
+                rows.push(show(
+                    format!("{} · {reference}", text(recipe, "name")),
+                    View::TestRecipe {
+                        project: project.clone(),
+                        reference,
+                    },
+                ));
+            }
+            if let Some(next) = catalog["next_page_token"].as_str() {
+                rows.push(show(
+                    t("Next page", "下一页"),
+                    View::TestRecipes {
+                        project: project.clone(),
+                        page: Some(next.to_owned()),
+                    },
+                ));
+            }
+        }
+        View::TestRecipe { project, reference } => {
+            rows.push(show(
+                t("Project test recipes", "项目测试配方"),
+                View::TestRecipes {
+                    project: project.clone(),
+                    page: None,
+                },
+            ));
+            let recipe = rpc(
+                "test_recipe.get",
+                json!({"project_id":project,"reference":reference}),
+            )?;
+            rows.push(item(
+                format!("{} · {reference}", text(&recipe, "name")),
+                Action::None,
+            ));
+            for step in recipe["steps"].as_array().into_iter().flatten() {
+                let argv = step["argv"].to_string();
+                rows.push(item(
+                    format!(
+                        "{} · {}s · {}",
+                        if step["required"] == true {
+                            t("Required", "必需")
+                        } else {
+                            t("Optional", "可选")
+                        },
+                        step["timeout_seconds"],
+                        argv.chars().take(180).collect::<String>()
+                    ),
+                    Action::None,
+                ));
+            }
+        }
+        View::RetryPreview(request) => {
+            let task = View::Task(text(request, "task_id"));
+            rows.push(show(t("Task details", "任务详情"), task.clone()));
+            let preview = rpc("task.retry.preview", request.clone())?;
+            for key in preview["rerun_nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                rows.push(item(
+                    format!("{} · {key}", t("Rerun", "重跑")),
+                    Action::None,
+                ));
+            }
+            if let Some(nodes) = preview["reused_nodes"].as_object() {
+                for (key, source) in nodes {
+                    rows.push(item(
+                        format!(
+                            "{} · {key} · {}",
+                            t("Reuse", "复用"),
+                            text(source, "source_node_id")
+                        ),
+                        Action::None,
+                    ));
+                }
+            }
+            let mut request = request.clone();
+            request["expected_retry_plan"] = preview;
+            rows.push(item(
+                t("Confirm new execution", "确认创建新执行批次"),
+                command("task.retry", request, task),
+            ));
         }
         View::Agents {
             task,

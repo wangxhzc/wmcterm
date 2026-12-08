@@ -23,6 +23,12 @@ mod workflow_runtime;
 mod workflows;
 
 #[cfg(target_os = "linux")]
+mod test_recipe;
+
+#[cfg(target_os = "linux")]
+mod workflow_files;
+
+#[cfg(target_os = "linux")]
 mod store;
 
 #[cfg(target_os = "linux")]

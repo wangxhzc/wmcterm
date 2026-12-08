@@ -444,6 +444,11 @@ Keep the write lease while any required evidence remains unavailable. A
 structured input request accepts a JSON answer file through
 `wmcterm request reply REQUEST_UUID REVISION ANSWERS_JSON_FILE`.
 
+Use `wmcterm test-recipe list PROJECT_UUID` to inspect published test revisions
+and `wmcterm workflow retry-preview TASK PARENT REVISION WORKFLOW INPUTS NODE...`
+to inspect the new execution's scope. Confirm an operator's selection before
+retrying. `wmcterm artifact get EXECUTION NODE NAME OFFSET` reads bounded file pages.
+
 For an orchestration request whose `request.list` choices include `allow_once`,
 `wmcterm request allow-once REQUEST_UUID REVISION` applies the exact Worktree
 read approval for the active turn. Use the current request revision from the
