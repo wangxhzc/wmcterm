@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 022
 
 project_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$project_root"
@@ -37,7 +38,10 @@ if [ "$mode" != --windows ]; then
     install -m 0644 assets/icons/256x256.png "$payload/share/icons/hicolor/256x256/apps/wmcterm.png"
     install -m 0644 packaging/linux/wmctermd.service "$payload/share/systemd/wmctermd.service"
     install -m 0644 packaging/linux/copyright packaging/linux/RELEASE-NOTES.md CHANGELOG.md README.md Cargo.lock LICENSE-MIT LICENSE-APACHE "$payload/share/doc/wmcterm/"
-    install -Dm 0644 docs/linux-v0.2.0-rc.1-release-audit.md "$payload/share/doc/wmcterm/docs/linux-v0.2.0-rc.1-release-audit.md"
+    audit_document="docs/linux-v$version-release-audit.md"
+    if [ -f "$audit_document" ]; then
+        install -Dm 0644 "$audit_document" "$payload/share/doc/wmcterm/$audit_document"
+    fi
     install -m 0644 vendor/libghostty-vt-sys/LICENSE "$payload/share/doc/wmcterm/libghostty-vt-sys.LICENSE"
     install -m 0644 vendor/portable-pty/LICENSE.md "$payload/share/doc/wmcterm/portable-pty.LICENSE"
     install -m 0644 assets/fonts/MapleMonoNormal-NF-unhinted/LICENSE.txt "$payload/share/doc/wmcterm/Maple-Mono.LICENSE"
@@ -63,6 +67,7 @@ if [ "$mode" != --windows ]; then
     install -d "$deb_root/usr/lib/wmcterm"
     install -m 0755 scripts/update-agent-integration.sh "$deb_root/usr/lib/wmcterm/update-agent-integration"
     sed 's|%h/.local/bin/|/usr/bin/|g' "$payload/share/systemd/wmctermd.service" > "$deb_root/usr/lib/systemd/user/wmctermd.service"
+    chmod 0644 "$deb_root/usr/lib/systemd/user/wmctermd.service"
     rm -- "$deb_root/usr/share/systemd/wmctermd.service"
     cat >"$deb_root/DEBIAN/control" <<CONTROL
 Package: wmcterm

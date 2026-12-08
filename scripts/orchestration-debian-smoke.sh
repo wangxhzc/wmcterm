@@ -71,7 +71,7 @@ stop_service() {
     [ ! -e "$WMCTERMD_DATA_DIR/daemon.sock" ]
 }
 
-inside 'dpkg -i /rc-test/baseline.deb; test "$(dpkg-query -W -f="${Version}" wmcterm)" = 0.1.1; /usr/bin/wmcterm --version'
+inside 'dpkg -i /rc-test/baseline.deb; test "$(dpkg-query -W -f="\${Version}" wmcterm)" = 0.1.1; /usr/bin/wmcterm --version'
 sed "s|/usr/bin/wmcterm|$bin/wmcterm|g" "$root/usr/lib/systemd/user/wmctermd.service" >"$unit_file"
 printf '\n[Service]\nEnvironment=WMCTERMD_DATA_DIR=%s\n' "$WMCTERMD_DATA_DIR" >> "$unit_file"
 systemctl --user link --runtime "$unit_file"
@@ -91,8 +91,9 @@ start_service
 stop_service
 
 inside '
-    dpkg -i /rc-test/candidate.deb
-    test "$(dpkg-query -W -f="${Version}" wmcterm)" = 0.2.0~rc.1
+    # Ubuntu Base normally excludes documentation to keep its image small.
+    dpkg --path-include="/usr/share/doc/wmcterm/*" -i /rc-test/candidate.deb
+    test "$(dpkg-query -W -f="\${Version}" wmcterm)" = 0.2.0~rc.1
     test -z "$(dpkg --audit)"
     test -z "$(dpkg --verify wmcterm)"
     test "$(stat -c "%u:%g %a" /usr/bin/wmcterm)" = "0:0 755"
