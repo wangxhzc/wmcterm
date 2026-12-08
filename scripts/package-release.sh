@@ -67,10 +67,16 @@ if [ "$mode" != --windows ]; then
     install -Dm 0644 "$bwrap_source/COPYING" "$payload/share/doc/wmcterm/bubblewrap/COPYING"
     install -m 0644 "$bwrap_source/COPYING.LIB" "$bwrap_source/LICENSE" "$payload/share/doc/wmcterm/bubblewrap/"
     install -m 0644 "$bwrap_archive" "$payload/share/doc/wmcterm/bubblewrap/bubblewrap-$bwrap_version.tar.xz"
+    bwrap_dependencies="$(readelf -d "$payload/bin/wmcterm-bwrap")"
+    if [[ "$bwrap_dependencies" != *libcap.so* ]]; then
+        libcap_notice="${WMCTERM_LIBCAP_COPYRIGHT:-/usr/share/doc/libcap-dev/copyright}"
+        install -m 0644 "$libcap_notice" "$payload/share/doc/wmcterm/bubblewrap/libcap.copyright"
+    fi
     {
         printf 'Bubblewrap %s LGPL-2.1-or-later\n' "$bwrap_version"
         printf 'https://github.com/containers/bubblewrap/releases/tag/v%s\n' "$bwrap_version"
         printf '%s  bubblewrap-%s.tar.xz\n' "$bwrap_source_digest" "$bwrap_version"
+        printf 'Build libcap %s\n' "$(pkg-config --modversion libcap)"
         (cd "$payload/bin" && sha256sum wmcterm-bwrap)
     } > "$payload/share/doc/wmcterm/bubblewrap/PROVENANCE"
     install -m 0644 integrations/skills/wmcterm/SKILL.md "$payload/share/wmcterm/SKILL.md"
