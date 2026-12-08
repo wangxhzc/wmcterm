@@ -586,6 +586,31 @@ gate = "operator_approval"
                 with sqlite3.connect(f"file:{root / 'data' / 'state.db'}?mode=ro",uri=True) as db:
                     assert db.execute("SELECT worktree_id FROM worktree_claims WHERE run_id=?", (right_run,)).fetchone()==(right["worktree_id"],)
                 print("PASS: real parallel partial SIGKILL preserves successful commit artifact, uncertain sibling lease and pending Integration")
+                workflow.write_text(workflow.read_text().replace("partial_crash_fixture","dual_crash_fixture")
+                    .replace("partial writer left: measure fixture isolation","wait for fixture interrupt"))
+                dual=run("workflow","publish",project,0,workflow)
+                crash_tree=run("worktree","create",project,run("project","get",project)["revision"])["worktree_id"]
+                model.release.clear()
+                task=run("task","create",project,crash_tree,"dual active crash","cross-process fixture")
+                dual_execution=run("workflow","enqueue",task["id"],task["revision"],dual["id"],payload)["execution_id"]
+                def dual_active():
+                    with sqlite3.connect(f"file:{root / 'data' / 'state.db'}?mode=ro",uri=True) as db:
+                        rows=db.execute("""SELECT r.id,c.worktree_id FROM runs r JOIN nodes n ON n.id=r.node_id
+                            JOIN worktree_claims c ON c.run_id=r.id WHERE n.execution_id=? AND r.state='running'""",
+                            (dual_execution,)).fetchall()
+                        return rows if len(rows)==2 else None
+                active=wait_for(dual_active,seconds=12)
+                assert len({tree for _,tree in active})==2
+                process.kill()
+                process.wait(timeout=10)
+                model.release.set()
+                process=start()
+                assert state(dual_execution)["state"]=="blocked"
+                for run_id,worktree in active:
+                    assert run("run","get",run_id)["state"]=="uncertain"
+                    with sqlite3.connect(f"file:{root / 'data' / 'state.db'}?mode=ro",uri=True) as db:
+                        assert db.execute("SELECT run_id FROM worktree_claims WHERE worktree_id=?",(worktree,)).fetchone()==(run_id,)
+                print("PASS: daemon SIGKILL with two active Codex scopes retains both write leases")
                 return
             payload.write_text(json.dumps({"spec": "skip successor", "run_second": False}))
             _, skipped = enqueue("conditional")
@@ -696,6 +721,19 @@ gate = "operator_approval"
             assert node(edited,"approve")["state"] == "pending"
             print("PASS: external Worktree edits after commit capture block Integration")
             exercise_review_templates()
+            run("worktree","create",project,run("project","get",project)["revision"])
+            full=next(item for item in run("workflow","list",project)["items"] if item["key"]=="parallel_review")
+            plan=run("schedule","create",project,full["id"],60_000,time.time_ns()//1_000_000,payload)
+            run("schedule","resume",plan["id"],plan["revision"])
+            occurrence=wait_for(lambda: run("schedule","get",plan["id"])["occurrences"])
+            scheduled_execution=occurrence[0]["execution_id"]
+            wait_for(lambda:node(scheduled_execution,"approve")["state"]=="waiting_input",seconds=30)
+            run("service","stop")
+            assert process.wait(timeout=10)==0
+            process=start()
+            assert run("schedule","get",plan["id"])["occurrences"]==occurrence
+            assert node(scheduled_execution,"approve")["state"]=="waiting_input"
+            print("PASS: periodic parallel five-role execution preserves its occurrence and candidate gate across restart")
             print("PASS: Fake Runner DAG, root inputs, pause, revision binding, gate restart, structured output, skip, cancellation and explicit retry")
     finally:
         if process.poll() is None:
