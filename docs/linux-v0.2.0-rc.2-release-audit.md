@@ -11,4 +11,4 @@
 
 配套 Bubblewrap 由上游未修改源码通过 Meson 和 Ninja 构建。Linux 包附实际二进制 SHA-256、对应源码归档及 LGPL 许可。Ubuntu 22.04 构建使用 GCC、系统 libc、libcap 与 libselinux 开发文件。安装路径为与 daemon 相邻的 `wmcterm-bwrap`，文件模式 0755。候选保留宿主系统包和原路径，运行时无 setuid。发行前更新固定版本时，同步核对上游安全公告、源码及二进制摘要，并重跑挂载、权限和恢复验收。
 
-生产检查打开文件并验证类型、链接数、属主、权限和 SHA-256，运行命名空间探测。Codex Runner、Reviewer 和 Test Recipe 通过打开的文件描述符执行验证过的 inode。已有 `no_new_privs`、cgroup 与挂载隔离继续生效。运行时缺失、来源不符或探测失败时拒绝生产派发。系统 `/usr/bin/bwrap` 不参与候选派发。上游另有旧 setuid 模式问题 CVE-2026-41163 与 CVE-2020-5291，配套构建的普通用户路径不使用该模式。[上游安全公告列表](https://github.com/containers/bubblewrap/security/advisories)
+生产检查打开安装文件并验证类型、链接数、属主及权限，复制有界内容到密封的可执行 memfd，校验密封副本的 SHA-256，再运行命名空间探测。Codex Runner、Reviewer 和 Test Recipe 通过文件描述符执行验收过的密封副本。安装文件的路径替换或原地写入均无法改变该副本。Linux 需要支持可执行 memfd 及文件封印。已有 `no_new_privs`、cgroup 与挂载隔离继续生效。运行时缺失、来源不符或探测失败时拒绝生产派发。系统 `/usr/bin/bwrap` 不参与候选派发。上游另有旧 setuid 模式问题 CVE-2026-41163 与 CVE-2020-5291，配套构建的普通用户路径不使用该模式。[上游安全公告列表](https://github.com/containers/bubblewrap/security/advisories)

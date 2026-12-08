@@ -3,9 +3,9 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Seek},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, FromRawFd},
         unix::{
             fs::{MetadataExt, OpenOptionsExt},
             process::CommandExt,
@@ -44,19 +44,45 @@ impl SandboxRuntime {
                 && info.len() <= 512 * 1024,
             "sandbox_runtime_unsafe_identity"
         );
-        let mut hash = Sha256::new();
-        let bytes = io::copy(&mut (&mut file).take(info.len() + 1), &mut hash)
+        // SAFETY: the name is NUL-terminated and a successful call returns a
+        // new owned descriptor. A host that prohibits it fails closed.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"wmcterm-bwrap".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING | libc::MFD_EXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error()).context("sandbox_runtime_snapshot_failed");
+        }
+        let mut snapshot = unsafe { File::from_raw_fd(fd) };
+        let bytes = io::copy(&mut (&mut file).take(info.len() + 1), &mut snapshot)
             .context("sandbox_runtime_read_failed")?;
+        // Freeze the executable bytes before checking them. The installation
+        // file can still be upgraded or edited without affecting this launch.
+        let seals = libc::F_SEAL_WRITE
+            | libc::F_SEAL_SHRINK
+            | libc::F_SEAL_GROW
+            | libc::F_SEAL_EXEC
+            | libc::F_SEAL_SEAL;
+        if unsafe { libc::fchmod(fd, 0o500) } != 0
+            || unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } != 0
+        {
+            return Err(io::Error::last_os_error()).context("sandbox_runtime_seal_failed");
+        }
+        snapshot.rewind().context("sandbox_runtime_read_failed")?;
+        let mut hash = Sha256::new();
+        io::copy(&mut snapshot, &mut hash).context("sandbox_runtime_read_failed")?;
         ensure!(
             bytes == info.len() && format!("{:x}", hash.finalize()) == digest,
             "sandbox_runtime_digest_mismatch"
         );
-        Ok(Self(file))
+        Ok(Self(snapshot))
     }
 
     pub(crate) fn command(&self) -> Command {
         // The caller retains this descriptor through spawn. Linux opens the
-        // verified inode for exec before processing close-on-exec descriptors.
+        // sealed snapshot for exec before processing close-on-exec descriptors.
         let mut command = Command::new(format!("/proc/self/fd/{}", self.0.as_raw_fd()));
         command.env_clear();
         command
@@ -126,6 +152,7 @@ mod tests {
     use super::*;
     use std::{
         fs,
+        io::Write,
         os::unix::fs::{PermissionsExt, symlink},
     };
 
@@ -139,7 +166,15 @@ mod tests {
             fs::write(&path, b"synthetic identity")?;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
             let expected = format!("{:x}", Sha256::digest(b"synthetic identity"));
-            assert!(SandboxRuntime::verify(&path, &expected).is_ok());
+            let SandboxRuntime(mut snapshot) = SandboxRuntime::verify(&path, &expected)?;
+            fs::write(&path, b"replacement bytes")?;
+            snapshot.rewind()?;
+            let mut copied = Vec::new();
+            snapshot.read_to_end(&mut copied)?;
+            assert_eq!(copied, b"synthetic identity");
+            assert!(snapshot.write_all(b"edited snapshot").is_err());
+            assert!(SandboxRuntime::verify(&path, &expected).is_err());
+            fs::write(&path, b"synthetic identity")?;
             symlink(&path, &link)?;
             assert!(SandboxRuntime::verify(&link, &expected).is_err());
             fs::remove_file(&link)?;

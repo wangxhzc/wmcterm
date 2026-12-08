@@ -848,7 +848,7 @@ and production release status.
 Both Linux packages install an unprivileged Bubblewrap 0.13.1 next to
 `wmctermd`. The Debian package installs it as `/usr/bin/wmcterm-bwrap`. The
 user archive stores it inside the selected release. The daemon verifies the
-runtime file and digest and executes that file. It has no system Bubblewrap
+runtime file and digest and executes a sealed copy. It has no system Bubblewrap
 fallback. `wmctermd doctor` shows the runtime test result. If the runtime is
 missing, replaced, or incompatible, reinstall the verified package and
 check the namespace support before enabling background execution. Ordinary
