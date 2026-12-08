@@ -53,12 +53,31 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
             }
         }
         ("service", ["status"]) => rpc("service.status", json!({}))?,
-        ("service", ["stop"]) => {
+        ("service", ["diagnostics"]) => rpc("service.diagnostics", json!({}))?,
+        ("service", ["capabilities"]) => rpc("service.hello", json!({}))?,
+        ("service", [action @ ("stop" | "drain")]) => {
             let status = rpc("service.status", json!({}))?;
-            rpc(
+            let result = rpc(
                 "service.stop",
                 json!({"instance_id":status["instance_id"],"mode":"drain","request_nonce":key}),
-            )?
+            )?;
+            if *action == "drain" {
+                let endpoint = wmcterm_orchestration::data_dir()?.join("daemon.sock");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(80);
+                loop {
+                    match std::fs::symlink_metadata(&endpoint) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(error) => return Err(error.into()),
+                        Ok(_) => {}
+                    }
+                    anyhow::ensure!(
+                        std::time::Instant::now() < deadline,
+                        "daemon drain deadline exceeded"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            result
         }
         ("project", ["register", path]) | ("project", ["register", path, _]) => {
             let path = std::fs::canonicalize(path)?;

@@ -22,6 +22,10 @@ pub fn run(dispatch: Dispatch) -> Result<()> {
     private_directory(&root, uid)?;
     let root = fs::canonicalize(root)?;
     let lock = lock_directory(&root, uid)?;
+    ensure!(
+        !dispatch.production() || !crate::maintenance::restore_requires_readmission(&root)?,
+        "restore requires operator acknowledgement before production launch"
+    );
     // Git inherits the lock. After a daemon crash the next instance waits for
     // the old Git command to exit before inspecting its operation.
     ensure!(

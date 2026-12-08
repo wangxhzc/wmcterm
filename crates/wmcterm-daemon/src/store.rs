@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+pub(super) const SCHEMA_VERSION: i64 = 10;
 const SCHEMA: &str = include_str!("0001.sql");
 const P2_SCHEMA: &str = include_str!("0002.sql");
 const SCHEDULE_SCHEMA: &str = include_str!("0006.sql");
@@ -45,7 +46,7 @@ pub(super) fn is_storage_error(error: &anyhow::Error) -> bool {
 }
 
 pub fn open(path: &Path, epoch: &str) -> Result<Connection> {
-    open_at(path, epoch, 10)
+    open_at(path, epoch, SCHEMA_VERSION)
 }
 
 fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
@@ -56,7 +57,7 @@ fn open_at(path: &Path, epoch: &str, target: i64) -> Result<Connection> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(
-        (0..=target).contains(&version) && target <= 10,
+        (0..=target).contains(&version) && target <= SCHEMA_VERSION,
         "unsupported database version {version}"
     );
     let checksum = digest(SCHEMA.as_bytes());

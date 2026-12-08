@@ -1,6 +1,31 @@
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [action, path] = args.as_slice()
+        && matches!(action.to_str(), Some("backup"))
+    {
+        return wmcterm_daemon::maintenance_command("backup", std::path::Path::new(path), false);
+    }
+    if let [action, path, flag] = args.as_slice() {
+        if action == "backup" && flag == "--include-gui-config" {
+            return wmcterm_daemon::maintenance_command("backup", std::path::Path::new(path), true);
+        }
+        if let Some(action @ ("restore" | "restore-gui-config")) = action.to_str()
+            && flag == "--confirm"
+        {
+            return wmcterm_daemon::maintenance_command(action, std::path::Path::new(path), false);
+        }
+    }
+    if let [action, flag] = args.as_slice()
+        && action == "acknowledge-restore"
+        && flag == "--confirm"
+    {
+        return wmcterm_daemon::acknowledge_restore();
+    }
+    if args.len() == 1 && matches!(args[0].to_str(), Some("-V" | "--version")) {
+        println!("wmctermd {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if let [group, action, executable] = args.as_slice()
         && group == "codex-account"
     {
@@ -38,10 +63,11 @@ fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("-h" | "--help") => {
             println!(
-                "wmctermd run [--enable-codex CODEX_EXECUTABLE]\nwmctermd check-host [--exercise] | check-production\nwmctermd codex-account login|logout|status|capabilities CODEX_EXECUTABLE\nWMCTERMD_DATA_DIR selects an absolute private data directory."
+                "wmctermd run [--enable-codex CODEX_EXECUTABLE]\nwmctermd backup DIRECTORY [--include-gui-config]\nwmctermd restore|restore-gui-config DIRECTORY --confirm\nwmctermd acknowledge-restore --confirm\nwmctermd doctor | check-host [--exercise] | check-production\nwmctermd codex-account login|logout|status|capabilities CODEX_EXECUTABLE\nWMCTERMD_DATA_DIR selects an absolute private data directory."
             );
             Ok(())
         }
+        Some("doctor") if args.len() == 1 => wmcterm_daemon::doctor(),
         Some("check-host") => match std::env::args().nth(2).as_deref() {
             None => wmcterm_daemon::check_host(),
             Some("--exercise") => wmcterm_daemon::exercise_host(),

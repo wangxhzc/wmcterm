@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: wmcterm
-Source: https://example.invalid/wmcterm
+Source: https://github.com/wangxhzc/wmcterm
 
 Files: *
 Copyright: 2026 wmcterm contributors

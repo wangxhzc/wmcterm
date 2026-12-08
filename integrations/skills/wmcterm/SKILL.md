@@ -449,6 +449,20 @@ and `wmcterm workflow retry-preview TASK PARENT REVISION WORKFLOW INPUTS NODE...
 to inspect the new execution's scope. Confirm an operator's selection before
 retrying. `wmcterm artifact get EXECUTION NODE NAME OFFSET` reads bounded file pages.
 
+Use `wmcterm service capabilities` before depending on a daemon feature.
+`wmcterm service diagnostics` is a redacted health summary. Project, Workflow,
+Task, Run, Artifact, Schedule, and Review read operations can be performed
+directly when requested. Require operator confirmation for service changes, install or upgrade, restore, production enablement,
+external account changes, Git deletion, and Gate decisions.
+
+For a revision conflict, reread the affected record and ask for a fresh
+decision if the operator's selection changed. For a lost mutating RPC reply,
+use the original idempotency key with the same namespace and request
+parameters, or check the resulting object first if the CLI generated the key.
+Never repeat an uncertain execution until the daemon's evidence and
+reconciliation workflow permit it. Use supported IPC instead of editing
+SQLite or leases.
+
 For an orchestration request whose `request.list` choices include `allow_once`,
 `wmcterm request allow-once REQUEST_UUID REVISION` applies the exact Worktree
 read approval for the active turn. Use the current request revision from the

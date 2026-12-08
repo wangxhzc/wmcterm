@@ -32,6 +32,11 @@ mod workflow_files;
 mod store;
 
 #[cfg(target_os = "linux")]
+mod maintenance;
+#[cfg(target_os = "linux")]
+pub use maintenance::{acknowledge_restore, command as maintenance_command, doctor};
+
+#[cfg(target_os = "linux")]
 mod service;
 
 #[cfg(target_os = "linux")]
@@ -105,6 +110,11 @@ pub fn check_production() -> anyhow::Result<()> {
     let host = containment::current_capabilities();
     let home = wmcterm_orchestration::data_dir()?.join("codex-home");
     let mut blockers = Vec::new();
+    if maintenance::restore_requires_readmission(
+        home.parent().expect("codex home has a data parent"),
+    )? {
+        blockers.push("restore_requires_readmission");
+    }
     if uid == 0 {
         blockers.push("ordinary_user_required");
     }

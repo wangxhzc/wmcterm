@@ -110,7 +110,9 @@ fn paged(
 
 impl Service {
     pub fn production_block_reason(&self) -> Result<Option<&'static str>> {
-        if !self.production_dispatch {
+        if crate::maintenance::restore_requires_readmission(&self.root)? {
+            Ok(Some("restore_requires_readmission"))
+        } else if !self.production_dispatch {
             Ok(Some("production_dispatch_disabled"))
         } else if self.production_dispatch_fault {
             Ok(Some("production_storage_unavailable"))
@@ -152,9 +154,37 @@ impl Service {
 
             "service.hello" => Ok(
                 json!({"protocol":{"major":1,"minor":0}, "instance_id":self.epoch,
-                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests","diff_snapshots","workflow_catalog","workflow_schedules","workflow_artifacts","workflow_node_control","workflow_resource_budget","project_test_recipes","workflow_file_artifacts","workflow_retry_preview"],
+                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests","diff_snapshots","workflow_catalog","workflow_schedules","workflow_artifacts","workflow_node_control","workflow_resource_budget","project_test_recipes","workflow_file_artifacts","workflow_retry_preview","service_diagnostics"],
                 "limits":{"frame_bytes":wmcterm_orchestration::MAX_FRAME}}),
             ),
+            "service.diagnostics" => {
+                let page_size: i64 = self
+                    .db
+                    .pragma_query_value(None, "page_size", |r| r.get(0))?;
+                let pages: i64 = self
+                    .db
+                    .pragma_query_value(None, "page_count", |r| r.get(0))?;
+                let counts = self.db.query_row(
+                    "SELECT (SELECT COUNT(*) FROM runs WHERE state IN ('claimed','starting','running','waiting_input','stopping')),
+                     (SELECT COUNT(*) FROM runs WHERE state='uncertain'),(SELECT COUNT(*) FROM worktree_claims),
+                     (SELECT COUNT(*) FROM operation_intents WHERE state='uncertain'),
+                     (SELECT COUNT(*) FROM worktrees WHERE state='needs_attention'),
+                     COALESCE((SELECT SUM(length(payload)) FROM workflow_file_artifacts),0),
+                     (SELECT COUNT(*) FROM events WHERE kind IN ('run.output','run.tool')),
+                     (SELECT paused FROM scheduler_control WHERE singleton=1)",
+                     [],|r|Ok(json!({"active_runs":r.get::<_,i64>(0)?,"uncertain_runs":r.get::<_,i64>(1)?,
+                        "worktree_claims":r.get::<_,i64>(2)?,"uncertain_operations":r.get::<_,i64>(3)?,
+                        "worktrees_needing_attention":r.get::<_,i64>(4)?,"file_artifact_bytes":r.get::<_,i64>(5)?,
+                        "transcript_events":r.get::<_,i64>(6)?,"scheduler_paused":r.get::<_,bool>(7)?})),
+                )?;
+                Ok(
+                    json!({"version":env!("CARGO_PKG_VERSION"),"schema":store::SCHEMA_VERSION,
+                    "database_page_bytes":page_size.saturating_mul(pages),"counts":counts,
+                    "production_block_reason":self.production_block_reason()?,
+                    "provider_account_wait":if self.production_dispatch { crate::recovery::production_account_wait(&self.db)? } else { None },
+                    "host_resources":crate::containment::current_capabilities()}),
+                )
+            }
             "service.status" => {
                 let reason = self.production_block_reason()?;
                 let account_wait = if self.production_dispatch {

@@ -640,6 +640,23 @@ id = "review"''').replace('needs = ["test", "review"]', 'needs = ["test", "verif
                             gate = wait_for(lambda: entry if (entry:=node(execution,"approve"))["state"]=="waiting_input" else None, seconds=20)
                             current=run("gate","get",gate["id"])
                             run("gate","resolve",gate["id"],execution,gate["revision"],"approve",current["review"]["revision"])
+                            if options.backup_roundtrip:
+                                run("service","drain")
+                                assert process.wait(timeout=10)==0
+                                bundle=root / "workflow-backup"
+                                subprocess.run([options.daemon,"backup",bundle],env=env,check=True)
+                                database=root / "data" / "state.db"
+                                database.rename(root / "retained-original.db")
+                                subprocess.run([options.daemon,"restore",bundle,"--confirm"],env=env,check=True)
+                                assert (database.parent / "restore-hold").is_file()
+                                subprocess.run([options.daemon,"acknowledge-restore","--confirm"],env=env,check=True)
+                                process=start()
+                                assert run("scheduler","status")["paused"]
+                                assert state(execution)["state"]=="succeeded"
+                                assert run("artifact","get",execution,test_node["id"],"binary")==item
+                                assert run("review","get",current["review"]["id"])["state"]=="approved"
+                                run("scheduler","resume",run("scheduler","status")["revision"])
+                                print("PASS: release backup and restore preserve binary Artifact, Test Recipe report and approved candidate history")
                     print("PASS: isolated project recipes, required and optional results, timeout, binary file transfer and candidate-bound approval")
 
                     recipe_path.write_text(json.dumps({
@@ -1018,7 +1035,10 @@ if __name__ == "__main__":
     parser.add_argument("--unit")
     parser.add_argument("--codex", type=lambda path: str(Path(path).resolve()))
     parser.add_argument("--cli", type=lambda path: str(Path(path).resolve()), required=True)
+    parser.add_argument("--backup-roundtrip", action="store_true")
     options = parser.parse_args()
+    if options.backup_roundtrip and not options.codex:
+        parser.error("--backup-roundtrip requires the release daemon and local Codex")
     if bool(options.codex) != bool(options.unit) or options.codex and options.fixture:
         parser.error("real Codex requires its own delegated --unit and the Release daemon")
     with tempfile.TemporaryDirectory(prefix="wmcterm-runtime-workflow-", dir="/tmp") as directory:

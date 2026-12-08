@@ -205,3 +205,9 @@ Codex Agent Revision 的 `model` 可为 `default` 或精确的 Provider 模型 I
 | `task.retry` | 可选 `selected_nodes` 和 `expected_retry_plan` | 确认时重新计算，预览失效返回 `revision_conflict`，新批次持久记录重跑范围及原始工件来源 |
 
 历史 `test_report` 保持 Git 检查字段。项目检查增加 `project_test.steps`，包含 argv、资源、退出状态、超时、清场及有界输出摘要。
+
+### Linux 发布运维查询
+
+`wmcterm service capabilities` 返回 IPC 版本、能力和限额。 `wmcterm service diagnostics` 对应只读 `service.diagnostics`，返回 schema、数据库页占用、工件载荷字节、Transcript 数量、未决作用域与写租约计数以及生产准入原因。报告省略认证、输入和业务文件。单 Run 的 CPU、Memory、PIDs 和 Token 使用量继续通过 Run 查询读取。
+
+`wmcterm service drain` 使用现有 `service.stop` 并等待同一 IPC 端点撤下。超时返回非零。 `wmctermd doctor` 可在 daemon 离线时执行。备份和恢复通过离线本机命令操作，同一服务锁保护运行目录。

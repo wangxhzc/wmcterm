@@ -4,6 +4,8 @@ Description=wmcterm local orchestration daemon
 [Service]
 Type=exec
 ExecStart=%h/.local/bin/wmctermd run
+ExecStop=-%h/.local/bin/wmcterm service drain
+TimeoutStopSec=90s
 Slice=-.slice
 Delegate=cpu memory pids
 PrivateUsers=yes

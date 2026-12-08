@@ -755,9 +755,100 @@ files. `packaging/linux/wmctermd.service` is a user-unit template for an existin
 installation at `$HOME/.local/bin/wmctermd`. Its logs use the systemd journal and
 follow the host's existing retention and rotation settings.
 
-Install both release binaries in `$HOME/.local/bin` and copy the unit template
-to `$HOME/.config/systemd/user/wmctermd.service`. Run `systemctl --user daemon-reload`
-and `systemctl --user enable --now wmctermd.service` to start the directory service.
+### Linux release installation and administration
+
+Use the Linux x86_64 release archive on Ubuntu 22.04. Download it with its
+matching checksum and verify it from the same directory. The archive's
+`manage.sh` installs the desktop entry, both binaries, and the bundled skill
+source for the current user.
+
+```bash
+sha256sum --check wmcterm-BUILD-linux-x86_64.tar.gz.sha256
+tar -xzf wmcterm-BUILD-linux-x86_64.tar.gz
+cd wmcterm-BUILD
+./manage.sh install
+export PATH="$HOME/.local/bin:$PATH"
+wmcterm --version
+wmctermd --version
+```
+
+Use `wmctermd --version` to check the daemon binary and `wmctermd doctor` for
+Git, bubblewrap, the systemd user manager, controller capability, and the
+running daemon summary. Start it in a shell with `wmctermd run` or install
+the user service explicitly.
+
+```bash
+./manage.sh install-service
+systemctl --user start wmctermd.service
+wmcterm service status
+wmcterm service capabilities
+wmcterm service diagnostics > daemon-diagnostics.json
+systemctl --user stop wmctermd.service
+```
+
+Use `wmcterm service drain` when stopping a foreground daemon. Normal closure
+includes child shutdown and releases the IPC endpoint. On a timeout, inspect
+the journal and Run diagnostics before making changes to the data directory.
+Systemd enforces the service's process-group boundary and captures structured
+logs. Rotation, retention, and total journal storage follow the system's
+journald settings. The daemon retains the existing Transcript and artifact
+pruning policies, including retention for active and uncertain Runs and
+referenced evidence.
+
+`WMCTERMD_DATA_DIR` selects an absolute private directory. For nondefault
+service settings install a user unit drop-in and provide the same data
+directory to CLI clients. A user-scoped daemon can run without a GPU or open
+GUI. To inspect the actual GUI adapter and backend, run
+`WMCTERM_FRAME_METRICS=1 wmcterm gui` in the target desktop session and inspect
+the `wmcterm_adapter` line on stderr. The base service starts with dispatch
+off, and the package installer leaves service startup to the operator.
+
+### Backup, upgrade and recovery
+
+Stop the service before maintenance. Use a new destination in a private parent
+directory. Backups may contain Task inputs, Transcript and review evidence.
+Protect them as user data.
+
+```bash
+wmctermd backup ~/backups/wmcterm-before-upgrade
+# From the replacement archive directory, create an upgrade backup and switch binaries.
+./manage.sh upgrade ~/backups/wmcterm-upgrade
+systemctl --user start wmctermd.service
+```
+
+The backup includes persistent SQLite data, hashes, and registered Git identity
+and ref records. Keep a separate backup of repository objects and refs,
+Worktree file contents, service overrides, and any external platform
+configuration. Dedicated Codex credentials stay in the existing private
+account directory. For an optional copy of the standard user GUI
+`config.toml`, pass `--include-gui-config` at backup time. This copies the
+GUI file as provided, so only opt in once its contents are suitable for
+storage in the backup.
+
+To recover, preserve the existing database and its SQLite companions together
+while the daemon is stopped. Verify that any live processes or side effects
+after the backup have been reconciled. Restore to the same data root with an
+empty database slot and the original Git paths. A conflicting database file,
+changed Git identity, incompatible schema, or unresolved execution in the
+backup requires operator investigation.
+
+```bash
+wmctermd restore ~/backups/wmcterm-before-upgrade --confirm
+# Optional, restores into an empty standard GUI configuration slot.
+wmctermd restore-gui-config ~/backups/with-gui-config --confirm
+```
+
+Restore pauses Scheduler and retains the recorded history. Start the base
+unit first and check status. Stop it and run `wmctermd acknowledge-restore --confirm`
+after verifying post-backup effects. This clears the production launch hold and
+leaves Scheduler paused. The usual host, account and explicit production opt-in
+checks apply before dispatch resumes. For binary rollback, run the previous archive's
+`manage.sh upgrade` with a fresh backup destination. Use that binary only
+with a supported database version and restore its matching backup if a newer
+schema was installed. To remove launchers and the managed base unit, stop
+the daemon and run `./manage.sh uninstall`. User data, account, overrides,
+and installed rollback copies remain available.
+
 Prepare the dedicated account with `wmctermd codex-account login /absolute/path/to/codex`;
 the CLI opens the official browser flow. `codex-account status`, `logout`, and
 `capabilities` take the same executable argument. Stop the daemon before login

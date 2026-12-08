@@ -504,3 +504,7 @@ The native task view has its own Task and Run layout and navigates persisted
 transcript pages. Tool permission decisions use the daemon's revisioned ledger.
 The isolated runtime can accept a one-turn read request for the already-bound
 worktree after checking the trusted launcher profile and request scope.
+
+### Linux 发布运维
+
+Linux 发布候选共享同一组 Release 二进制，输出用户级 tar 包和 Debian 布局。用户安装以版本目录与原子发布指针管理应用文件。独立 daemon 服务沿用 systemd 用户级进程范围，备份和恢复使用既有服务锁、SQLite Backup API 与 Git 身份验证。GUI 保持原生渲染并允许 daemon 离线。发布流程及验收路径见 [README](../README.md#linux-release-installation-and-administration)。
