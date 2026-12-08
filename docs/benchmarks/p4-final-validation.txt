@@ -1,0 +1,109 @@
+Release workflow and native GUI
+Running as unit: wmcterm-verify-p4-release-1796697440.service
+PASS: TOML validation, published revisions, diagnostics, immutable Agent pins, revocation and service restart
+PASS: Release native Workflow selection, enqueue, dependency view and gate decision
+PASS: trusted Integration produced a fixed-OID candidate without changing source refs
+PASS: branch writers receive separate provisioned Worktrees on the formal scheduler
+PASS: restart preserves paused branch reservations; cancelling settles them without dispatching Git
+PASS: Release daemon, four real Codex Runs including two simultaneous writers, scoped tools, durable gate across restart and local SSE
+PASS: conflicting Git changes block the gate and preserve both source commits and Integration checkout
+PASS: operator conflict lease survives SIGKILL, rejects stale revision and symlink, and publishes fresh resolved candidate
+PASS: explicit selective retry reuses the attested plan and reruns candidate validation
+PASS: serial_review validates the plan, executes a Git check and runs real Codex review on the same candidate
+PASS: explicit selective retry reuses the attested plan and reruns candidate validation
+PASS: parallel_review validates the plan, executes a Git check and runs real Codex review on the same candidate
+PASS: isolated project recipes, required and optional results, timeout, binary file transfer and candidate-bound approval
+PASS: SIGKILL after mounted output write leaves no published file artifact and blocks retry
+{"errno":null,"operation":"workflow_check_settle","run_id":null,"sqlite_code":1811}
+PASS: file settlement SQL abort rolls back the report, node completion, artifact and downstream dispatch
+PASS: daemon SIGKILL during a real Workflow Turn preserves uncertainty and lease, blocks downstream and retry
+PASS: real parallel partial SIGKILL preserves successful commit artifact, uncertain sibling lease and pending Integration
+PASS: daemon SIGKILL with two active Codex scopes retains both write leases
+Finished with result: success
+Main processes terminated with: code=exited/status=0
+Service runtime: 1min 38.737s
+CPU time consumed: 51.504s
+
+Fake Provider fault matrix
+PASS: TOML validation, published revisions, diagnostics, immutable Agent pins, revocation and service restart
+PASS: trusted Integration produced a fixed-OID candidate without changing source refs
+PASS: branch writers receive separate provisioned Worktrees on the formal scheduler
+PASS: restart preserves paused branch reservations; cancelling settles them without dispatching Git
+PASS: schedule default pause, project/global gates, UTC catch-up, restart, overlap and rollback
+PASS: SIGKILL after actual Git ref publication retains the old lock and quarantines Integration without re-running completed writers
+{"errno":null,"operation":"workflow_integration_git","run_id":null,"sqlite_code":null}
+PASS: external Worktree edits after commit capture block Integration
+PASS: tampered test data cannot be read or used to approve a candidate
+PASS: gate write abort rolls back Review and Gate together across daemon restart
+PASS: failed selective retry creation leaves no new binding or orphan operation across restart
+PASS: explicit selective retry reuses the attested plan and reruns candidate validation
+PASS: serial_review validates the plan, executes a Git check and runs Fake Provider review on the same candidate
+PASS: parallel_review validates the plan, executes a Git check and runs Fake Provider review on the same candidate
+{"errno":null,"operation":"persist_runner_completion","run_id":"223ec229-91b1-4416-9b4c-adc581a0ad1e","sqlite_code":1811}
+PASS: Reviewer settlement abort keeps Review and Gate unapproved, retains the lease and preserves successful ancestors across SIGKILL
+{"errno":null,"operation":"scheduler_claim","run_id":null,"sqlite_code":1811}
+{"errno":null,"operation":"scheduler_claim","run_id":null,"sqlite_code":1811}
+PASS: schedule commit failure rolls back occurrence; restart triggers once and preserves the candidate gate
+PASS: Fake Runner DAG, root inputs, pause, revision binding, gate restart, structured output, skip, cancellation and explicit retry
+
+P2 runtime regression
+Running as unit: wmcterm-verify-p4-p2-regression-1796696906.service
+PASS: partial requests from slow clients do not block a separate IPC connection
+PASS: real Codex tool, file and model/tool network separation, process exit and lease release
+PASS: real Codex approval through daemon persisted request, CLI decline, provider resolution
+GUI window ready in 0.10s
+Error: invalid_state: permission expansion is unavailable (-32015): {"name":"invalid_state","retryable":false}
+PASS: real Codex received a bounded approval; subsequent tool still isolated and outside grant denied
+PASS: positive approval expiring before wire send becomes a denial
+Error: revision_conflict (-32013): {"name":"revision_conflict","retryable":false}
+PASS: real Codex structured input, persisted CLI answer and stale reply rejection
+GUI window ready in 0.11s
+GUI window ready in 0.11s
+PASS: real Codex approval survives GUI exit and is resolved in the reopened native GUI
+PASS: real Codex approval deadline sends a persisted decline and resolves
+PASS: approval confirmation storage failure retains uncertain request and lease even with a clean Worktree
+PASS: failure before durable approval send does not dispatch the response
+GUI window ready in 0.11s
+PASS: real Codex continued in one Session and finished through native GUI
+PASS: actual Codex cumulative usage accounts two Turns without double counting
+GUI window ready in 0.10s
+PASS: daemon interrupted a specific active Codex Turn
+GUI window ready in 0.11s
+PASS: active real Codex task cancellation persists and settles
+PASS: real stalled Codex honors the Run deadline and clears the cgroup
+PASS: Codex Turn completed and budget overshoot persisted independently; no second Turn
+PASS: abrupt App Server loss quarantines the real Run and preserves its lease
+PASS: real runner spawn evidence failure clears the process scope before any Turn and retains the lease
+PASS: failure before durable Turn creation does not reach the model and keeps the lease
+Error: ambiguous_external_effect (-32019): {"name":"ambiguous_external_effect","retryable":false}
+PASS: dirty evidence blocks reconciliation; verified clean baseline and explicit decision allow a new Execution
+PASS: real tool effect persists after injected SQLite completion failure; lease remains held
+Error: Connection refused (os error 111)
+Error: Connection refused (os error 111)
+Error: Connection refused (os error 111)
+Error: Connection refused (os error 111)
+PASS: separate release-daemon unit proved scope cleanup, preserved history and explicitly released the lease
+PASS: SIGKILL of daemon with real Codex in active Turn, scope cleanup, uncertain lease retained
+GUI window ready in 0.11s
+GUI window ready in 0.13s
+PASS: native GUI created a draft; daemon retained it across GUI restart
+Finished with result: success
+Main processes terminated with: code=exited/status=0
+Service runtime: 1min 28.484s
+CPU time consumed: 55.576s
+
+Physical GPU input timing
+Running as unit: wmcterm-verify-p4-receipt-1796696784.service
+PASS: partial requests from slow clients do not block a separate IPC connection
+PASS: real Codex tool, file and model/tool network separation, process exit and lease release
+{"scenario": "workflow_terminal_1", "seconds": 5.02, "frames": 208, "p50_ms": 2.199, "p95_ms": 3.149, "p99_ms": 3.352, "paint_p95_ms": 1.766, "cpu_one_core_pct": 14.7, "gpu_engine_pct": 2.58, "peak_rss_mib": 109.1, "windows": 1, "driver_actions": 120, "max_ms": 3.958, "cpu_render_p95_ms": 1.766}
+{"scenario": "workflow_terminal_2", "seconds": 5.035, "frames": 208, "p50_ms": 2.346, "p95_ms": 3.226, "p99_ms": 3.632, "paint_p95_ms": 1.795, "cpu_one_core_pct": 19.3, "gpu_engine_pct": 2.48, "peak_rss_mib": 110.2, "windows": 1, "driver_actions": 118, "max_ms": 3.874, "cpu_render_p95_ms": 1.795}
+{"scenario": "workflow_mixed_1", "seconds": 5.007, "frames": 207, "p50_ms": 2.302, "p95_ms": 3.339, "p99_ms": 3.527, "paint_p95_ms": 1.808, "cpu_one_core_pct": 25.0, "gpu_engine_pct": 3.92, "peak_rss_mib": 655.1, "windows": 6, "driver_actions": 68, "companion_windows": {"p4-diff": {"frames": 67, "p50_ms": 1.196, "p95_ms": 2.02, "p99_ms": 2.65, "max_ms": 2.65}, "p4-review": {"frames": 1, "p50_ms": 2.24, "p95_ms": 2.24, "p99_ms": 2.24, "max_ms": 2.24}, "p4-dag": {"frames": 4, "p50_ms": 0.662, "p95_ms": 1.332, "p99_ms": 1.332, "max_ms": 1.332}, "p4-run-left": {"frames": 2, "p50_ms": 2.053, "p95_ms": 2.525, "p99_ms": 2.525, "max_ms": 2.525}, "p4-run-right": {"frames": 2, "p50_ms": 2.532, "p95_ms": 2.64, "p99_ms": 2.64, "max_ms": 2.64}}, "max_ms": 3.631, "cpu_render_p95_ms": 1.808}
+{"scenario": "workflow_mixed_2", "seconds": 5.056, "frames": 209, "p50_ms": 2.257, "p95_ms": 3.289, "p99_ms": 3.505, "paint_p95_ms": 1.817, "cpu_one_core_pct": 22.9, "gpu_engine_pct": 4.2, "peak_rss_mib": 657.0, "windows": 6, "driver_actions": 70, "companion_windows": {"p4-diff": {"frames": 70, "p50_ms": 1.181, "p95_ms": 1.688, "p99_ms": 1.812, "max_ms": 1.812}, "p4-review": {"frames": 0}, "p4-dag": {"frames": 5, "p50_ms": 0.866, "p95_ms": 1.076, "p99_ms": 1.076, "max_ms": 1.076}, "p4-run-left": {"frames": 3, "p50_ms": 2.783, "p95_ms": 2.948, "p99_ms": 2.948, "max_ms": 2.948}, "p4-run-right": {"frames": 2, "p50_ms": 0.957, "p95_ms": 3.598, "p99_ms": 3.598, "max_ms": 3.598}}, "max_ms": 4.896, "cpu_render_p95_ms": 1.817}
+Physical GPU evidence written: /tmp/wmcterm-p4-receipt.GZRmK3.json
+Physical GPU acceptance: {"standard": "p3_warmed_continuous_terminal_v2", "status": "passed", "terminal_p95_ms": 3.149, "combined_p95_ms": 3.339, "overhead_pct": 6.034, "overhead_limit_pct": 20, "round_budget_p95_ms": 3.7788, "relative_pass": true, "p2_baseline": {"commit": "7148912", "p95_ms": 7.421, "terminal_guard_pass": true}, "rounds": [{"standard": "p3_warmed_continuous_terminal_v2", "status": "passed", "terminal_p95_ms": 3.149, "combined_p95_ms": 3.339, "overhead_pct": 6.034, "overhead_limit_pct": 20, "round_budget_p95_ms": 3.7788, "relative_pass": true, "p2_baseline": {"commit": "7148912", "p95_ms": 7.421, "terminal_guard_pass": true}}, {"standard": "p3_warmed_continuous_terminal_v2", "status": "passed", "terminal_p95_ms": 3.226, "combined_p95_ms": 3.289, "overhead_pct": 1.953, "overhead_limit_pct": 20, "round_budget_p95_ms": 3.8712, "relative_pass": true, "p2_baseline": {"commit": "7148912", "p95_ms": 7.421, "terminal_guard_pass": true}}]}
+PASS: Release daemon, real Codex inline review, readonly mounted frozen commit and validated finding
+Finished with result: success
+Main processes terminated with: code=exited/status=0
+Service runtime: 1min 24.227s
+CPU time consumed: 49.129s

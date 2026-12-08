@@ -297,6 +297,39 @@ Linux 首批实现基于 `a23d6fd`，目录与编译器提交 `b660c8e`，串行
 
 本地源码提交 `5de9e2a`，新增迁移 `0009`。生产派发默认关闭。同账户多 App Server 按批准范围保留为后续增强。本阶段无在线模型测试。未满足矩阵中全部原始验收项，P4 未结项。
 
+### P4 收口复验
+
+**Linux 单用户 P4 验收通过。** 实施基线 `1ff5424`，功能实现提交 `d879a52`。迁移 `0010` 增加项目测试配方和有界文件工件。迁移 `0001` 至 `0009` 原样保留。生产派发默认关闭，专用 ChatGPT 账户执行容量维持一个 App Server。宿主验证只使用 Fake Provider 或真实 Codex 0.174.0 与本机 SSE。最终 Release 单元 `wmcterm-verify-p4-release-1796697440.service`、Fake 故障矩阵均退出 0。
+
+| 任务 | 本轮证据 | 验收边界 |
+| --- | --- | --- |
+| P4-01 | 项目、配方版本与 Workflow revision 校验，入队冻结配方及已有 Agent revision | 保留既有 DSL、版本与迁移证据 |
+| P4-02 | 节点选择、下游闭包、并行兄弟提交复用、工件哈希与跨批次拒绝 | 文件工件通过可信配方生产和消费，出自 Check 操作意图。Agent Run 继续使用既有工件类型 |
+| P4-03 | Release daemon 在冻结候选运行项目测试，覆盖必需成功与失败、可选失败与超时、隔离和候选一致性。Release GUI 打开重跑预览 | 同一个候选快照上的全部必需测试证据参与人工门判定 |
+| P4-04 | 保留双 Run、固定 OID 汇合、真实 ref 发布后 SIGKILL、外部编辑拒绝、冲突续作与独立候选证据 | 复用提交在汇合前重新检查 Worktree 和源 ref |
+| P4-05 | 保留 UTC、周期五角色、跨重启和原子回滚证据 | 继续使用已发布计划语义 |
+| P4-06 | 现有 100 条开放意图、双 Runner SIGKILL、文件写出后 SIGKILL，以及本轮 BLOB 结算事务回滚与物理 GPU 配对 | 故障覆盖见下表，以实际退出和持久化证据为准 |
+
+| 故障边界 | 证据和结果 |
+| --- | --- |
+| 节点认领、启动、上游结算和下游认领 | 既有事务容量测试加真实单 Run、部分成功双 Run、双活动 Runner 的 SIGKILL。隔离旧写者，保留未核实租约及成功提交 |
+| 文件写出与数据库发布 | 正式 Test Recipe 在文件写出之后杀死 daemon，重启时无已发布工件，检查操作标记 `uncertain`，拒绝重跑。故障触发器使 SQLite 结算中止时，测试报告、节点终态及工件一起回滚 |
+| Git 提交、候选 ref 和冲突人工作业 | 已验证真实 ref 发布后 SIGKILL，以及人工冲突租约重启、版本检查、符号链接拒绝及私有目录重放。P4-04 原始证据继续有效 |
+| Tester、Reviewer 与人工门 | 验证测试产物损坏阻止批准、旧 revision 拒绝、审批前重启、真实 Reviewer 及候选绑定。在 Findings 写入处注入 SQLite 失败，随后 SIGKILL，重启保留 Reviewer Run 租约和已成功祖先，人工门保持待依赖 |
+| 选择性重跑创建 | 结算事件写入失败后杀死 daemon，父批次和原修订保留，重启后预览一致，显式重跑只创建一个有效的新批次 |
+| 周期触发 | 触发事件写入失败回滚 occurrence，杀死 daemon 后调度恢复并触发一次。随后重启保留 occurrence 和候选 Gate |
+| 聚合资源与生产账户槽 | 延用本机并行控制器、单生产账户容量和未知作用域保留证据。本轮没有新增在线生产任务 |
+
+物理 GPU 单元 `wmcterm-verify-p4-receipt-1796696784.service` 退出 0。Intel UHD 730 Vulkan、Mutter/Xwayland 后台会话、900×620 Release 窗口。两轮暖机配对 p95 分别为 3.149→3.339 ms 和 3.226→3.289 ms，增幅 6.034% 和 1.953%，均低于 20%。固定 P2 对照仍为 7.421 ms。混合窗口为 207 和 209 帧，p99 为 3.527 和 3.505 ms，峰值 RSS 为 655.1 和 657.0 MiB。终端、Diff、Review 冷窗口最大值分别为 28.912、21.081、22.961 ms。每个混合窗口输出 900 行 PTY，双路 Transcript 各 1,500 条持久化，记录 18 次节点控制变更和一次动态 Reviewer 决定。
+
+六次混合输入回执为 15.3、12.8、9.3、6.5、10.0、6.3 ms。CLI 进程启动至 RPC 返回为 6.18–15.00 ms，返回至首次观察到回执文件为 0.08–0.34 ms，六次均在首次检查时收到。历史约 83–90 ms 峰值在本轮未复现。脚本的 80 ms 轮询间隔可造成同量级测量阶跃。面向实际键盘和呈现的输入延迟细分保留为非阻塞优化。[物理 GPU 原始数据](benchmarks/p4-physical-gpu-input-receipts.json) · [原生选择性重跑](screenshots/p4/retry-preview.png) · [原生文件工件](screenshots/p4/file-artifact.png)
+
+`cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、宿主 `cargo test --offline --workspace`（506 通过、0 失败、4 项默认忽略）和两个 Release 构建通过。宿主 `wmcterm-verify-p4-p2-regression-1796696906.service` 退出 0，覆盖实际审批、过期、结构化输入、GUI 重连、继续、中断、取消、运行时限和跨单元恢复。P1/P2 目录、P3 Diff 与 Review、Fake 工作流、UI、Runtime Control 和 Window State 回归通过。默认忽略的两个 Codex 用例采用真实 App Server 与本机 SSE 专项取证，另两个 containment 用例沿用既有宿主委托验证及本轮真实 Runner 隔离证据。
+
+文件工件专项验证篡改及越界读取被拒、单文件上限、总有效载荷上限和过期回收。引用中的载荷保留。未核实操作继续隔离。工作流当前通过可信配方发布文件，确定性 Tester 的出处是 Check 操作意图和候选 Snapshot，运行一个配方不需要创建模型 Run。生产派发默认关闭，后续事项为多 App Server 能力及输入延迟分段观测。
+
+复验使用 `cargo build --offline --release --bin wmcterm` 和 `cargo build --offline --release -p wmcterm-daemon --bin wmctermd`。真实 Workflow 在用户级临时 unit 中使用 `Delegate=cpu memory pids`、`PrivateUsers=yes`、`PrivateNetwork=yes`，Xvfb 在被委托 unit 外提供专用 DISPLAY。运行 `scripts/orchestration-workflow-smoke.py --unit UNIT --daemon target/release/wmctermd --cli target/release/wmcterm --codex /usr/local/node/bin/codex --screenshots DIR`。Fake 故障矩阵用同一脚本替换为 `--fixture target/debug/examples/wmctermd-runtime-fixture`。 [宿主验收输出](benchmarks/p4-final-validation.txt)
+
 ## P5 运维、发布与平台扩展
 
 | ID | 任务和交付件 | 依赖 | 验收标准 |

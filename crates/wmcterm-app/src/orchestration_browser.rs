@@ -980,14 +980,29 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     .take(256)
                     .filter_map(|byte| byte.as_u64().map(|value| value as u8))
                     .collect();
-                let sample = String::from_utf8_lossy(&prefix);
-                for line in sample.lines().take(12) {
-                    let safe: String = line
-                        .chars()
-                        .filter(|ch| !ch.is_control())
-                        .take(120)
-                        .collect();
-                    rows.push(item(safe, Action::None));
+                if text(&artifact, "media_type").starts_with("text/")
+                    && let Ok(sample) = std::str::from_utf8(&prefix)
+                {
+                    for line in sample.lines().take(12) {
+                        let safe: String = line
+                            .chars()
+                            .filter(|ch| !ch.is_control())
+                            .take(120)
+                            .collect();
+                        rows.push(item(safe, Action::None));
+                    }
+                } else {
+                    for (line, bytes) in prefix.chunks(16).enumerate() {
+                        let bytes = bytes
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        rows.push(item(
+                            format!("{:08x}  {bytes}", *offset + (16 * line) as u64),
+                            Action::None,
+                        ));
+                    }
                 }
             }
             if let Some(next) = artifact["next_offset"].as_u64() {
@@ -1002,7 +1017,10 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     },
                 ));
             }
-            let display = serde_json::to_string_pretty(&artifact["value"]).unwrap_or_default();
+            let display = artifact
+                .get("value")
+                .and_then(|value| serde_json::to_string_pretty(value).ok())
+                .unwrap_or_default();
             for line in display.lines().take(48) {
                 let safe: String = line
                     .chars()

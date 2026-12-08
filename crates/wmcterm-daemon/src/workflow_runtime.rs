@@ -1184,7 +1184,11 @@ pub(super) fn dispatch(service: &mut Service, ns: &str, method: &str, p: &Value)
                 );
                 let mut checks = tx.prepare(
                     "SELECT n.id,n.state,n.config_json FROM node_edges edge JOIN nodes n ON n.id=edge.parent_id
-                     WHERE edge.child_id=?1 AND n.kind='check' ORDER BY n.id",
+                     JOIN nodes gate ON gate.id=edge.child_id
+                     WHERE edge.child_id=?1 AND n.kind='check'
+                     AND NOT (n.state='skipped' AND EXISTS (
+                        SELECT 1 FROM json_each(gate.config_json,'$.allow_skipped') WHERE value=n.id
+                     )) ORDER BY n.id",
                 )?;
                 let checks = checks
                     .query_map([&id], |row| {

@@ -69,8 +69,10 @@ def workflow_in_gui(options, env, root, task_title, enqueue_payload=None, review
                 path += [("Workflow dependencies","Workflow dependencies"),("approve","Workflow node")]
             else:
                 path += [("Select Workflow revision","Workflow revisions"),("serial_fixture",None)]
-            for entry, title in path:
+            for entry, title, *position in path:
                 key("type", "--clearmodifiers", entry)
+                for _ in range(position[0] if position else 0):
+                    key("key", "Down")
                 key("key", "Return")
                 if title is not None:
                     try:
@@ -155,6 +157,18 @@ os.execv(git[0], git)
                 raise AssertionError(completed.stderr.strip()) from error
             raise
         return json.loads(completed.stdout)
+
+    def inject_event_failure(kind, object_id):
+        assert kind in ("workflow.gate_decided", "task.enqueued", "schedule.triggered")
+        assert all(ch in "0123456789abcdef-" for ch in object_id)
+        with sqlite3.connect(root / "data" / "state.db") as db:
+            db.execute(f"""CREATE TRIGGER injected_event_failure BEFORE INSERT ON events
+                WHEN NEW.kind = '{kind}' AND NEW.object_id = '{object_id}'
+                BEGIN SELECT RAISE(ABORT, 'injected operation commit failure'); END""")
+
+    def clear_event_failure():
+        with sqlite3.connect(root / "data" / "state.db") as db:
+            db.execute("DROP TRIGGER injected_event_failure")
 
     def available():
         try:
@@ -469,6 +483,17 @@ gate = "operator_approval"
                         print("PASS: tampered test data cannot be read or used to approve a candidate")
                     # Old or missing Review revisions cannot approve the Workflow gate.
                     run("gate","resolve",approval["id"],reviewed_execution,approval["revision"],"approve",0,error="revision_conflict")
+                    if options.fixture and template=="serial_review":
+                        inject_event_failure("workflow.gate_decided",approval["id"])
+                        run("gate","resolve",approval["id"],reviewed_execution,approval["revision"],
+                            "approve",ready_gate["review"]["revision"],error="storage_unavailable")
+                        process.kill()
+                        assert process.wait(timeout=10)==-9
+                        clear_event_failure()
+                        process=start()
+                        assert run("gate","get",approval["id"])==ready_gate
+                        assert run("review","get",review["id"])["state"]=="reviewed"
+                        print("PASS: gate write abort rolls back Review and Gate together across daemon restart")
                     transition="changes_requested" if template=="serial_review" or model is not None else "approve"
                     if options.screenshots and model is None and template=="parallel_review":
                         workflow_in_gui(options,env,root,template)
@@ -487,6 +512,18 @@ gate = "operator_approval"
                                 ("Select nodes to rerun", None),("left", None),
                                 (payload.read_text(), "Selective retry preview"),
                             ])
+                        if options.fixture and selected=="implement":
+                            inject_event_failure("task.enqueued",task["id"])
+                            run("workflow","retry-select",task["id"],reviewed_execution,current_revision,
+                                revision["id"],payload,selected,error="storage_unavailable")
+                            process.kill()
+                            assert process.wait(timeout=10)==-9
+                            clear_event_failure()
+                            process=start()
+                            assert run("task","get",task["id"])["execution_id"]==reviewed_execution
+                            assert run("workflow","retry-preview",task["id"],reviewed_execution,current_revision,
+                                revision["id"],payload,selected)==preview
+                            print("PASS: failed selective retry creation leaves no new binding or orphan operation across restart")
                         retried=run("workflow","retry-select",task["id"],reviewed_execution,run("task","get",task["id"])["revision"],
                             revision["id"],payload,selected)["execution_id"]
                         assert retried!=reviewed_execution
@@ -588,7 +625,7 @@ id = "review"''').replace('needs = ["test", "review"]', 'needs = ["test", "verif
                                        for entry in run("artifact","list",execution)["items"])
                             if options.screenshots:
                                 workflow_in_gui(options, env, root, "recipe_transfer", review_path=[
-                                    ("Workflow dependencies", "Workflow dependencies"), ("test · succeeded", "Workflow node"),
+                                    ("Workflow dependencies", "Workflow dependencies"), ("test", "Workflow node", 1),
                                     ("binary", "Workflow artifact"),
                                 ])
                             run("artifact","get",reviewed_execution,test_node["id"],"binary",error="artifact not found")
@@ -912,8 +949,51 @@ id = "review"''').replace('needs = ["test", "review"]', 'needs = ["test", "verif
             exercise_review_templates()
             run("worktree","create",project,run("project","get",project)["revision"])
             full=next(item for item in run("workflow","list",project)["items"] if item["key"]=="parallel_review")
+            review_tree=run("worktree","create",project,run("project","get",project)["revision"])["worktree_id"]
+            task=run("task","create",project,review_tree,"Reviewer settlement abort","fixture review")
+            pause=run("scheduler","pause",run("scheduler","status")["revision"])
+            review_execution=run("workflow","enqueue",task["id"],task["revision"],full["id"],payload)["execution_id"]
+            assert all(ch in "0123456789abcdef-" for ch in review_execution)
+            with sqlite3.connect(root/"data"/"state.db") as db:
+                db.execute(f"""CREATE TRIGGER injected_review_settlement_failure
+                    BEFORE INSERT ON workflow_candidate_artifacts
+                    WHEN NEW.execution_id='{review_execution}' AND NEW.name='review_findings'
+                    BEGIN SELECT RAISE(ABORT, 'injected Reviewer settlement write failure'); END""")
+            run("scheduler","resume",pause["revision"])
+
+            def review_finished_provider():
+                with sqlite3.connect(f"file:{root / 'data' / 'state.db'}?mode=ro",uri=True) as db:
+                    return db.execute("""SELECT v.id,v.run_id FROM reviews v JOIN nodes n ON n.id=v.node_id
+                        WHERE n.execution_id=? AND v.output_json IS NOT NULL""",(review_execution,)).fetchone()
+
+            review_id,review_run=wait_for(review_finished_provider,seconds=30)
+            time.sleep(.3)
+            assert run("review","get",review_id)["state"]=="running"
+            assert node(review_execution,"approve")["state"]=="pending"
+            review_node=node(review_execution,"review")
+            run("artifact","get",review_execution,review_node["id"],"review_findings",error="artifact not found")
+            process.kill()
+            assert process.wait(timeout=10)==-9
+            with sqlite3.connect(root/"data"/"state.db") as db:
+                db.execute("DROP TRIGGER injected_review_settlement_failure")
+            process=start()
+            assert run("run","get",review_run)["state"]=="uncertain"
+            assert run("review","get",review_id)["state"]=="uncertain"
+            assert node(review_execution,"approve")["state"]=="pending"
+            with sqlite3.connect(f"file:{root / 'data' / 'state.db'}?mode=ro",uri=True) as db:
+                assert db.execute("SELECT COUNT(*) FROM worktree_claims WHERE run_id=?",(review_run,)).fetchone()==(1,)
+            assert all(node(review_execution,key)["state"]=="succeeded" for key in ("left","right","integrate","test"))
+            print("PASS: Reviewer settlement abort keeps Review and Gate unapproved, retains the lease and preserves successful ancestors across SIGKILL")
             plan=run("schedule","create",project,full["id"],60_000,time.time_ns()//1_000_000,payload)
+            inject_event_failure("schedule.triggered",plan["id"])
             run("schedule","resume",plan["id"],plan["revision"])
+            time.sleep(1.2)
+            assert run("schedule","get",plan["id"])["occurrences"]==[]
+            process.kill()
+            assert process.wait(timeout=10)==-9
+            clear_event_failure()
+            process=start()
+
             occurrence=wait_for(lambda: run("schedule","get",plan["id"])["occurrences"])
             scheduled_execution=occurrence[0]["execution_id"]
             wait_for(lambda:node(scheduled_execution,"approve")["state"]=="waiting_input",seconds=30)
@@ -922,7 +1002,7 @@ id = "review"''').replace('needs = ["test", "review"]', 'needs = ["test", "verif
             process=start()
             assert run("schedule","get",plan["id"])["occurrences"]==occurrence
             assert node(scheduled_execution,"approve")["state"]=="waiting_input"
-            print("PASS: periodic parallel five-role execution preserves its occurrence and candidate gate across restart")
+            print("PASS: schedule commit failure rolls back occurrence; restart triggers once and preserves the candidate gate")
             print("PASS: Fake Runner DAG, root inputs, pause, revision binding, gate restart, structured output, skip, cancellation and explicit retry")
     finally:
         if process.poll() is None:
