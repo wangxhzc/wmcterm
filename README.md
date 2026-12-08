@@ -826,6 +826,23 @@ See the [candidate release audit](docs/linux-v0.2.0-rc.1-release-audit.md)
 and [release notes](packaging/linux/RELEASE-NOTES.md) for host requirements
 and production release status.
 
+### First orchestration session
+
+1. Run `wmctermd doctor`, start the user service and confirm `wmcterm service status`.
+2. Register a Git checkout and create a managed Worktree using the Project ID
+   and its current revision. Use **Open Project Tasks** to create a draft on
+   that Worktree.
+3. Complete the dedicated Codex account and host admission steps below when
+   your release and host qualify for production. A single-Agent Task can
+   use an Agent Definition directly. For a workflow, publish Agent revisions
+   and a template, then enqueue the Task with that Workflow Revision.
+4. Open the execution to inspect the node Runs and artifacts. The five-role
+   templates bind Test Recipe evidence and Review to the same candidate.
+   Open the Diff and complete the Human Gate for that candidate.
+
+The local v0.2.0-rc.1 build is for isolated acceptance. See the release audit
+for the Ghostty fix and host bubblewrap verification that gate public release.
+
 ### Backup, upgrade and recovery
 
 Stop the service before maintenance. Use a new destination in a private parent

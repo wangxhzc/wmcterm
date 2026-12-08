@@ -39,3 +39,31 @@ Ghostty 固定提交早于公告给出的窄化超宽快照、滚动行数上限
 ## 后续平台
 
 Windows 优先验证 GNU 构建和普通终端，后续在实际 Windows 上验证 ConPTY、Named Pipe 同用户 ACL、Job Object、路径身份和 reparse point、GPU 与安装。macOS 需要真实 macOS 和 SDK，验证终端、GPU、LaunchAgent、peer identity、APFS 路径与资源隔离。两个平台的后台 Agent 生产准入均关闭。可选 Tracker 延续原状态。
+
+## 候选产物与最终实测
+
+版本及依赖提交 `5bbf0c5`，最终打包基线 `4c4ad135a9fb`。两种归档内的 Release 二进制逐字节相同，也与安装后完成 P1–P4 功能回归的二进制相同。文件清单、摘要和原始证据保存在 `target/dist/v0.2.0-rc.1/`。包内许可清单包含 236 项 Linux Cargo 依赖声明，附依赖发布源提供的许可及通知文件。四个 Cargo 包未随 crate 发布独立的许可证文本，清单保留其声明。内嵌 Ghostty、字体和项目许可另附全文。公开分发前仍需复核完整第三方通知及源代码提供义务。
+
+| 最终产物 | SHA-256 |
+| --- | --- |
+| `wmcterm-0.2.0-rc.1-4c4ad135a9fb-linux-x86_64.tar.gz` | `1397446adee84f6c2597d2b6d21f978e1d784f87c5dd14b20a35c3ab1743e92c` |
+| `wmcterm_0.2.0-rc.1-4c4ad135a9fb_amd64.deb` | `7f49b972815abaa65d5be5daa58ec3c6e98f5da9d55c28dbf76ebbf88dfb6f6b` |
+
+| 验证 | 命令与实际结果 |
+| --- | --- |
+| Rust 检查 | `cargo fmt --all -- --check`，`cargo clippy --locked --offline --workspace --all-targets -- -D warnings` 均通过。保留此前存在的 Cargo manifest 未使用依赖警告。 |
+| Workspace | `cargo test --locked --offline --workspace`，506 通过、0 失败、4 个默认忽略。 |
+| 两个 Release 和校验 | `WMCTERM_DIST_DIR="$PWD/target/dist/v0.2.0-rc.1" CARGO_NET_OFFLINE=true scripts/package-release.sh --linux`，构建及打包通过。`sha256sum -c` 验证最终两个包成功。Debian 版本比较通过，`0.1.1 < 0.2.0~rc.1 < 0.2.0`。 |
+| Debian 系统级验收 | `scripts/orchestration-debian-smoke.sh ROOTFS BASELINE.deb CANDIDATE.deb` 通过。签名校验的 Ubuntu Base 22.04.5 amd64，隔离用户、挂载、PID、网络命名空间内执行实际 dpkg。旧包安装、截断包安装失败与原版本修复、RC 升级、`dpkg --verify`、权限和路径、二进制回滚、卸载和数据保留全部通过。普通宿主 UID 运行由已安装 unit 派生的临时 user service。安装后的 GUI 在后台 Xvfb 打开。根目录无 Rust 或 Cargo。 |
+| 用户归档与备份恢复 | `python3 -Bu scripts/orchestration-package-smoke.py EXTRACTED --baseline-daemon P4_WMCTERMD` 通过。实际读取 P4 schema 10、受控升级和回滚、拒绝损坏备份、坏迁移、高版本 schema 和 Git 身份偏移。 |
+| P1/P2 | `scripts/orchestration-p1-smoke.py WMCTERMD WMCTERM --p2-catalog` 与 `scripts/orchestration-runtime-smoke.py --unit UNIT --daemon WMCTERMD --cli WMCTERM --codex CODEX --gui` 通过。覆盖 IPC、Git、旧 epoch、工具文件、审批、取消、多轮及 Token 统计、SIGKILL、跨单元回收和保留历史。 |
+| P3 | `scripts/orchestration-diff-smoke.py --cli WMCTERM --fixture FIXTURE --screenshots DIR` 通过。并发读取、评论、快照失效及恢复复验。另使用最终包二进制运行 `orchestration-runtime-smoke.py --review-only --review-timeout`，Reviewer 8.23 秒进入 uncertain，原作用域 3 个活动进程完成清理，租约保留，无自动批准。 |
+| P4 Fake | `scripts/orchestration-workflow-smoke.py --daemon WMCTERMD --cli WMCTERM --fixture FIXTURE` 通过。覆盖 DAG、计划、Git ref 发布后崩溃、上传证据篡改、Gate 与重跑事务故障、周期回滚以及恢复。 |
+| P4/P5 Release GUI 及本机 SSE | 临时用户 unit 和私有网络下运行 `scripts/orchestration-workflow-smoke.py --unit UNIT --daemon INSTALLED_DAEMON --cli INSTALLED_CLI --codex CODEX --screenshots DIR --backup-roundtrip`。串行和双写者工作流、冲突续作、选择性重跑、原生 Gate 均通过。995,328 字节 schema 10 备份恢复保留二进制工件、Test Recipe 和通过的 Review，Scheduler 保持暂停，生产要求显式启动。 |
+| 原生终端回归 | 后台 Xvfb 中执行 `scripts/ui-smoke.sh`、`scripts/runtime-control-smoke.sh`、`scripts/window-state-smoke.sh`，全部通过。渲染源未变，物理 GPU 性能沿用 P5 安装包记录。 |
+| 四个忽略用例 | 两个 Codex 协议用例使用 `cargo test --locked --offline -p wmcterm-codex --lib actual_codex -- --ignored --test-threads=1` 在独立网络和临时账户目录通过。两个资源与清理用例使用 `scripts/orchestration-cgroup-host.py UNIT TEST_BINARY --cpu` 在独立 systemd 用户服务通过。 |
+| Windows / macOS | MinGW 默认目标宏编译新版 SQLite 时缺少 `GetTickCount64`。设置 `CFLAGS_x86_64_pc_windows_gnu=-D_WIN32_WINNT=0x0A00` 并以固定 Ghostty 源及 Zig 缓存运行 `cargo check --locked --offline --workspace --target x86_64-pc-windows-gnu` 通过。macOS 缺 SDK、目标及原生宿主，未执行编译。两者均待原生验收。 |
+
+隔离 dpkg 初次验收发现 unit 写权限继承构建 umask，值为 0664。最终包固定 0644。Ubuntu Base 默认裁剪文档，候选验收在隔离根目录为本包启用文档路径以检查全部许可及包摘要。系统用户级服务通过临时运行时链接测试，日常服务和系统软件包保持原状态。
+
+真实 Codex 回归服务启用 `PrivateUsers=yes`、`PrivateNetwork=yes`、`KillMode=control-group` 和 `Delegate=cpu memory pids`，模型响应由本机 SSE 提供。真实在线验收沿用 P2 已记录结果。保留现有 `v0.1.1` 标签、`release/0.1.1` 分支与全部迁移文件。

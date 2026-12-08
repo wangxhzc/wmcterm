@@ -708,3 +708,9 @@ P2-00～02 延用先前在线证据，补齐发布二进制共享 Launcher 和�
 **Linux 单用户 P2 已完成。** `wmcterm-verify-production-default-1796615990.service` 验证默认关闭。短时真实命名 `wmctermd.service` 使用专用 ChatGPT 凭据验证 `run --enable-codex`、三个控制器、Scheduler 状态、空队列重启及优雅停止。验证库 Task、Execution、Run、Turn 均为 0，无新增在线请求。首次重复启动检查碰到上一轮残余 Socket，改用实际 IPC 握手等待就绪后通过。
 
 最终 `cargo fmt --all -- --check`、workspace 与 `runtime-fixture` Clippy、`cargo test --workspace`（492 通过、0 失败、3 个宿主用例忽略）、两个 Release 构建及 P1 回归通过。受影响的生产故障护栏补充测试通过。前轮已验证的 UI、Runtime、Window State、Release 原生 GUI、本机 Codex 和跨单元恢复证据继续有效。本轮停在 P2。
+
+### v0.2.0-rc.1 正式发布准备
+
+在保留上述 P5 产品化记录的基础上，候选采用提交 `4c4ad135a9fb`，Debian 版本 `0.2.0~rc.1`，schema 10。隔离 Ubuntu 22.04 系统级 dpkg 验收、候选安装后真实本机 SSE 与 Release GUI 回归、备份恢复均通过。四个默认忽略用例均单独实测通过。P5-02 Windows GNU 使用 Windows 10 目标宏完成编译核查，原生验收待办。P5-04 维持可选，P5-05 待 macOS 原生与 SDK 环境。
+
+公开发布及生产推广待 Ghostty 和宿主 bubblewrap 安全问题闭环。候选安全审计、功能矩阵、校验值及复验命令见 [v0.2.0-rc.1 发布审计](linux-v0.2.0-rc.1-release-audit.md)。
