@@ -13,7 +13,7 @@ use std::{
         process::CommandExt,
     },
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
     time::{Duration, Instant},
 };
@@ -252,7 +252,8 @@ fn run_step(
         cwd.starts_with(&source) && cwd.is_dir(),
         "recipe cwd is outside the frozen source"
     );
-    let mut command = Command::new("/usr/bin/bwrap");
+    let runtime = crate::sandbox_runtime::SandboxRuntime::open()?;
+    let mut command = runtime.command();
     command
         .env_clear()
         .current_dir("/")

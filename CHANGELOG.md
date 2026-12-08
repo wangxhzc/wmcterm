@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.0-rc.2 · local Linux security candidate
+
+- Backports the Ghostty scroll-clear cursor lifetime repair to the pinned VT
+  source and keeps the existing Zig and Rust FFI versions.
+- Packages Bubblewrap 0.13.1 from the verified upstream source. The Linux
+  daemon validates the installed file and uses it for Codex and Test Recipes.
+- Preserves schema 10, the dedicated account capacity limit and the
+  default-off production dispatch policy.
+
 ## v0.2.0-rc.1 · local Linux release candidate
 
 - Adds the Linux single-user orchestration platform, including managed Git

@@ -21,6 +21,18 @@ if [ "$mode" != --windows ]; then
     trap 'rm -rf -- "$staging"' EXIT
     echo "Building Linux x86_64 release binaries"
     [ "$(uname -s)/$(uname -m)" = Linux/x86_64 ] || { echo "Linux packaging requires an x86_64 Linux build host" >&2; exit 1; }
+    bwrap_version=0.13.1
+    bwrap_source_digest=0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d
+    bwrap_archive="${WMCTERM_BWRAP_SOURCE_ARCHIVE:?Set WMCTERM_BWRAP_SOURCE_ARCHIVE to the pinned upstream source archive}"
+    printf '%s  %s\n' "$bwrap_source_digest" "$bwrap_archive" | sha256sum --check --strict
+    tar -xJf "$bwrap_archive" -C "$staging"
+    bwrap_source="$staging/bubblewrap-$bwrap_version"
+    meson setup --buildtype=release -Dman=disabled -Dbash_completion=disabled \
+        -Dzsh_completion=disabled -Dselinux=enabled -Dpython=/usr/bin/python3 \
+        "$staging/bwrap-build" "$bwrap_source"
+    meson compile -C "$staging/bwrap-build" bwrap
+    strip --strip-unneeded "$staging/bwrap-build/bwrap"
+    WMCTERM_BWRAP_SHA256="$(sha256sum "$staging/bwrap-build/bwrap" | cut -d ' ' -f 1)" \
     cargo build --locked --release \
         -p wmcterm -p wmcterm-daemon --bin wmcterm --bin wmctermd
     commit="$(git rev-parse --short=12 HEAD)"
@@ -33,6 +45,7 @@ if [ "$mode" != --windows ]; then
         install -m 0755 "${CARGO_TARGET_DIR:-target}/release/$name" "$payload/bin/$name"
         strip --strip-unneeded "$payload/bin/$name"
     done
+    install -m 0755 "$staging/bwrap-build/bwrap" "$payload/bin/wmcterm-bwrap"
     install -m 0755 packaging/linux/manage.sh "$payload/manage.sh"
     install -m 0644 packaging/linux/wmcterm.desktop "$payload/share/applications/wmcterm.desktop"
     install -m 0644 assets/icons/256x256.png "$payload/share/icons/hicolor/256x256/apps/wmcterm.png"
@@ -50,6 +63,16 @@ if [ "$mode" != --windows ]; then
     ghostty_pin="$(sed -n 's/^const GHOSTTY_COMMIT: &str = "\([^"]*\)";/\1/p' vendor/libghostty-vt-sys/build.rs)"
     install -m 0644 packaging/linux/ghostty.LICENSE "$payload/share/doc/wmcterm/Ghostty.LICENSE"
     printf '%s\n' "$ghostty_pin" > "$payload/share/doc/wmcterm/Ghostty-revision"
+    install -m 0644 vendor/libghostty-vt-sys/patches/ghostty-GHSA-w9q4-5jvv-mcv4.patch "$payload/share/doc/wmcterm/"
+    install -Dm 0644 "$bwrap_source/COPYING" "$payload/share/doc/wmcterm/bubblewrap/COPYING"
+    install -m 0644 "$bwrap_source/COPYING.LIB" "$bwrap_source/LICENSE" "$payload/share/doc/wmcterm/bubblewrap/"
+    install -m 0644 "$bwrap_archive" "$payload/share/doc/wmcterm/bubblewrap/bubblewrap-$bwrap_version.tar.xz"
+    {
+        printf 'Bubblewrap %s LGPL-2.1-or-later\n' "$bwrap_version"
+        printf 'https://github.com/containers/bubblewrap/releases/tag/v%s\n' "$bwrap_version"
+        printf '%s  bubblewrap-%s.tar.xz\n' "$bwrap_source_digest" "$bwrap_version"
+        (cd "$payload/bin" && sha256sum wmcterm-bwrap)
+    } > "$payload/share/doc/wmcterm/bubblewrap/PROVENANCE"
     install -m 0644 integrations/skills/wmcterm/SKILL.md "$payload/share/wmcterm/SKILL.md"
     install -m 0755 scripts/update-agent-integration.sh "$payload/share/wmcterm/update-agent-integration"
     printf '%s\n' "$id" > "$payload/BUILD_ID"
@@ -76,8 +99,8 @@ Section: utils
 Priority: optional
 Architecture: amd64
 Installed-Size: $(du -sk "$deb_root/usr" | cut -f1)
-Depends: libc6 (>= 2.35), libgcc-s1, python3
-Recommends: git, bubblewrap, libnotify-bin, xdg-utils
+Depends: libc6 (>= 2.35), libgcc-s1, libcap2, libselinux1, python3
+Recommends: git, libnotify-bin, xdg-utils
 Maintainer: wmcterm contributors
 Description: GPU terminal workspace and local orchestration service
 CONTROL

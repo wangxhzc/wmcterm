@@ -8,7 +8,7 @@ use std::{
     io::Read,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     time::Duration,
 };
 use uuid::Uuid;
@@ -84,6 +84,7 @@ impl LocalAcceptance {
             executable.starts_with("/usr") && executable.is_file(),
             "expected installed Codex executable"
         );
+        crate::sandbox_runtime::SandboxRuntime::probe()?;
         Ok(Self {
             executable,
             unit,
@@ -219,10 +220,7 @@ impl ProductionLauncher {
         let proxy = std::env::var("WMCTERMD_CODEX_HTTPS_PROXY")
             .context("production_model_route_unconfigured")?;
         let proxy_port = loopback_proxy_port(&proxy)?;
-        ensure!(
-            fs::metadata("/usr/bin/bwrap")?.is_file(),
-            "bubblewrap_missing"
-        );
+        crate::sandbox_runtime::SandboxRuntime::probe()?;
         prepare_unit(&scope, &unit)?;
         if let Some(receipt) = receipt {
             fs::OpenOptions::new()
@@ -514,7 +512,8 @@ goals = false
             "expected linked worktree pointer"
         );
     }
-    let mut command = Command::new("/usr/bin/bwrap");
+    let runtime = crate::sandbox_runtime::SandboxRuntime::open()?;
+    let mut command = runtime.command();
     if let Some(port) = proxy_port {
         command
             .args([

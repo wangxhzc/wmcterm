@@ -23,6 +23,9 @@ mod workflow_runtime;
 mod workflows;
 
 #[cfg(target_os = "linux")]
+mod sandbox_runtime;
+
+#[cfg(target_os = "linux")]
 mod test_recipe;
 
 #[cfg(target_os = "linux")]
@@ -105,7 +108,6 @@ pub fn check_host() -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 pub fn check_production() -> anyhow::Result<()> {
-    use std::path::Path;
     let uid = unsafe { libc::geteuid() };
     let host = containment::current_capabilities();
     let home = wmcterm_orchestration::data_dir()?.join("codex-home");
@@ -113,27 +115,27 @@ pub fn check_production() -> anyhow::Result<()> {
     if maintenance::restore_requires_readmission(
         home.parent().expect("codex home has a data parent"),
     )? {
-        blockers.push("restore_requires_readmission");
+        blockers.push("restore_requires_readmission".into());
     }
     if uid == 0 {
-        blockers.push("ordinary_user_required");
+        blockers.push("ordinary_user_required".into());
     }
     if host["cgroup_v2"] != true
         || host["unavailable"] != serde_json::json!([])
         || host["not_enabled"] != serde_json::json!([])
     {
-        blockers.push("resource_delegation_unavailable");
+        blockers.push("resource_delegation_unavailable".into());
     }
-    if !Path::new("/usr/bin/bwrap").is_file() {
-        blockers.push("bubblewrap_missing");
+    if let Err(error) = sandbox_runtime::SandboxRuntime::probe() {
+        blockers.push(error.to_string());
     }
     if !private_codex_home(&home, uid) {
-        blockers.push("dedicated_codex_home_unverified");
+        blockers.push("dedicated_codex_home_unverified".into());
     }
     if !std::env::var("WMCTERMD_CODEX_HTTPS_PROXY")
         .is_ok_and(|route| runner::codex_launcher::loopback_proxy_port(&route).is_ok())
     {
-        blockers.push("production_model_route_unconfigured");
+        blockers.push("production_model_route_unconfigured".into());
     }
     println!(
         "{}",

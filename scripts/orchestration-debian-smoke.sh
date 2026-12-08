@@ -41,11 +41,19 @@ inside() {
         mount --bind /dev/null "$1/dev/null"
         target=$1
         shift
-        exec chroot "$target" /bin/sh -ec "$1"
-    ' sh "$root" "$1"
+        exec chroot "$target" /bin/sh -ec "$@"
+    ' sh "$root" "$@"
 }
 
 export WMCTERMD_DATA_DIR="$work/data"
+baseline_version="$(dpkg-deb -f "$base" Version)"
+candidate_version="$(dpkg-deb -f "$candidate" Version)"
+[[ "$baseline_version" =~ ^[0-9][0-9.]*([~][a-z0-9.]+)?$ ]]
+[[ "$candidate_version" =~ ^[0-9][0-9.]*[~]rc[.][0-9]+$ ]]
+dpkg --compare-versions "$baseline_version" lt "$candidate_version"
+baseline_cli="${baseline_version/\~/-}"
+candidate_cli="${candidate_version/\~/-}"
+
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 mkdir -p -- "$work/home" "$work/repo"
 git -C "$work/repo" init -q
@@ -71,7 +79,7 @@ stop_service() {
     [ ! -e "$WMCTERMD_DATA_DIR/daemon.sock" ]
 }
 
-inside 'dpkg -i /rc-test/baseline.deb; test "$(dpkg-query -W -f="\${Version}" wmcterm)" = 0.1.1; /usr/bin/wmcterm --version'
+inside 'dpkg -i /rc-test/baseline.deb; test "$(dpkg-query -W -f="\${Version}" wmcterm)" = "$1"; /usr/bin/wmcterm --version' sh "$baseline_version"
 sed "s|/usr/bin/wmcterm|$bin/wmcterm|g" "$root/usr/lib/systemd/user/wmctermd.service" >"$unit_file"
 printf '\n[Service]\nEnvironment=WMCTERMD_DATA_DIR=%s\n' "$WMCTERMD_DATA_DIR" >> "$unit_file"
 systemctl --user link --runtime "$unit_file"
@@ -93,17 +101,19 @@ stop_service
 inside '
     # Ubuntu Base normally excludes documentation to keep its image small.
     dpkg --path-include="/usr/share/doc/wmcterm/*" -i /rc-test/candidate.deb
-    test "$(dpkg-query -W -f="\${Version}" wmcterm)" = 0.2.0~rc.1
+    test "$(dpkg-query -W -f="\${Version}" wmcterm)" = "$1"
     test -z "$(dpkg --audit)"
     test -z "$(dpkg --verify wmcterm)"
     test "$(stat -c "%u:%g %a" /usr/bin/wmcterm)" = "0:0 755"
     test "$(stat -c "%u:%g %a" /usr/bin/wmctermd)" = "0:0 755"
     test "$(stat -c "%u:%g %a" /usr/lib/systemd/user/wmctermd.service)" = "0:0 644"
     test "$(stat -c "%u:%g %a" /usr/share/applications/wmcterm.desktop)" = "0:0 644"
-    test "$(/usr/bin/wmcterm --version)" = "wmcterm 0.2.0-rc.1"
-    test "$(/usr/bin/wmctermd --version)" = "wmctermd 0.2.0-rc.1"
+    test "$(/usr/bin/wmcterm --version)" = "wmcterm $2"
+    test "$(/usr/bin/wmctermd --version)" = "wmctermd $2"
+    test "$(stat -c "%u:%g %a" /usr/bin/wmcterm-bwrap)" = "0:0 755"
+    test "$(/usr/bin/wmcterm-bwrap --version)" = "bubblewrap 0.13.1"
     ! command -v cargo && ! command -v rustc
-'
+' sh "$candidate_version" "$candidate_cli"
 start_service
 "$bin/wmcterm" project get "$project"
 "$bin/wmcterm" service diagnostics
@@ -129,11 +139,11 @@ xvfb-run -a -s '-screen 0 1280x800x24' bash -ec '
 ' sh "$bin/wmcterm" "$work"
 stop_service
 
-inside 'dpkg -i /rc-test/baseline.deb; test "$(/usr/bin/wmctermd --version)" = "wmctermd 0.1.1"; test -z "$(dpkg --audit)"'
+inside 'dpkg -i /rc-test/baseline.deb; test "$(/usr/bin/wmctermd --version)" = "wmctermd $1"; test -z "$(dpkg --audit)"' sh "$baseline_cli"
 start_service
 "$bin/wmcterm" project get "$project"
 stop_service
 
-inside 'dpkg -r wmcterm; test ! -e /usr/bin/wmcterm; test ! -e /usr/bin/wmctermd; test ! -e /usr/lib/systemd/user/wmctermd.service; test -z "$(dpkg --audit)"'
+inside 'dpkg -r wmcterm; test ! -e /usr/bin/wmcterm; test ! -e /usr/bin/wmctermd; test ! -e /usr/bin/wmcterm-bwrap; test ! -e /usr/lib/systemd/user/wmctermd.service; test -z "$(dpkg --audit)"'
 [ -s "$WMCTERMD_DATA_DIR/state.db" ]
 echo "PASS: real dpkg installation, failed archive recovery, upgrade, rollback, modes, uninstall and retained user SQLite state"

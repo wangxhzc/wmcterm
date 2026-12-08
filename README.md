@@ -649,7 +649,9 @@ URL 通过外部系统应用程序打开；核心模型保留 Browser Surface �
 ## 构建、验证与打包
 
 源码构建需要将 Zig 0.15.2 加入 `PATH`。Windows GNU 构建使用 MinGW-w64，
-Zig 会以相同的 GNU ABI 编译 Ghostty VT。
+Zig 会以相同的 GNU ABI 编译 Ghostty VT。默认构建会对固定 Ghostty
+源码应用 scroll-clear 安全补丁。使用 `GHOSTTY_SOURCE_DIR` 时，先在独立
+源码目录应用 `vendor/libghostty-vt-sys/patches/ghostty-GHSA-w9q4-5jvv-mcv4.patch`。
 
 无头 VT 快照工具可用于检查终端解析输出：
 
@@ -665,10 +667,13 @@ cargo check --workspace --target x86_64-pc-windows-gnu
 安装程序）：
 
 ```bash
-scripts/package-release.sh
+WMCTERM_BWRAP_SOURCE_ARCHIVE=/path/to/bubblewrap-0.13.1.tar.xz scripts/package-release.sh --linux
+scripts/package-release.sh --windows
 ```
 
-产物写入 `target/dist/`。打包需要 `dpkg-deb`、`x86_64-w64-mingw32-gcc`、
+Linux 打包使用 Meson、Ninja、C 编译器、libcap 和 libselinux 开发文件。
+打包校验上游归档 SHA-256，再把构建产物的摘要编入 daemon。
+固定源码和上游发布入口见发行审计。产物写入 `target/dist/`。打包需要 `dpkg-deb`、`x86_64-w64-mingw32-gcc`、
 `x86_64-w64-mingw32-strip` 和 `makensis`。Windows 安装程序要求 Windows 10
 1809 或更高版本（支持 Windows 11），会将 `wmcterm.exe` 安装到 Program Files，
 注册 App Paths，并将安装目录添加到系统 `PATH`。Shell 和桌面快捷方式使用 GUI
@@ -805,8 +810,8 @@ off, and the package installer leaves service startup to the operator.
 
 ### Debian release candidate
 
-The Linux release candidate is `v0.2.0-rc.1` in the CLI and
-`0.2.0~rc.1` in Debian package metadata. Verify the downloaded Debian
+The Linux release candidate is `v0.2.0-rc.2` in the CLI and
+`0.2.0~rc.2` in Debian package metadata. Verify the downloaded Debian
 package with its matching `.sha256`, then install it with
 `sudo apt install ./wmcterm_…_amd64.deb`. The package installs both
 executables in `/usr/bin` and a user unit in `/usr/lib/systemd/user`.
@@ -822,7 +827,7 @@ unit. To uninstall, stop the unit and remove the package with
 `sudo apt remove wmcterm`. The application data and dedicated account
 remain in the user's data directory.
 
-See the [candidate release audit](docs/linux-v0.2.0-rc.1-release-audit.md)
+See the [candidate release audit](docs/linux-v0.2.0-rc.2-release-audit.md)
 and [release notes](packaging/linux/RELEASE-NOTES.md) for host requirements
 and production release status.
 
@@ -840,8 +845,14 @@ and production release status.
    templates bind Test Recipe evidence and Review to the same candidate.
    Open the Diff and complete the Human Gate for that candidate.
 
-The local v0.2.0-rc.1 build is for isolated acceptance. See the release audit
-for the Ghostty fix and host bubblewrap verification that gate public release.
+Both Linux packages install an unprivileged Bubblewrap 0.13.1 next to
+`wmctermd`. The Debian package installs it as `/usr/bin/wmcterm-bwrap`. The
+user archive stores it inside the selected release. The daemon verifies the
+runtime file and digest and executes that file. It has no system Bubblewrap
+fallback. `wmctermd doctor` shows the runtime test result. If the runtime is
+missing, replaced, or incompatible, reinstall the verified package and
+check the namespace support before enabling background execution. Ordinary
+terminal and daemon catalog operations remain available.
 
 ### Backup, upgrade and recovery
 

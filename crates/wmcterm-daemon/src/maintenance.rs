@@ -552,12 +552,16 @@ pub fn doctor() -> Result<()> {
         .status()
         .is_ok_and(|status| status.success());
     let running = wmcterm_orchestration::call("service.diagnostics", json!({})).ok();
+    let sandbox = match crate::sandbox_runtime::SandboxRuntime::probe() {
+        Ok(()) => json!({"status":"verified","version":"0.13.1"}),
+        Err(error) => json!({"status":"blocked","reason":error.to_string()}),
+    };
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "platform":"linux","daemon_version":env!("CARGO_PKG_VERSION"),"schema_supported":store::SCHEMA_VERSION,
             "ordinary_user":unsafe { libc::geteuid() } != 0,
-            "git":version("/usr/bin/git"),"bubblewrap":version("/usr/bin/bwrap"),
+            "git":version("/usr/bin/git"),"bubblewrap":sandbox,
             "systemd":version("/usr/bin/systemctl"),"user_service_manager":systemd,
             "host_resources":crate::containment::current_capabilities(),
             "daemon_diagnostics":running,

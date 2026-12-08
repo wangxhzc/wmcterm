@@ -1,0 +1,99 @@
+--- a/src/terminal/Screen.zig
++++ b/src/terminal/Screen.zig
+@@ -1488,8 +1488,11 @@
+ pub inline fn scrollClear(self: *Screen) !void {
+     defer self.assertIntegrity();
+
++    const serial = self.cursor.page_pin.node.serial;
++    // A failed grow can leave earlier rows scrolled. Repair the cursor on
++    // either return path before examining its page-local references again.
++    defer self.reloadAfterScrollClear(serial);
+     try self.pages.scrollClear();
+-    self.cursorReload();
+
+     if (comptime build_options.kitty_graphics) {
+         // No matter what, scrolling marks our image state as dirty since
+@@ -1499,6 +1502,51 @@
+     }
+ }
+
++/// Backport of the cursor re-registration in upstream e257bb45e.
++fn reloadAfterScrollClear(self: *Screen, old_serial: u64) void {
++    const pin = self.cursor.page_pin;
++    // This PageList can recycle a node at the same address. The serial
++    // and the tracked pin's garbage flag cover both prune paths.
++    if (pin.garbage or pin.node.serial != old_serial) {
++        pin.garbage = false;
++        const page = pin.node.page();
++        if (self.cursor.style_id != style.default_id) {
++            self.cursor.style_id = page.styles.add(
++                page.memory,
++                self.cursor.style,
++            ) catch fallback: {
++                self.cursor.style = .{};
++                break :fallback style.default_id;
++            };
++        }
++
++        if (self.cursor.hyperlink) |link| {
++            self.cursor.hyperlink_id = 0;
++            self.cursor.hyperlink = null;
++            // The link object lives outside page memory and owns the text.
++            // Preserve even implicit IDs while rebuilding the page reference.
++            self.startHyperlinkOnce(link.*) catch |err| {
++                log.warn("failed to restore cursor hyperlink after scroll clear: {}", .{err});
++            };
++            link.deinit(self.alloc);
++            self.alloc.destroy(link);
++        }
++    }
++
++    if (self.pages.pointFromPin(.active, pin.*) == null) {
++        // The original cursor scrolled into history. Move the page-local
++        // IDs through cursorChangePin when homing on a different live page.
++        const previous = pin.rowAndCell();
++        self.cursor.page_row = previous.row;
++        self.cursor.page_cell = previous.cell;
++        const home = self.pages.pin(.{ .active = .{} }).?;
++        self.cursor.x = 0;
++        self.cursor.y = 0;
++        self.cursorChangePin(home);
++    }
++    self.cursorReload();
++}
++
+ /// Returns true if the viewport is scrolled to the bottom of the screen.
+ pub inline fn viewportIsBottom(self: Screen) bool {
+     return self.pages.viewport == .active;
+@@ -5178,6 +5226,31 @@
+     }
+ }
+
++test "Screen: scroll clear preserves active text attributes" {
++    const testing = std.testing;
++    var screen = try init(testing.allocator, .{
++        .cols = 80,
++        .rows = 24,
++        .max_scrollback = 65536,
++    });
++    defer screen.deinit();
++
++    try screen.setAttribute(.bold);
++    try screen.startHyperlink("https://example.invalid/", "screen-test");
++    const expected_style = screen.cursor.style;
++    for (0..12) |_| {
++        try screen.testWriteString("sample\nterminal output\nend");
++        try screen.scrollClear();
++        try testing.expectEqual(expected_style, screen.cursor.style);
++        const page = screen.cursor.page_pin.node.page();
++        try testing.expect(screen.cursor.style_id != style.default_id);
++        try testing.expect(page.styles.refCount(page.memory, screen.cursor.style_id) > 0);
++        try testing.expect(screen.cursor.hyperlink_id != 0);
++        try testing.expectEqualStrings("https://example.invalid/", screen.cursor.hyperlink.?.uri);
++    }
++    screen.endHyperlink();
++}
++
+ test "Screen: scroll and clear full screen" {
+     const testing = std.testing;
+     const alloc = testing.allocator;

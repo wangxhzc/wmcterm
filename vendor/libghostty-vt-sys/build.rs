@@ -5,6 +5,7 @@ use std::process::Command;
 /// Pinned ghostty commit. Update this to pull a newer version.
 const GHOSTTY_REPO: &str = "https://github.com/ghostty-org/ghostty.git";
 const GHOSTTY_COMMIT: &str = "a887df42c56f6de86c0fe6da9c4eeca37931e083";
+const SCROLL_CLEAR_PATCH: &str = "patches/ghostty-GHSA-w9q4-5jvv-mcv4.patch";
 
 #[derive(Clone, Copy)]
 enum LinkMode {
@@ -73,6 +74,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=LIBGHOSTTY_VT_SYS_OPTIMIZE");
     println!("cargo:rerun-if-env-changed=GHOSTTY_SOURCE_DIR");
+    println!("cargo:rerun-if-changed={SCROLL_CLEAR_PATCH}");
     println!("cargo:rerun-if-env-changed=GHOSTTY_ZIG_SYSTEM_DIR");
     println!("cargo:rerun-if-env-changed=TARGET");
     println!("cargo:rerun-if-env-changed=HOST");
@@ -107,7 +109,8 @@ fn build_vendored(link_mode: LinkMode) {
     let host = env::var("HOST").expect("HOST must be set");
 
     // Locate ghostty source: env override > fetch into OUT_DIR.
-    let ghostty_dir = match env::var("GHOSTTY_SOURCE_DIR") {
+    let source_override = env::var("GHOSTTY_SOURCE_DIR");
+    let ghostty_dir = match &source_override {
         Ok(dir) => {
             let p = PathBuf::from(dir);
             assert!(
@@ -119,6 +122,7 @@ fn build_vendored(link_mode: LinkMode) {
         }
         Err(_) => fetch_ghostty(&out_dir),
     };
+    require_security_patch(&ghostty_dir, source_override.is_ok());
 
     // Build libghostty-vt via zig.
     let install_prefix = out_dir.join("ghostty-install");
@@ -223,6 +227,29 @@ fn build_vendored(link_mode: LinkMode) {
         LinkMode::Static => println!("cargo:rustc-link-lib=static=ghostty-vt"),
     }
     emit_include_metadata(&[include_dir]);
+}
+
+fn require_security_patch(source: &Path, external: bool) {
+    let patch = Path::new(env!("CARGO_MANIFEST_DIR")).join(SCROLL_CLEAR_PATCH);
+    if Command::new("git")
+        .current_dir(source)
+        .args(["apply", "--reverse", "--check"])
+        .arg(&patch)
+        .output()
+        .expect("git is required to verify the Ghostty backport")
+        .status
+        .success()
+    {
+        return;
+    }
+    assert!(
+        !external,
+        "Apply {} to the pinned GHOSTTY_SOURCE_DIR before building",
+        patch.display()
+    );
+    let mut apply = Command::new("git");
+    apply.current_dir(source).arg("apply").arg(&patch);
+    run(apply, "apply Ghostty scroll-clear security backport");
 }
 
 fn warn_unused_xcframework(lib_dir: &Path) {
