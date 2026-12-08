@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(watermark(&db)?, 1);
 
         let backup = scratch.0.join("backup.db");
-        db.backup(rusqlite::DatabaseName::Main, &backup, None)?;
+        db.backup(rusqlite::MAIN_DB, &backup, rusqlite::backup::NO_PROGRESS)?;
         let snapshot = open(&backup, "backup-test")?;
         assert_eq!(stream(&snapshot)?, database_id);
         assert_eq!(watermark(&snapshot)?, 1);

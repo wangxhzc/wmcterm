@@ -5,9 +5,9 @@ project_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$project_root"
 
 version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-if [ -z "$version" ]; then
-    version="0.1.0"
-fi
+[ -n "$version" ] || { echo "Workspace version is missing" >&2; exit 1; }
+deb_version="$version"
+if [[ "$version" == *-* ]]; then deb_version="${version%%-*}~${version#*-}"; fi
 
 mode="${1:---all}"
 case "$mode" in --all|--linux|--windows) ;; *) echo "Usage: $0 [--linux|--windows|--all]" >&2; exit 2;; esac
@@ -36,9 +36,16 @@ if [ "$mode" != --windows ]; then
     install -m 0644 packaging/linux/wmcterm.desktop "$payload/share/applications/wmcterm.desktop"
     install -m 0644 assets/icons/256x256.png "$payload/share/icons/hicolor/256x256/apps/wmcterm.png"
     install -m 0644 packaging/linux/wmctermd.service "$payload/share/systemd/wmctermd.service"
-    install -m 0644 packaging/linux/copyright packaging/linux/RELEASE-NOTES.md README.md Cargo.lock "$payload/share/doc/wmcterm/"
+    install -m 0644 packaging/linux/copyright packaging/linux/RELEASE-NOTES.md CHANGELOG.md README.md Cargo.lock LICENSE-MIT LICENSE-APACHE "$payload/share/doc/wmcterm/"
+    install -Dm 0644 docs/linux-v0.2.0-rc.1-release-audit.md "$payload/share/doc/wmcterm/docs/linux-v0.2.0-rc.1-release-audit.md"
     install -m 0644 vendor/libghostty-vt-sys/LICENSE "$payload/share/doc/wmcterm/libghostty-vt-sys.LICENSE"
     install -m 0644 vendor/portable-pty/LICENSE.md "$payload/share/doc/wmcterm/portable-pty.LICENSE"
+    install -m 0644 assets/fonts/MapleMonoNormal-NF-unhinted/LICENSE.txt "$payload/share/doc/wmcterm/Maple-Mono.LICENSE"
+    cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu |
+        python3 scripts/release-license-inventory.py "$payload/share/doc/wmcterm"
+    ghostty_pin="$(sed -n 's/^const GHOSTTY_COMMIT: &str = "\([^"]*\)";/\1/p' vendor/libghostty-vt-sys/build.rs)"
+    install -m 0644 packaging/linux/ghostty.LICENSE "$payload/share/doc/wmcterm/Ghostty.LICENSE"
+    printf '%s\n' "$ghostty_pin" > "$payload/share/doc/wmcterm/Ghostty-revision"
     install -m 0644 integrations/skills/wmcterm/SKILL.md "$payload/share/wmcterm/SKILL.md"
     install -m 0755 scripts/update-agent-integration.sh "$payload/share/wmcterm/update-agent-integration"
     printf '%s\n' "$id" > "$payload/BUILD_ID"
@@ -59,7 +66,7 @@ if [ "$mode" != --windows ]; then
     rm -- "$deb_root/usr/share/systemd/wmctermd.service"
     cat >"$deb_root/DEBIAN/control" <<CONTROL
 Package: wmcterm
-Version: $version
+Version: $deb_version
 Section: utils
 Priority: optional
 Architecture: amd64
@@ -69,8 +76,16 @@ Recommends: git, bubblewrap, libnotify-bin, xdg-utils
 Maintainer: wmcterm contributors
 Description: GPU terminal workspace and local orchestration service
 CONTROL
+    (cd "$deb_root" && find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 md5sum > DEBIAN/md5sums)
     dpkg-deb --root-owner-group --build "$deb_root" "$dist_dir/wmcterm_${id}_amd64.deb"
     (cd "$dist_dir" && sha256sum "wmcterm_${id}_amd64.deb" > "wmcterm_${id}_amd64.deb.sha256")
+    {
+        printf 'Workspace %s\nDebian %s\nCommit %s\n\n' "$version" "$deb_version" "$commit"
+        printf '%s\n' 'User archive files'
+        tar -tzf "$archive"
+        printf '\n%s\n' 'Debian files and modes'
+        dpkg-deb -c "$dist_dir/wmcterm_${id}_amd64.deb"
+    } > "$dist_dir/wmcterm-$id-linux-x86_64.files.txt"
 fi
 
 [ "$mode" != --linux ] || exit 0
@@ -82,6 +97,7 @@ x86_64-w64-mingw32-strip target/x86_64-pc-windows-gnu/release/wmcterm-gui.exe
 
 makensis \
     -DVERSION="$version" \
+    -DPRODUCT_VERSION="${version%%-*}.0" \
     -DSOURCE_EXE="$project_root/target/x86_64-pc-windows-gnu/release/wmcterm.exe" \
     -DSOURCE_GUI_EXE="$project_root/target/x86_64-pc-windows-gnu/release/wmcterm-gui.exe" \
     -DPRODUCT_ICON="$project_root/assets/icons/icon.ico" \

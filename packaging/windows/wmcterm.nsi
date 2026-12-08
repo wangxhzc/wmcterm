@@ -8,7 +8,10 @@ ${Using:StrFunc} UnStrRep
 !include "x64.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.1.0"
+  !error "VERSION must match the Cargo workspace version"
+!endif
+!ifndef PRODUCT_VERSION
+  !error "PRODUCT_VERSION must be a four-part Windows version"
 !endif
 !ifndef SOURCE_EXE
   !error "SOURCE_EXE must point to wmcterm.exe"
@@ -33,7 +36,7 @@ SetCompressor /SOLID lzma
 Icon "${PRODUCT_ICON}"
 UninstallIcon "${PRODUCT_ICON}"
 BrandingText "wmcterm"
-VIProductVersion "0.1.0.0"
+VIProductVersion "${PRODUCT_VERSION}"
 VIAddVersionKey /LANG=1033 "ProductName" "wmcterm"
 VIAddVersionKey /LANG=1033 "FileDescription" "wmcterm installer"
 VIAddVersionKey /LANG=1033 "FileVersion" "${VERSION}"

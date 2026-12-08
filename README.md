@@ -803,6 +803,29 @@ GUI. To inspect the actual GUI adapter and backend, run
 the `wmcterm_adapter` line on stderr. The base service starts with dispatch
 off, and the package installer leaves service startup to the operator.
 
+### Debian release candidate
+
+The Linux release candidate is `v0.2.0-rc.1` in the CLI and
+`0.2.0~rc.1` in Debian package metadata. Verify the downloaded Debian
+package with its matching `.sha256`, then install it with
+`sudo apt install ./wmcterm_…_amd64.deb`. The package installs both
+executables in `/usr/bin` and a user unit in `/usr/lib/systemd/user`.
+Start and stop the daemon with the user-level commands above. The Debian
+unit already uses `/usr/bin/wmctermd`.
+
+For a Debian upgrade, stop the user unit, back up the data, then install
+the replacement package. For a binary rollback, stop the unit and install
+the previous local package with `apt install --allow-downgrades` after
+checking database compatibility. If installation was interrupted, reinstall
+the verified package and check `dpkg --audit` before restarting the user
+unit. To uninstall, stop the unit and remove the package with
+`sudo apt remove wmcterm`. The application data and dedicated account
+remain in the user's data directory.
+
+See the [candidate release audit](docs/linux-v0.2.0-rc.1-release-audit.md)
+and [release notes](packaging/linux/RELEASE-NOTES.md) for host requirements
+and production release status.
+
 ### Backup, upgrade and recovery
 
 Stop the service before maintenance. Use a new destination in a private parent

@@ -25,7 +25,7 @@ libghostty-vt-sys = { path = "vendor/libghostty-vt-sys" }
 portable-pty = { path = "vendor/portable-pty" }
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0-rc.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.90"
@@ -43,7 +43,7 @@ libghostty-vt = { version = "0.2.1", default-features = false }
 pollster = "0.4"
 portable-pty = "0.9"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 sys-locale = "0.3.2"
 thiserror = "2"
 toml = "0.9"

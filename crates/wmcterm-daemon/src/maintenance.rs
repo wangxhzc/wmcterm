@@ -244,7 +244,7 @@ fn backup(root: &Path, destination: &Path, include_gui_config: bool) -> Result<V
     let schema = integrity(&db)?;
     let db_path = stage.0.join("state.db");
     new_file(&db_path)?;
-    db.backup(rusqlite::DatabaseName::Main, &db_path, None)?;
+    db.backup(rusqlite::MAIN_DB, &db_path, rusqlite::backup::NO_PROGRESS)?;
     let mut file = private_file(&db_path)?;
     let (bytes, sha256) = checksum(&mut file)?;
     file.sync_all()?;

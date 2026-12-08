@@ -1,25 +1,17 @@
-# Linux 发布候选说明
+# wmcterm v0.2.0-rc.1 · Linux x86_64
 
-## 验收环境和兼容性
+本地发布候选以 Ubuntu 22.04 为验证环境，提供原生 GPU 终端、独立用户级 daemon、项目与 Git Worktree、单 Agent、五角色串行工作流、并行编排、工件、项目 Test Recipe、不可变 Diff、代码审查和人工 Gate。真实生产 ChatGPT 每个专用账户有一个活动 App Server 槽位。本机 SSE 佐证并行 Runner 能力。
 
-| 组件 | 支持及验证范围 |
+| 组件 | 版本或范围 |
 | --- | --- |
-| Linux x86_64 | Ubuntu 22.04.5 LTS。桌面入口由系统运行，终端采用原生 wgpu。命令行和 daemon 可在无桌面环境运行 |
-| daemon 数据 | SQLite schema 1–10 可由当前 daemon 向前迁移。P4 和本候选均写入 schema 10。备份格式 1 |
-| daemon IPC | 协议 1.0，同一 Linux UID |
-| 后台 Provider | 生产使用固定 Codex 0.174.0、专用账户、bubblewrap、systemd 用户级服务和 cgroup v2 |
-| Windows / macOS | 既有终端平台路径保留。P5 后台服务、平台沙箱和原生安装验收分别跟踪 |
+| Linux 二进制 | `wmcterm 0.2.0-rc.1` 和 `wmctermd 0.2.0-rc.1` |
+| Debian 包版本 | `0.2.0~rc.1` |
+| 数据与服务协议 | SQLite schema 10，备份格式 1，IPC 1.0 |
+| Codex | 固定 0.174.0，独立 `CODEX_HOME`、普通 UID 和 cgroup v2 |
+| Windows、macOS | 后台 Agent 生产准入关闭 |
 
-## 文件及依赖
+两个包均包含 Release 二进制、桌面资源、用户服务、Agent Skill、变更记录和许可证。外部 `.sha256` 校验下载文件，tar.gz 的 `SHA256SUMS` 校验安装输入，Debian 使用 `dpkg --verify wmcterm` 校验已安装文件。依赖锁文件和第三方许可清单随包提供。运行已安装的程序使用系统 libc、GPU 驱动及桌面会话。Git 支持项目操作，Python 3 用于集成安装辅助脚本。
 
-发布包提供 `wmcterm`、`wmctermd`、桌面入口、图标、用户服务模板、安装脚本、Agent Skill、依赖锁文件和 `SHA256SUMS`。Ubuntu 22.04 构建使用系统 libc、libgcc、GPU 驱动、桌面会话和字体。Git 是项目与 Worktree 前置依赖。生产后台运行需要 bubblewrap、满足委托条件的 systemd 用户服务和官方 Codex。使用 Skill 安装辅助脚本时需要 Python 3。应用许可为 MIT 或 Apache-2.0，第三方依赖版本以包内 Cargo.lock 为准，第三方组件沿用各自许可。
+用户级归档使用 `./manage.sh install` 和可选的 `./manage.sh install-service`。Debian 支持 `apt install ./<package>.deb`。两种方式均由用户显式启动 daemon。升级前停止用户服务并备份。卸载保留应用数据、Git 工作区和专用认证配置。恢复需要原数据路径和可识别的原 Git 仓库，结果包含暂停状态和生产重新准入标记。另备份仓库对象和 Worktree 文件。详见随包 `README.md`。
 
-外部 `.sha256` 用于校验下载内容。包内摘要用于校验安装文件。公开发行和签名由正式发布流程管理。
-
-## 管理变更
-
-- 用户级安装使用版本目录和原子发布指针。升级前备份应用数据库，卸载保留数据、认证、配置和回滚版本。
-- 备份记录持久化数据、Git 身份和受管引用信息。原始仓库、Worktree 文件及 Git 对象由用户的存储备份管理。
-- 恢复执行数据库、工件和 Git 核查，恢复后 Scheduler 暂停。
-- 结构化诊断输出服务版本和数值统计，详细业务查询继续使用对应 CLI。
-- 服务日志进入 systemd journal，模板配置速率限制。轮转及保留空间由宿主 journald 策略管理。
+候选生产派发默认关闭。正式推广待验证修复版 Ubuntu bubblewrap 与内嵌 Ghostty 安全修补。候选仅用于隔离验收。诊断日志通过用户 systemd journal 管理，数据保留依照既有 Transcript、工件和未决证据策略。
