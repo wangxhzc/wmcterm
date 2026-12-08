@@ -130,3 +130,8 @@ P4 已验收工作流目录、主 Worktree 串行 DAG、原生依赖视图和普
 ### P4 项目配方、文件工件与重跑
 
 项目测试配方以不可变修订发布，由可信 Worker 在冻结候选内执行。文件工件随测试结算事务写入 SQLite，消费校验同候选及声明的依赖。选择性重跑先预览依赖闭包，确认后创建新批次。真实本机 SSE、后台 Release GUI 和物理 GPU 输入回执专项的实际证据见 [P4 收口复验](agent-orchestration-tasks.md#p4-收口复验)。Linux 单用户 P4 已按批准范围结项。当前保留单账户单 App Server，未来增强和输入延迟观测作为后续事项。
+
+
+### P5 Linux 发布候选
+
+P5-01 与 P5-03 的 Linux 范围完成发布候选验收。交付用户级安装包、同源 Debian 包、systemd 用户服务、诊断和 SQLite 一致性备份。下一阶段由用户确定版本、发布及原生平台验收范围。Windows GNU 交叉检查通过，Windows 与 macOS 的原生运行和后台准入分别跟踪。Tracker 保留为可选事项。 [P5 实际验收矩阵](agent-orchestration-tasks.md#p5-linux-发布候选验收)

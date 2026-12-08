@@ -341,6 +341,30 @@ Linux 首批实现基于 `a23d6fd`，目录与编译器提交 `b660c8e`，串行
 | P5-05 | macOS GUI/IPC 与后台能力验证 | P2-09、P0-03 | 真实 macOS 记录 launchd/peer UID/APFS/原生终端。仅在沙箱及写者清理门达标时开启对应后台能力 |
 
 
+### P5 Linux 发布候选验收
+
+产品实现提交 `dc900c8`，基线 `c8ea0e3`。宿主为 Ubuntu 22.04.5 LTS x86_64。候选沿用源码包版本 0.1.1，构建标识为 `0.1.1-dc900c8a0744`。迁移 0001–0010 保持原样，schema 仍为 10。
+
+| 任务 | 当前状态 | 实际证据 |
+| --- | --- | --- |
+| P5-01 | Linux 发布候选通过 | 在独立 HOME 中校验并安装 tar 包。用 P4 原版 daemon 生成库，使用候选 daemon 读取。验证前台和用户服务、备份、升级、二进制回滚、同根恢复、故障拒绝、恢复后生产准入标记、GUI 设置及卸载数据保留 |
+| P5-02 | Windows GNU 交叉编译通过，原生验收待安排 | Linux 宿主使用本地固定 Ghostty 源及 Zig 缓存通过 `cargo check`。后续需真实 Windows 验证 ConPTY、同用户 Named Pipe ACL、Job Object、reparse point、后台隔离和安装 |
+| P5-03 | Linux 发布候选通过 | Release CLI、IPC 能力探测、脱敏诊断、Skill、用户和运维文档与发布包一致。本机 Fake Provider、真实 Codex SSE、原生 Release GUI 和终端回归通过 |
+| P5-04 | 可选，留待单独确定 | Tracker 适配属于后续范围，继续沿用已批准的本地准入、幂等和版本约束 |
+| P5-05 | 原生平台验证待安排 | 当前宿主无 macOS 和 Apple SDK。后续需真实 macOS 验证 LaunchAgent、peer identity、APFS、工具隔离、进程生命周期与原生图形 |
+
+- 路径 `target/dist/p5` 保存 tar.gz、DEB 和各自 SHA-256。tar.gz 实际完成用户级安装。DEB 完成摘要、临时目录解包、二进制执行及桌面入口和用户 unit 布局核查，系统级安装留给正式分发环境。
+- 用户 unit `wmcterm-verify-p5-unit-1796701310.service` 实际启动、优雅停止、重启和清理 IPC。普通用户资源专项 `wmcterm-verify-p5-host-1796701311.service` 返回 CPU `20000 100000`、Memory `33554432`、PIDs `8`。验收使用独立目录和运行时链接，未修改日常服务配置。
+- `wmcterm-verify-p5-release-1796701420.service` 用安装后的 Release 二进制完成真实本机 Codex 0.174.0、原生 GUI、五角色、Test Recipe、二进制工件、Diff、Review 和人工批准。恢复后继续查询原工件及批准历史。该 SQLite 备份为 995,328 字节，恢复暂停 Scheduler，生产启动须重新确认。
+- 安装专项拒绝破损包、损坏备份、未知 schema、迁移校验失败、Git 目录身份变化、未决外部操作和已有数据库槽。备份先持有 daemon 锁，故障退出保留原数据。SQLite 伴随文件跟随源数据库成组封存。
+- `cargo fmt --all -- --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings`、两个 Release 构建、Workspace Test（506 通过、0 失败、4 个默认忽略）、P1/P2/P3/P4、UI、Runtime Control 和 Window State 回归通过。四个默认忽略用例涉及的协议、审查、资源控制和进程树清理分别由本轮真实 Codex、用户服务资源试验和运行中断回归取证。
+- 生产派发默认关闭。实际在线单 Agent 证据继续沿用已验收的 P2 记录，本轮模型通信使用本机 SSE。归档不包含认证、Git 对象、Worktree 文件、宿主服务覆盖或外部业务副作用；可选 GUI 配置由操作员明确选择。未决外部效果和无法核实的仓库身份仍需人工协调。
+
+安装产物通过 Intel UHD 730 Vulkan、后台 Mutter/Xwayland 的 30 秒暖机持续终端测试，1,237 帧，CPU 帧工作 p95 3.224 ms、p99 3.400 ms，峰值 RSS 115.2 MiB。固定 P2 对照仍为 7.421 ms，P4 混合负载的已批准数据继续有效。首轮样本 p95 3.112 ms，脚本在清理测试专用 GVFS 挂载时退出非零。清理该挂载并在测试会话关闭 GVFS FUSE 后复验退出 0，最终临时安装已卸载，测试数据仍在。 [物理 GPU 原始数据](benchmarks/p5-installed-physical-gpu.json) · [Release 人工门](screenshots/p5/release-gate.png) · [Release 文件工件](screenshots/p5/release-artifact.png)
+
+复验命令 `WMCTERM_DIST_DIR="$PWD/target/dist/p5" CARGO_NET_OFFLINE=true scripts/package-release.sh --linux`。解包后运行 `python3 -B scripts/orchestration-package-smoke.py EXTRACTED_RELEASE --baseline-daemon P4_WMCTERMD`。真实 SSE 运行 `scripts/orchestration-workflow-smoke.py --unit UNIT --cli INSTALLED_WMCTERM --daemon INSTALLED_WMCTERMD --codex /usr/local/node/bin/codex --screenshots DIR --backup-roundtrip`，使用私有网络、三个控制器委托和后台 Xvfb。 [发布验收记录](benchmarks/p5-linux-productization.txt) · [安装及恢复说明](../README.md#linux-release-installation-and-administration)
+
+
 ## 能力与验收索引
 
 | 需求 | 实现主任务 | 收口验收 |

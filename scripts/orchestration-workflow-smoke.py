@@ -646,7 +646,11 @@ id = "review"''').replace('needs = ["test", "review"]', 'needs = ["test", "verif
                                 bundle=root / "workflow-backup"
                                 subprocess.run([options.daemon,"backup",bundle],env=env,check=True)
                                 database=root / "data" / "state.db"
-                                database.rename(root / "retained-original.db")
+                                retained = root / "retained-original"
+                                retained.mkdir(mode=0o700)
+                                for name in ("state.db","state.db-wal","state.db-shm","state.db-journal"):
+                                    if (database.parent / name).exists():
+                                        (database.parent / name).rename(retained / name)
                                 subprocess.run([options.daemon,"restore",bundle,"--confirm"],env=env,check=True)
                                 assert (database.parent / "restore-hold").is_file()
                                 subprocess.run([options.daemon,"acknowledge-restore","--confirm"],env=env,check=True)

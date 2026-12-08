@@ -1,0 +1,112 @@
+Product source dc900c8; native Ubuntu 22.04.5 x86_64
+PASS: packaged install, foreground IPC, P4 state, offline backup, binary upgrade/rollback, malformed and divergent restore rejection, GUI settings and retained data
+
+Packaged workflow, GUI, backup and restore
+Running as unit: wmcterm-verify-p5-release-1796701420.service
+PASS: TOML validation, published revisions, diagnostics, immutable Agent pins, revocation and service restart
+PASS: Release native Workflow selection, enqueue, dependency view and gate decision
+PASS: trusted Integration produced a fixed-OID candidate without changing source refs
+PASS: branch writers receive separate provisioned Worktrees on the formal scheduler
+PASS: restart preserves paused branch reservations; cancelling settles them without dispatching Git
+PASS: Release daemon, four real Codex Runs including two simultaneous writers, scoped tools, durable gate across restart and local SSE
+PASS: conflicting Git changes block the gate and preserve both source commits and Integration checkout
+PASS: operator conflict lease survives SIGKILL, rejects stale revision and symlink, and publishes fresh resolved candidate
+PASS: explicit selective retry reuses the attested plan and reruns candidate validation
+PASS: serial_review validates the plan, executes a Git check and runs real Codex review on the same candidate
+PASS: explicit selective retry reuses the attested plan and reruns candidate validation
+PASS: parallel_review validates the plan, executes a Git check and runs real Codex review on the same candidate
+{"backup_format":1,"bytes":995328,"schema":10,"sha256":"50f6ed7843b0fffbb7fdc487fd9f3659c8b8b153b88ac49f3a9f61bde2d9a18a"}
+{"requires_explicit_production_start":true,"restored":true,"scheduler_paused":true,"schema":10}
+{"restore_acknowledged":true,"scheduler_paused":true}
+PASS: release backup and restore preserve binary Artifact, Test Recipe report and approved candidate history
+PASS: isolated project recipes, required and optional results, timeout, binary file transfer and candidate-bound approval
+PASS: SIGKILL after mounted output write leaves no published file artifact and blocks retry
+{"errno":null,"operation":"workflow_check_settle","run_id":null,"sqlite_code":1811}
+PASS: file settlement SQL abort rolls back the report, node completion, artifact and downstream dispatch
+PASS: daemon SIGKILL during a real Workflow Turn preserves uncertainty and lease, blocks downstream and retry
+PASS: real parallel partial SIGKILL preserves successful commit artifact, uncertain sibling lease and pending Integration
+PASS: daemon SIGKILL with two active Codex scopes retains both write leases
+Finished with result: success
+Main processes terminated with: code=exited/status=0
+Service runtime: 1min 45.691s
+CPU time consumed: 1min 1.065s
+
+Packaged P2 runtime regression
+Running as unit: wmcterm-verify-p5-runtime-1796701334.service
+PASS: partial requests from slow clients do not block a separate IPC connection
+PASS: real Codex tool, file and model/tool network separation, process exit and lease release
+PASS: real Codex approval through daemon persisted request, CLI decline, provider resolution
+GUI window ready in 0.10s
+Error: invalid_state: permission expansion is unavailable (-32015): {"name":"invalid_state","retryable":false}
+PASS: real Codex received a bounded approval; subsequent tool still isolated and outside grant denied
+PASS: positive approval expiring before wire send becomes a denial
+Error: revision_conflict (-32013): {"name":"revision_conflict","retryable":false}
+PASS: real Codex structured input, persisted CLI answer and stale reply rejection
+GUI window ready in 0.11s
+GUI window ready in 0.11s
+PASS: real Codex approval survives GUI exit and is resolved in the reopened native GUI
+PASS: real Codex approval deadline sends a persisted decline and resolves
+PASS: approval confirmation storage failure retains uncertain request and lease even with a clean Worktree
+PASS: failure before durable approval send does not dispatch the response
+GUI window ready in 0.11s
+PASS: real Codex continued in one Session and finished through native GUI
+PASS: actual Codex cumulative usage accounts two Turns without double counting
+GUI window ready in 0.11s
+PASS: daemon interrupted a specific active Codex Turn
+GUI window ready in 0.10s
+PASS: active real Codex task cancellation persists and settles
+PASS: real stalled Codex honors the Run deadline and clears the cgroup
+PASS: Codex Turn completed and budget overshoot persisted independently; no second Turn
+PASS: abrupt App Server loss quarantines the real Run and preserves its lease
+PASS: real runner spawn evidence failure clears the process scope before any Turn and retains the lease
+PASS: failure before durable Turn creation does not reach the model and keeps the lease
+Error: ambiguous_external_effect (-32019): {"name":"ambiguous_external_effect","retryable":false}
+PASS: dirty evidence blocks reconciliation; verified clean baseline and explicit decision allow a new Execution
+PASS: real tool effect persists after injected SQLite completion failure; lease remains held
+Error: Connection refused (os error 111)
+Error: Connection refused (os error 111)
+Error: Connection refused (os error 111)
+Error: Connection refused (os error 111)
+PASS: separate release-daemon unit proved scope cleanup, preserved history and explicitly released the lease
+PASS: SIGKILL of daemon with real Codex in active Turn, scope cleanup, uncertain lease retained
+GUI window ready in 0.10s
+GUI window ready in 0.11s
+PASS: native GUI created a draft; daemon retained it across GUI restart
+Finished with result: success
+Main processes terminated with: code=exited/status=0
+Service runtime: 1min 18.833s
+CPU time consumed: 43.256s
+
+Windows GNU cross-check with pinned local Ghostty a887df42c56f6de86c0fe6da9c4eeca37931e083
+warning: unused dependency `libc`
+  --> crates/wmcterm-git/Cargo.toml:10:1
+   |
+10 | libc = "0.2"
+   | ^^^^^^^^^^^^
+   |
+help: consider removing the dependency on `libc`
+warning: `wmcterm-git` (manifest) generated 2 warnings
+warning: unused dependency `wmcterm-agent`
+  --> crates/wmcterm-ipc/Cargo.toml:12:1
+   |
+12 | wmcterm-agent = { path = "../wmcterm-agent" }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `wmcterm-agent`
+warning: `wmcterm-ipc` (manifest) generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 44.09s
+
+Packaged systemd user-unit template
+wmcterm-verify-p5-unit-1796701310.service: start, graceful stop, restart and IPC socket removal passed
+wmcterm-verify-p5-host-1796701311.service: CPU 20000 100000, Memory 33554432, PIDs 8, UID 1000; exit 0
+
+Packaged physical GPU terminal benchmark
+Mutter/Xwayland; Intel UHD Graphics 730; Vulkan; 180 lines/s; 30.010 s; 1237 frames
+p50 2.283 ms; p95 3.224 ms; p99 3.400 ms; peak RSS 115.2 MiB
+The first measurement completed with p95 3.112 ms but exited nonzero during test GVFS mount cleanup.
+The test-only mount was removed and the repeat completed with exit 0. Uninstall retained the test state database.
+
+Package SHA-256
+22b2f066c49827f18997c4a9f6ef53944797d70f54d4caed5fa68018b0563f8f  wmcterm-0.1.1-dc900c8a0744-linux-x86_64.tar.gz
+c8f57708bb9bc5790947ea54551c98da19c87e7b0e01b2d98616d1529e17b817  wmcterm_0.1.1-dc900c8a0744_amd64.deb

@@ -114,12 +114,17 @@ def exercise(bundle, work, baseline=None):
     command(upgraded / "manage.sh", "upgrade", archived)
     assert (cli.resolve().parents[1].name).endswith("-fixture-upgrade")
     assert archived.joinpath("manifest.json").is_file()
+    command(manager, "upgrade", work / "before-binary-rollback")
+    assert cli.resolve().parents[1].name == (bundle / "BUILD_ID").read_text().strip()
     assert sorted(p.name for p in archived.iterdir()) == ["manifest.json", "state.db"]
     restored = lambda path, fails=False: command(daemon, "restore", path, "--confirm", fails=fails)
     restored(archived, fails=True)
 
-    original = work / "preserved-original.db"
-    (data / "state.db").rename(original)
+    original = work / "preserved-original"
+    original.mkdir(mode=0o700)
+    for name in ("state.db", "state.db-wal", "state.db-shm", "state.db-journal"):
+        if (data / name).exists():
+            (data / name).rename(original / name)
     bad = work / "bad-backup"
     shutil.copytree(archived, bad)
     with (bad / "state.db").open("ab") as changed:
@@ -141,6 +146,14 @@ def exercise(bundle, work, baseline=None):
 
     restored(change_database("unsupported-schema", "PRAGMA user_version=99"), fails=True)
     restored(change_database("checksum-mismatch", "UPDATE schema_migrations SET checksum='changed' WHERE version=10"), fails=True)
+    restored(change_database("unresolved", """INSERT INTO operation_intents
+        VALUES ('unknown','worktree.create','worktree','unknown','old',NULL,'uncertain','{}',NULL,0,0)"""), fails=True)
+    moved = work / "moved-repo"
+    repo.rename(moved)
+    try:
+        restored(archived, fails=True)
+    finally:
+        moved.rename(repo)
     assert not (data / "state.db").exists()
     assert json.loads(restored(archived))["scheduler_paused"]
     process = start(daemon)
@@ -156,8 +169,8 @@ def exercise(bundle, work, baseline=None):
     assert not (data / "restore-hold").exists()
     command(upgraded / "manage.sh", "uninstall")
     assert not cli.exists() and not daemon.exists()
-    assert (data / "state.db").is_file() and original.is_file()
-    print("PASS: packaged install, foreground IPC, offline backup, atomic upgrade, malformed restore rejection, recovery and retained data")
+    assert (data / "state.db").is_file() and (original / "state.db").is_file()
+    print("PASS: packaged install, foreground IPC, P4 state, offline backup, binary upgrade/rollback, malformed and divergent restore rejection, GUI settings and retained data")
 
 
 if __name__ == "__main__":

@@ -124,7 +124,8 @@ def virtual_display(root):
     for path in (home, runtime):
         path.mkdir(mode=0o700)
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "XDG_RUNTIME_DIR": str(runtime),
-           "GSETTINGS_BACKEND": "memory", "LC_ALL": "C.UTF-8", "GNOME_SHELL_SESSION_MODE": "gnome"}
+           "GSETTINGS_BACKEND": "memory", "LC_ALL": "C.UTF-8", "GNOME_SHELL_SESSION_MODE": "gnome",
+           "GVFS_DISABLE_FUSE": "1"}
     logfile = display / "mutter.log"
     try:
         with logfile.open("w") as output, subprocess.Popen([
