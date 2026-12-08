@@ -808,10 +808,10 @@ GUI. To inspect the actual GUI adapter and backend, run
 the `wmcterm_adapter` line on stderr. The base service starts with dispatch
 off, and the package installer leaves service startup to the operator.
 
-### Debian release candidate
+### Debian package
 
-The Linux release candidate is `v0.2.0-rc.2` in the CLI and
-`0.2.0~rc.2` in Debian package metadata. Verify the downloaded Debian
+Linux v0.2.0 is the first public preview of the single-user AI Agent platform.
+Both binaries and Debian package metadata report `0.2.0`. Verify the downloaded Debian
 package with its matching `.sha256`, then install it with
 `sudo apt install ./wmcterm_…_amd64.deb`. The package installs both
 executables in `/usr/bin` and a user unit in `/usr/lib/systemd/user`.
@@ -827,7 +827,7 @@ unit. To uninstall, stop the unit and remove the package with
 `sudo apt remove wmcterm`. The application data and dedicated account
 remain in the user's data directory.
 
-See the [candidate release audit](docs/linux-v0.2.0-rc.2-release-audit.md)
+See the [v0.2.0 release audit](docs/linux-v0.2.0-release-audit.md)
 and [release notes](packaging/linux/RELEASE-NOTES.md) for host requirements
 and production release status.
 

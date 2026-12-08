@@ -1,17 +1,23 @@
-# wmcterm v0.2.0-rc.2 · Linux x86_64
+# wmcterm v0.2.0 · Linux 单用户平台预览版
 
-本地发布候选以 Ubuntu 22.04 为验证环境，提供原生 GPU 终端、独立用户级 daemon、项目与 Git Worktree、单 Agent、五角色串行工作流、并行编排、工件、项目 Test Recipe、不可变 Diff、代码审查和人工 Gate。真实生产 ChatGPT 每个专用账户有一个活动 App Server 槽位。本机 SSE 佐证并行 Runner 能力。
+这是 wmcterm AI Agent 工程平台的首个正式预览版本，发布目标为 Linux x86_64，验收环境为 Ubuntu 22.04.5。两个安装包均包含原生 GPU 终端、独立用户级 daemon、桌面入口、用户服务模板、Agent Skill、第三方许可及依赖清单。两个二进制和 Debian 元数据均使用版本 `0.2.0`。
 
-| 组件 | 版本或范围 |
-| --- | --- |
-| Linux 二进制 | `wmcterm 0.2.0-rc.2` 和 `wmctermd 0.2.0-rc.2` |
-| Debian 包版本 | `0.2.0~rc.2` |
-| 数据与服务协议 | SQLite schema 10，备份格式 1，IPC 1.0 |
-| Codex | 固定 0.174.0，独立 `CODEX_HOME`、普通 UID 和 cgroup v2 |
-| Windows、macOS | 后台 Agent 生产准入关闭 |
+- **项目与运行**：注册项目、创建受管 Git Worktree、后台运行 Codex Task，查看 Transcript、处理请求并协调异常。
+- **工作流与审查**：五角色串行工作流、独立 Worktree 并行编排、UTC 周期调度、工件传递、受控 Git 汇合、Test Recipe、冻结 Diff、只读 AI Reviewer 及人工 Gate。
+- **生产边界**：后台派发默认关闭。普通用户在能力检查通过后显式启用。每个专用 ChatGPT 账户最多一个活动 App Server。多 Agent 并行受 Provider 能力及账户容量约束。本机 SSE 覆盖独立 Runner 并行。
+- **支持范围**：Linux 单用户 P0–P4 已完成，P5 Linux 产品化通过。Windows GNU 有交叉编译记录，Windows 与 macOS 原生运行及后台 Agent 准入尚未验收。外部 Tracker 尚未实现。
 
-两个包均包含 Release 二进制、桌面资源、用户服务、Agent Skill、变更记录和许可证。外部 `.sha256` 校验下载文件，tar.gz 的 `SHA256SUMS` 校验安装输入，Debian 使用 `dpkg --verify wmcterm` 校验已安装文件。依赖锁文件和第三方许可清单随包提供。运行已安装的程序使用系统 libc、GPU 驱动及桌面会话。Git 支持项目操作，Python 3 用于集成安装辅助脚本。
+## 安全与兼容性
 
-用户级归档使用 `./manage.sh install` 和可选的 `./manage.sh install-service`。Debian 支持 `apt install ./<package>.deb`。两种方式均由用户显式启动 daemon。升级前停止用户服务并备份。卸载保留应用数据、Git 工作区和专用认证配置。恢复需要原数据路径和可识别的原 Git 仓库，结果包含暂停状态和生产重新准入标记。另备份仓库对象和 Worktree 文件。详见随包 `README.md`。
+Ghostty 滚动清屏内存安全修复回移至固定的 libghostty-vt。包内 Bubblewrap 0.13.1 来自校验过的上游源码，以普通用户身份运行。daemon 校验并执行密封副本，运行时缺失、替换、权限异常或宿主探测失败时关闭派发。系统 Bubblewrap 保留原有路径。
 
-候选生产派发默认关闭。Ghostty 补丁回移至固定终端源码。两个包附带从已校验上游源码构建的 Bubblewrap 0.13.1、许可、对应源码归档和摘要；诊断检查实际运行时。daemon 对运行时身份、摘要或宿主探测失败封闭处理。发布审核和验收范围见随包审计。诊断日志通过用户 systemd journal 管理，数据保留依照既有 Transcript、工件和未决证据策略。
+RC 安全审计保留三个 Bubblewrap 上游 Python tmpfs 框架失败记录。独立 C 验证已经通过。已确认的宿主范围为 Ubuntu 22.04.5、Linux 6.8。生产还需要专用 Codex 0.174.0、systemd 用户服务、控制器委托及受信模型路由。详见包内及仓库的 [安全审计](../../docs/linux-v0.2.0-release-audit.md)。
+
+## 安装、升级和恢复
+
+1. 将包与对应 `.sha256` 放在同一目录，运行 `sha256sum -c` 校验。用户级归档使用 `./manage.sh install`，可选 `./manage.sh install-service`。Debian 使用 `sudo apt install ./<package>.deb`。
+2. 运行 `wmctermd doctor`。通过 `systemctl --user start wmctermd.service` 启动服务，使用 `wmcterm service status` 查询。用户私有数据与账户由应用目录保管。
+3. 升级前停止服务并备份。用户归档用新版本的 `./manage.sh upgrade BACKUP_DIRECTORY`，Debian 用本地包升级。二进制回滚使用上一兼容版本，必要时恢复匹配的数据库备份。卸载保留用户数据及专用认证目录。
+4. 业务备份覆盖 schema 10 的 SQLite、受管工件及 Git 身份和引用记录，备份格式为 1。Git 仓库对象、Worktree 文件与未提交修改需独立备份。普通备份排除认证凭据。恢复要求原数据根与可校验的 Git 身份，结束后 Scheduler 暂停，生产启动需要重新确认。
+
+[完整安装、账户配置和运维说明](../../README.md#linux-release-installation-and-administration)

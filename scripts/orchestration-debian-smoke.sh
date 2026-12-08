@@ -49,7 +49,7 @@ export WMCTERMD_DATA_DIR="$work/data"
 baseline_version="$(dpkg-deb -f "$base" Version)"
 candidate_version="$(dpkg-deb -f "$candidate" Version)"
 [[ "$baseline_version" =~ ^[0-9][0-9.]*([~][a-z0-9.]+)?$ ]]
-[[ "$candidate_version" =~ ^[0-9][0-9.]*[~]rc[.][0-9]+$ ]]
+[[ "$candidate_version" =~ ^[0-9][0-9.]*([~]rc[.][0-9]+)?$ ]]
 dpkg --compare-versions "$baseline_version" lt "$candidate_version"
 baseline_cli="${baseline_version/\~/-}"
 candidate_cli="${candidate_version/\~/-}"
