@@ -10,7 +10,6 @@ use std::{
 pub(crate) struct Setup {
     pub executable: String,
     pub port: String,
-    pub notice: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -100,8 +99,8 @@ fn field_path(path: &Path) -> Result<&str> {
         path.is_absolute()
             && value
                 .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c)),
-        "use an absolute executable path with letters, digits, /, ., _ or -"
+                .all(|c| c.is_ascii_alphanumeric() || b"/._-@".contains(&c)),
+        "use an absolute executable path with letters, digits, /, ., _, -, or @"
     );
     Ok(value)
 }
@@ -164,6 +163,22 @@ pub(crate) struct Status {
     pub account: Result<Option<bool>>,
 }
 
+pub(crate) fn validate(setup: &Setup) -> Result<()> {
+    let executable = Path::new(&setup.executable);
+    field_path(executable)?;
+    ensure!(executable.is_file(), "Codex executable is missing");
+    ensure!(
+        setup.port.parse::<u16>().is_ok_and(|port| port != 0),
+        "invalid loopback CONNECT port"
+    );
+    let report: Value = serde_json::from_str(&account("capabilities", setup, false)?)?;
+    ensure!(
+        report["provider"] == "codex",
+        "unsupported Codex executable"
+    );
+    Ok(())
+}
+
 pub(crate) fn status(setup: &Setup) -> Result<Status> {
     let state = property("ActiveState")?;
     let configured = managed_config(&drop_in()?).is_ok();
@@ -194,11 +209,7 @@ pub(crate) fn remembered(setup: &Setup) -> Setup {
     else {
         return setup.clone();
     };
-    Setup {
-        executable,
-        port,
-        ..setup.clone()
-    }
+    Setup { executable, port }
 }
 
 pub(crate) fn perform(operation: Operation, setup: &Setup) -> Result<String> {

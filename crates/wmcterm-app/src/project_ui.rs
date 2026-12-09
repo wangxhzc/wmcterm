@@ -4,6 +4,7 @@ use super::*;
 
 mod execution;
 mod execution_location;
+mod management;
 
 const PAGE_SIZE: usize = 16;
 const ROW: f32 = 30.0;
@@ -32,6 +33,7 @@ enum Page {
     Tasks,
     Trees,
     Workflows,
+    Runtime,
     Reviews,
     Settings,
     Register,
@@ -49,6 +51,16 @@ enum Field {
     Title,
     Priority,
     Spec,
+    Definition,
+    CodexExecutable,
+    CodexPort,
+    RuntimeConfirm,
+}
+
+impl Field {
+    fn multiline(self) -> bool {
+        matches!(self, Self::Spec | Self::Definition)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -71,12 +83,14 @@ enum Query {
     Directories(PathBuf),
     Operation(String),
     Reconcile(Box<Query>),
+    Manage(Box<management::Request>),
 }
 
 impl Query {
     fn read(&self) -> Result<Value, String> {
         match self {
             Self::Reconcile(query) => return query.read(),
+            Self::Manage(query) => return query.read(),
             Self::Directories(path) => {
                 let directory = path.canonicalize().map_err(|error| error.to_string())?;
                 let mut dirs = std::fs::read_dir(&directory)
@@ -134,7 +148,7 @@ impl Query {
             Self::Task(id) => ("task.get", json!({"task_id":id})),
             Self::Preview(path) => ("project.preview", json!({"path":path})),
             Self::Operation(id) => ("operation.get", json!({"operation_id":id})),
-            Self::Reconcile(_) | Self::Directories(_) => unreachable!(),
+            Self::Reconcile(_) | Self::Directories(_) | Self::Manage(_) => unreachable!(),
         };
         rpc(method, params)
     }
@@ -218,6 +232,7 @@ enum Action {
     ToggleRetryNode(String),
     RetryNodes,
     ReplayBrowserWrite,
+    Manage(management::Input),
 }
 
 #[derive(Default)]
@@ -280,6 +295,7 @@ pub(super) struct ProjectUi {
     action_scroll: usize,
     retry_nodes: Vec<String>,
     location_loaded: bool,
+    management: management::State,
 
     ticket: u64,
     loading: Vec<Ticket>,
@@ -332,6 +348,7 @@ impl Default for ProjectUi {
             action_scroll: 0,
             retry_nodes: Vec::new(),
             location_loaded: false,
+            management: management::State::default(),
 
             ticket: 0,
             loading: Vec::new(),
@@ -378,6 +395,10 @@ impl ProjectUi {
             Field::Title => &self.form.title,
             Field::Priority => &self.form.priority,
             Field::Spec => &self.form.spec,
+            Field::Definition => &self.management.document,
+            Field::CodexExecutable => &self.management.executable,
+            Field::CodexPort => &self.management.port,
+            Field::RuntimeConfirm => &self.management.confirm_text,
         }
     }
 
@@ -391,6 +412,10 @@ impl ProjectUi {
             Field::Title => &mut self.form.title,
             Field::Priority => &mut self.form.priority,
             Field::Spec => &mut self.form.spec,
+            Field::Definition => &mut self.management.document,
+            Field::CodexExecutable => &mut self.management.executable,
+            Field::CodexPort => &mut self.management.port,
+            Field::RuntimeConfirm => &mut self.management.confirm_text,
         }
     }
 
@@ -402,6 +427,10 @@ impl ProjectUi {
             }
             Field::ProjectSearch => self.catalog.scroll = 0,
             Field::TaskSearch => self.tasks.scroll = 0,
+            Field::Definition | Field::CodexExecutable | Field::CodexPort => {
+                self.management.changed(field);
+                self.invalidate_read();
+            }
             _ => {}
         }
     }
@@ -417,6 +446,12 @@ impl ProjectUi {
     }
 
     fn query_page(&mut self) {
+        if matches!(self.page, Page::Workflows | Page::Runtime) {
+            if let Some(query) = self.management.query(self.page, self.project.clone()) {
+                self.request(Query::Manage(Box::new(query)));
+            }
+            return;
+        }
         let Some(project) = self.project.clone() else {
             return;
         };
@@ -467,6 +502,14 @@ impl ProjectUi {
             self.notice = None;
         }
         match ticket.query {
+            Query::Manage(request) => {
+                self.management.apply(*request, result);
+                self.management
+                    .save_location(self.page, self.project.as_deref());
+                if self.catalog.items.is_empty() && self.catalog.cursor.is_none() {
+                    self.request(Query::Catalog { cursor: None });
+                }
+            }
             Query::Catalog { .. } => {
                 self.catalog.replace(result);
                 if self.project.is_none()
@@ -607,12 +650,20 @@ impl WmctermApplication {
         self.navigation_hover = None;
         if mode == MainMode::Project && !self.project_ui.location_loaded {
             self.project_ui.location_loaded = true;
-            if let Some((project, view)) = execution_location::load() {
+            if let Some((project, page, management)) = management::State::load_location() {
+                self.project_ui.project = project;
+                self.project_ui.management = management;
+                self.project_ui.go(page);
+                self.start_project_read();
+            } else if let Some((project, view)) = execution_location::load() {
                 self.project_ui.project = Some(project);
                 self.load_orchestration_view(view, None, false);
             }
         }
-        if mode == MainMode::Project && self.project_ui.catalog.items.is_empty() {
+        if mode == MainMode::Project
+            && self.project_ui.catalog.items.is_empty()
+            && !matches!(self.project_ui.page, Page::Workflows | Page::Runtime)
+        {
             self.project_ui.request(Query::Catalog { cursor: None });
             self.start_project_read();
         }
@@ -718,6 +769,9 @@ impl WmctermApplication {
                                 } else {
                                     state.query_page();
                                 }
+                            }
+                            method if management::is_write(method) => {
+                                management::apply_write(state, method, &value);
                             }
                             _ => {
                                 if state.detail["id"] == value["id"] {
@@ -836,6 +890,7 @@ impl WmctermApplication {
                         .cloned()
                         .unwrap_or_default();
                     state.project = Some(id.clone());
+                    state.management = management::State::default();
                     state.tasks = Listing::default();
                     state.trees = Listing::default();
                     state.tree_tasks.clear();
@@ -905,6 +960,7 @@ impl WmctermApplication {
                                     cursor: None,
                                 })
                         }
+                        method if management::is_write(method) => management::recheck(pending),
                         _ => Query::Project(value(&pending.params, "project_id").into()),
                     };
                     state.request(Query::Reconcile(Box::new(read)));
@@ -1239,6 +1295,9 @@ impl WmctermApplication {
                     }
                 }
             }
+            Action::Manage(input) => {
+                self.apply_management(input);
+            }
             Action::Compatibility(action) => {
                 self.orchestration_action(action);
                 return;
@@ -1371,7 +1430,7 @@ impl Paint<'_> {
         );
         if editor.text().is_empty() && !focused {
             self.text(area, placeholder, 13.0, self.muted);
-        } else if field == Field::Spec {
+        } else if field.multiline() {
             let cursor_line = editor.text()[..editor.cursor_byte()].matches('\n').count();
             let first = if focused {
                 cursor_line.saturating_sub(2)
@@ -1638,17 +1697,13 @@ impl WmctermApplication {
             p.button(
                 rect(8.0, h - 40.0, half, 29.0),
                 t("Service", "后台服务"),
-                Action::Compatibility(orchestration_browser::Action::Show(
-                    orchestration_browser::View::CodexSetup(production_setup::Setup::default()),
-                )),
+                Action::Page(Page::Runtime),
                 false,
             );
             p.button(
                 rect(sidebar / 2.0 + 3.0, h - 40.0, half, 29.0),
                 t("Scheduler", "调度器"),
-                Action::Compatibility(orchestration_browser::Action::Show(
-                    orchestration_browser::View::Projects,
-                )),
+                Action::Page(Page::Runtime),
                 false,
             );
         }
@@ -1666,6 +1721,8 @@ impl WmctermApplication {
         let title_x = x + if sidebar == 0.0 { 111.0 } else { 0.0 };
         let title = if p.state.page == Page::Register {
             t("Register project", "注册项目")
+        } else if p.state.page == Page::Runtime {
+            t("Runtime Control", "运行控制")
         } else if name != "—" {
             name
         } else {
@@ -1677,7 +1734,7 @@ impl WmctermApplication {
             22.0,
             p.foreground,
         );
-        if name != "—" && p.state.page != Page::Register {
+        if name != "—" && !matches!(p.state.page, Page::Register | Page::Runtime) {
             p.text(
                 rect(title_x, 79.0, w - title_x - 18.0, 20.0),
                 format!(
@@ -1820,36 +1877,8 @@ impl WmctermApplication {
             Page::Settings => paint_settings(&mut p, lang, x, top, width),
             Page::Tasks | Page::Reviews => paint_tasks(&mut p, lang, rect(x, top, width, h - top)),
             Page::Trees => paint_trees(&mut p, lang, rect(x, top, width, h - top)),
-            Page::Workflows => {
-                p.text(
-                    rect(x, top, width, 24.0),
-                    t(
-                        "Published workflow revisions are selected in each task.",
-                        "已发布的工作流修订在任务中选择。",
-                    ),
-                    14.0,
-                    p.foreground,
-                );
-                p.button(
-                    rect(x, top + 36.0, 120.0, 29.0),
-                    t("Open tasks", "打开任务"),
-                    Action::Page(Page::Tasks),
-                    false,
-                );
-                if let Some(project) = p.state.project.clone() {
-                    p.button(
-                        rect(x + 132.0, top + 36.0, 150.0, 29.0),
-                        t("Test recipes", "测试配方"),
-                        Action::Compatibility(orchestration_browser::Action::Show(
-                            orchestration_browser::View::TestRecipes {
-                                project,
-                                page: None,
-                            },
-                        )),
-                        false,
-                    );
-                }
-            }
+            Page::Workflows => management::paint(&mut p, lang, rect(x, top, width, h - top)),
+            Page::Runtime => management::runtime(&mut p, lang, rect(x, top, width, h - top)),
             Page::Execution => {
                 execution::paint(
                     &mut p,
@@ -1964,6 +1993,14 @@ impl WmctermApplication {
         }
         if let Some((mutation, en, zh)) = &p.state.confirmation {
             let area = rect((w - 420.0) / 2.0, (h - 137.0) / 2.0, 420.0, 137.0);
+            // The renderer draws text after rectangles. Remove covered scene text
+            // before adding the dialog so its buttons never share underlying glyphs.
+            p.blocks.retain(|block| {
+                block.left + block.width <= area.x
+                    || block.left >= area.x + area.width
+                    || block.top + block.height <= area.y
+                    || block.top >= area.y + area.height
+            });
             p.fill(area, p.line);
             p.fill(
                 rect(
@@ -2112,6 +2149,7 @@ impl WmctermApplication {
                     (&mut p.tasks.scroll, p.tasks.items.len().saturating_sub(1))
                 }
                 Page::Trees => (&mut p.trees.scroll, p.trees.items.len().saturating_sub(1)),
+                Page::Workflows | Page::Runtime => (&mut p.management.scroll, 128),
                 Page::Register if p.directory_picker.is_some() => (&mut p.scroll, 27),
                 _ => (&mut p.scroll, 5),
             }
@@ -2147,6 +2185,8 @@ impl WmctermApplication {
             let fields: &[Field] = match state.page {
                 Page::Register if state.directory_picker.is_none() => &[Field::Path, Field::Name],
                 Page::Settings => &[Field::Name, Field::Base, Field::Path],
+                Page::Workflows if state.management.has_editor() => &[Field::Definition],
+                Page::Runtime => &[Field::CodexExecutable, Field::CodexPort],
                 Page::Tasks
                     if state.task_open
                         && (state.task.is_null() || state.task["state"] == "draft") =>
@@ -2176,6 +2216,11 @@ impl WmctermApplication {
             return;
         }
         if let Some(field) = state.focus {
+            let source_before = matches!(
+                field,
+                Field::Definition | Field::CodexExecutable | Field::CodexPort
+            )
+            .then(|| state.editor(field).text().to_owned());
             if event.logical_key == Key::Named(NamedKey::Escape) {
                 state.editor_mut(field).clear_preedit();
                 state.focus = None;
@@ -2185,7 +2230,9 @@ impl WmctermApplication {
                 {
                     let _ = clipboard.set_text(text);
                 }
-                state.changed(field);
+                if source_before.as_deref() != Some(state.editor(field).text()) {
+                    state.changed(field);
+                }
             } else if matches!(&event.logical_key,Key::Character(key) if key.eq_ignore_ascii_case("v"))
                 && (self.modifiers.control_key() || self.modifiers.super_key())
             {
@@ -2205,9 +2252,15 @@ impl WmctermApplication {
                     Key::Named(NamedKey::Delete) => editor.delete(),
                     Key::Named(NamedKey::ArrowLeft) => editor.move_left_with_selection(shift),
                     Key::Named(NamedKey::ArrowRight) => editor.move_right_with_selection(shift),
+                    Key::Named(NamedKey::ArrowUp) if field == Field::Definition => {
+                        editor.move_definition_line(false, shift)
+                    }
+                    Key::Named(NamedKey::ArrowDown) if field == Field::Definition => {
+                        editor.move_definition_line(true, shift)
+                    }
                     Key::Named(NamedKey::Home) => editor.move_home_with_selection(shift),
                     Key::Named(NamedKey::End) => editor.move_end_with_selection(shift),
-                    Key::Named(NamedKey::Enter) if field == Field::Spec => {
+                    Key::Named(NamedKey::Enter) if field.multiline() => {
                         editor.insert_multiline("\n")
                     }
                     Key::Named(NamedKey::Space)
@@ -2231,7 +2284,8 @@ impl WmctermApplication {
                     Key::Named(
                         NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::Home | NamedKey::End
                     )
-                ) {
+                ) && source_before.as_deref() != Some(state.editor(field).text())
+                {
                     state.changed(field);
                 }
             }
@@ -2252,7 +2306,7 @@ impl WmctermApplication {
     pub(super) fn project_insert(&mut self, text: &str) {
         if let Some(field) = self.project_ui.focus {
             let editor = self.project_ui.editor_mut(field);
-            if field == Field::Spec {
+            if field.multiline() {
                 editor.insert_multiline(text);
             } else {
                 editor.insert(text);

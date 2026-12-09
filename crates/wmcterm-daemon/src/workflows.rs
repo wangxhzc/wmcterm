@@ -64,7 +64,15 @@ pub(super) fn dispatch(
         }
         "workflow.publish" => store::mutate(db, namespace, method, p, |tx| publish(tx, p, fixture)),
         "workflow.revoke" => store::mutate(db, namespace, method, p, |tx| revoke(tx, p)),
-        "workflow.get" => read(db, &uuid(p, "revision_id")?),
+        "workflow.get" => {
+            let result = read(db, &uuid(p, "revision_id")?)?;
+            ensure!(
+                p["project_id"].is_null() || result["project_id"] == uuid(p, "project_id")?,
+                "invalid_params: Workflow revision is outside project"
+            );
+            Ok(result)
+        }
+        "workflow.archive" => store::mutate(db, namespace, method, p, |tx| archive(tx, p)),
         "workflow.list" => list(db, p),
         _ => bail!("method_not_found"),
     }
@@ -133,6 +141,15 @@ fn publish(tx: &Transaction<'_>, p: &Value, fixture: Option<&str>) -> Result<Val
          WHERE w.project_id=?1 AND w.key=?2 AND w.archived_ms IS NULL GROUP BY w.id",
         params![project,graph.key], |row| Ok((row.get(0)?,row.get(1)?))
     ).optional()?.unwrap_or_else(|| (Uuid::new_v4().to_string(), 0));
+    ensure!(
+        !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflows WHERE project_id=?1
+        AND key=?2 AND archived_ms IS NOT NULL)",
+            params![project, graph.key],
+            |row| row.get::<_, bool>(0)
+        )?,
+        "invalid_state: Workflow key is archived"
+    );
     revision(p, previous)?;
     let version = previous
         .checked_add(1)
@@ -169,13 +186,15 @@ fn publish(tx: &Transaction<'_>, p: &Value, fixture: Option<&str>) -> Result<Val
 
 fn read(db: &Connection, id: &str) -> Result<Value> {
     let (mut row, graph) = db.query_row(
-        "SELECT w.id,w.project_id,w.key,r.version,r.digest,r.toml_source,r.ir_json,r.published_ms,r.revoked_ms
+        "SELECT w.id,w.project_id,w.key,r.version,r.digest,r.toml_source,r.ir_json,r.published_ms,r.revoked_ms,w.archived_ms,
+         (SELECT MAX(version) FROM workflow_revisions WHERE workflow_id=w.id)
          FROM workflow_revisions r JOIN workflows w ON r.workflow_id=w.id WHERE r.id=?1",
         [id],
         |row| Ok((json!({"id":id,"workflow_id":row.get::<_,String>(0)?,"project_id":row.get::<_,String>(1)?,
             "key":row.get::<_,String>(2)?,"version":row.get::<_,i64>(3)?,"digest":row.get::<_,String>(4)?,
             "toml":row.get::<_,String>(5)?,"published_ms":row.get::<_,Option<i64>>(7)?,
-            "revoked_ms":row.get::<_,Option<i64>>(8)?}), row.get::<_,String>(6)?))
+            "revoked_ms":row.get::<_,Option<i64>>(8)?,"archived_ms":row.get::<_,Option<i64>>(9)?,
+            "latest_version":row.get::<_,i64>(10)?}), row.get::<_,String>(6)?))
     )?;
     row["graph"] = serde_json::from_str(&graph)?;
     Ok(row)
@@ -210,6 +229,41 @@ fn revoke(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
     Ok(json!({"id":id,"revoked_ms":timestamp,"event_seq":event}))
 }
 
+fn archive(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
+    let workflow = uuid(p, "workflow_id")?;
+    let project = uuid(p, "project_id")?;
+    let version: i64 = tx.query_row(
+        "SELECT MAX(r.version) FROM workflows w JOIN workflow_revisions r ON r.workflow_id=w.id
+         WHERE w.id=?1 AND w.project_id=?2 AND w.archived_ms IS NULL AND w.key!='single_agent' GROUP BY w.id",
+        params![workflow,project], |row|row.get(0))?;
+    revision(p, version)?;
+    let in_use: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM executions e JOIN workflow_revisions r ON r.id=e.workflow_revision_id
+          WHERE r.workflow_id=?1 AND e.state IN ('queued','running','blocked','awaiting_review','cancelling'))
+         OR EXISTS(SELECT 1 FROM schedules s JOIN workflow_revisions r ON r.id=s.workflow_revision_id
+          WHERE r.workflow_id=?1 AND s.state!='disabled')",
+        [&workflow], |row|row.get(0))?;
+    ensure!(
+        !in_use,
+        "invalid_state: Workflow is referenced by an active Execution or Schedule"
+    );
+    let time = store::now();
+    tx.execute(
+        "UPDATE workflows SET archived_ms=?2 WHERE id=?1",
+        params![workflow, time],
+    )?;
+    let seq = store::event(
+        tx,
+        "workflow.archived",
+        "workflow",
+        &workflow,
+        version,
+        &project,
+        &json!({"archived_ms":time}),
+    )?;
+    Ok(json!({"id":workflow,"project_id":project,"archived_ms":time,"event_seq":seq}))
+}
+
 fn list(db: &Connection, p: &Value) -> Result<Value> {
     let project = uuid(p, "project_id")?;
     let after = p
@@ -221,9 +275,12 @@ fn list(db: &Connection, p: &Value) -> Result<Value> {
     let mut stmt = db.prepare(
         "SELECT r.id,w.id,w.key,w.name,r.version,r.digest,r.revoked_ms
          FROM workflow_revisions r JOIN workflows w ON r.workflow_id=w.id
-         WHERE w.project_id=?1 AND r.id>?2 ORDER BY r.id LIMIT ?3",
+         WHERE w.project_id=?1 AND r.id>?2 AND w.archived_ms IS NULL
+           AND (NOT ?4 OR (w.key!='single_agent' AND r.version=(SELECT MAX(version)
+             FROM workflow_revisions WHERE workflow_id=w.id)))
+         ORDER BY r.id LIMIT ?3",
     )?;
-    let mut rows = stmt.query_map(params![project,after,limit+1], |row| {
+    let mut rows = stmt.query_map(params![project,after,limit+1,p["management"]==true], |row| {
         Ok(json!({"id":row.get::<_,String>(0)?,"workflow_id":row.get::<_,String>(1)?,
             "key":row.get::<_,String>(2)?,"name":row.get::<_,String>(3)?,"version":row.get::<_,i64>(4)?,
             "digest":row.get::<_,String>(5)?,"revoked_ms":row.get::<_,Option<i64>>(6)?}))

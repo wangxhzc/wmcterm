@@ -291,3 +291,88 @@ Reviewer 复验沿用 [正式 Launcher 验证](agent-orchestration-tasks.md)的�
 | 冻结 patch 切换布局 | 32 | 1.498 ms | 1.616 ms | 1.616 ms | 106.8 MiB |
 
 三轮暖机终端 p95 为 1.432–1.501 ms，低于 `7148912` 的 7.421 ms 固定对照。模式切换 p95 为 1.552–1.732 ms，其中一轮相对其暖机终端增加 20.95%。该场景包含终端隐藏时段，数据保留为专项诊断。同可见负载的正式 20% 配对验收留到 M5。本轮终端输入使用 IPC 发送到 PTY，以轮询检测回执文件。80 ms 轮询间隔限制了输入尾延迟的测量精度。150% DPI 覆盖 X11 固定缩放，跨物理显示器热切换仍待复验。
+
+## M4 定义与运维迁移
+
+基线 `2daa298`。Project 内的 Workflow、Agent、Test Recipe 和 Schedule 均采用项目作用域。Runtime Control 与 Codex 接入设置使用全局路由。
+
+| 旧入口及后端 | 迁移计划 | 原入口处理 |
+| --- | --- | --- |
+| 任务中的 Agent/Reviewer 选择；`agent_definition.list/get/publish` | 项目下增加目录、修订编辑和校验，补齐引用保护与归档 | 任务和审查的选版入口保留 |
+| 任务中的 Workflow 选版；`workflow.templates/validate/publish/list/get/revoke` | 独立 Workflow 目录、TOML 编辑、模板及编译预览。增加安全归档整组定义 | 选版保留；历史撤销 RPC 保留，管理 UI 使用归档 |
+| 旧 Test Recipe 列表；`test_recipe.list/get/publish` | 独立配方管理，补校验和受引用保护的删除 | 候选证据及工件链接保留 |
+| `schedule.list/get/create/update/pause/resume/disable` | 项目计划目录、输入编辑、UTC 时间和执行记录，补保护式删除 | CLI 与发生记录保留 |
+| 旧 Codex Setup、Scheduler、Service；用户级 systemd | 全局 Runtime 页显示 daemon、Runner、Scheduler 和派发状态，复用安全的 Codex 专用账户和服务控制 | 原命令动作作为导航别名。无法安全接管的用户服务继续使用运维入口 |
+| 终端动作及 M3 运行详情 | Workspace、命令面板、执行和审查继续正常使用 | 保留有效快捷命令与未等价迁移的操作。M5 再执行全面兼容清理 |
+
+现有后端的项目作用域确定资源身份和访问范围。Agent 默认值由定义解析器和 Provider 决定；项目当前没有覆盖模型、权限及资源预算的独立策略字段。Workflow 仍可设置运行约束。测试配方只接受后端 schema 支持的 argv、受控 cwd、必需项、超时、资源预算与文件工件；环境变量由 Runner 白名单建立。
+
+### M4 实施说明
+
+Project 的 Workflows 页承载四个目录。目录按项目读取及分页，详情使用定义或修订 ID。编辑 Agent 和 Test Recipe 使用有界 JSON，Workflow 使用 TOML，Schedule 使用具体 Workflow revision、间隔、UTC 首次时间和输入。预检绑定当前内容，文档改动后重新校验。保存和归档使用 revision 或 SHA-256 和幂等键。旧响应无法更换当前项目的管理详情。GUI 恢复保存的目录、页游标、详情或 Runtime 路由，并重新向 daemon 读数据。草稿内容和凭据排除在导航检查点之外。
+
+Workflow 预览使用 daemon 编译的 DAG，沿用 M3 的分层计算，按 DSL 节点标识打开定义详情。预览显示输入、输出、引用的 Agent 和 Recipe、依赖及 Gate。实际 Execution 视图继续以冻结批次和后端节点 UUID 为依据。新增修订供新批次使用。归档 Workflow 避免影响仍被计划或未终结批次使用的定义。
+
+全局 Runtime Control 显示 daemon、活动和待协调 Runner、工作树租约、Scheduler 及生产派发原因。Provider 目录返回模型默认策略、协议能力和 Agent 资源范围，实际模型与预算仍在 Agent 或 Workflow 修订内设置。连接校验执行固定版本的原生 Codex 能力检查和 loopback 端口字段校验。用户级连接偏好保存路径和端口，不带账户信息。保存连接偏好、保存派发 opt-in、启动服务分开；启用配置和启动继续要求输入确认词。已有 systemd override 的接管检查继续生效。
+
+[RPC 变更](agent-orchestration-api.md#project-gui-m4-定义与运行管理)。旧 Codex Setup、Test Recipe 业务 Row 和兼容 Scheduler 写入口已由原生页接管。保留旧命令标识作为导航入口、任务及审查的修订选择器，以及尚未等价迁移的兼容投影。Schema 保持 10。
+
+### M5 待验收
+
+- 复核 M3 单轮模式切换 CPU 帧工作 p95 增幅 20.95%，统一 M2、M3 的负载和统计口径。
+- 运行完整同负载混合性能验收，沿用已批准的 20% 配对门槛和固定历史 P2 基线。
+- 验证跨物理显示器 DPI 热切换、长时间运行、连续模式切换和资源泄漏。
+- 完成剩余旧兼容入口清理并执行全量回归。
+
+### M4 验收记录（2026-12-09）
+
+| 范围 | 实测结果 |
+| --- | --- |
+| Agent、Workflow 与冻结修订 | Release 原生界面创建、校验、预览、编辑、发布及 150% DPI 确认移除。RPC 测试验证跨项目拒绝、引用保护、非法图与字段、过期 revision。实际前后两个 Execution 在人工门保留各自 Agent 与 Workflow 修订，新发布不会更改旧批次。 |
+| Test Recipe 与候选 | Release 发布、更新及移除未引用配方。正式 Launcher、真实 Codex 0.174.0 与本机 SSE 完成串并行工作流，验证受隔离配方、必需和可选的测试结果、超时、二进制工件、候选绑定及篡改拒绝。 |
+| Schedule | 原生输入校验、编辑、启用、禁用及删除无历史定义。150% DPI 下重开 GUI，并启动新的 fixture daemon 进程后恢复同一 Schedule。Fake Provider 验证 UTC 补跑去重、运行重叠防护、项目和全局暂停、调度事务失败滚回及再次恢复。生产派发门始终关闭。 |
+| Runtime Control | 原生页面恢复、Scheduler 暂停和恢复、固定原生 Codex 版本及端口字段校验、独立保存并重开恢复连接设置。后台服务真实验收使用临时用户单元和本机 SSE。本轮未操作当前安装的用户服务、账户登录或正式派发开关。 |
+| M1–M3 回归 | Release UI 测试覆盖同一 Surface 和 Shell PID、终端持续输出、命令面板、项目查找及离线切换。M3 专项重跑包含 55 个 Execution 的分页和恢复、固定候选评论、人工 Gate、选择性重跑及 150% DPI。P1/P2 目录、UI、Runtime Control、Window State 通过。 |
+| Rust 工具链 | Cargo fmt、Clippy、Workspace Test、两个 Release 构建通过。最终 517 通过、0 失败、原有 4 项默认忽略。早期并发验收期间一个现有 PTY 用例超时，完整复验通过。 |
+| M3 测试计数 | M3 新增了独立 Python/Release 专项，未添加 Cargo 测试函数，因此从 M2 的 513 项保持不变。本次为稳定节点 ID 的分层与顺序补一项 Rust 回归，并增加定义输入、预检失效和 UTC 三项 Rust 测试。 |
+
+复现命令：
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace -- --test-threads=1
+cargo build --release -p wmcterm -p wmcterm-daemon --bin wmcterm --bin wmctermd
+cargo build --release -p wmcterm-daemon --features runtime-fixture --example wmctermd-runtime-fixture
+xvfb-run -a -s '-screen 0 1680x1050x24 -noreset' python3 -B scripts/project-management-m4-smoke.py \
+  --cli target/release/wmcterm --fixture target/release/examples/wmctermd-runtime-fixture \
+  --codex "$CODEX_NATIVE" --shots /tmp/wmcterm-m4-shots
+python3 -B scripts/project-management-m4-smoke.py \
+  --cli target/release/wmcterm --fixture target/release/examples/wmctermd-runtime-fixture \
+  --codex "$CODEX_NATIVE" --shots /tmp/wmcterm-m4-gpu-shots --report /tmp/wmcterm-m4-gpu.json
+```
+
+`CODEX_NATIVE` 指系统中通过 `wmctermd codex-account capabilities` 的 0.174.0 原生二进制。实际部署使用通过项目运行时检查的普通用户服务。真 Codex 专项沿用 M3 的隔离委托单元，运行 `scripts/orchestration-workflow-smoke.py --daemon DAEMON --cli GUI --codex CODEX_NATIVE --unit UNIT`，模型流量指向本机 SSE。Fake 调度专项改为传入 `--fixture`。
+
+### M4 Release 截图
+
+| 界面 | 截图 |
+| --- | --- |
+| Agent | [校验和有效配置](screenshots/gui-m4/01-agent-effective-preview.png) · [新修订](screenshots/gui-m4/02-agent-edit.png) |
+| Workflow | [编译 DAG](screenshots/gui-m4/03-workflow-compiled-dag.png) · [修改后的 DAG](screenshots/gui-m4/04-workflow-edit.png) · [150% DPI 移除确认](screenshots/gui-m4/13-workflow-remove-confirmation.png) |
+| Test Recipe | [配方校验](screenshots/gui-m4/05-test-recipe-preview.png) · [更新](screenshots/gui-m4/06-test-recipe-edit.png) |
+| Schedule | [UTC 计划预览](screenshots/gui-m4/07-schedule-preview.png) · [周期编辑](screenshots/gui-m4/08-schedule-edit.png) · [150% DPI 恢复](screenshots/gui-m4/09-schedule-restored-at-150-percent.png) |
+| 运维 | [Runtime Control 150% DPI](screenshots/gui-m4/10-runtime-control-150-percent.png) · [Codex 连接校验](screenshots/gui-m4/11-codex-connection.png) · [重开 Runtime Control](screenshots/gui-m4/12-runtime-control-restored.png) |
+
+### M4 物理 GPU 专项
+
+[逐帧数据](benchmarks/gui-m4-management.json)保留两次 Intel UHD 730 Vulkan 后台虚拟屏幕采样，包括早期并行验收期间的较高帧时和 Release 非模态场景样本。确认层重叠修复通过后续 150% DPI 图形复验。每轮用 180 行/秒输出保留全部 5,400 行，检查了返回 Workspace 后的输入回执。 `frame_work` 统计 CPU 场景构建和渲染回调，GPU 引擎使用率单列。此统计不含实际 GPU 执行与屏幕呈现耗时。
+
+| 最终 Release 场景 | 帧数 | p50 | p95 | p99 | 峰值 RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 暖机持续终端 | 208 | 0.904 ms | 1.416 ms | 1.865 ms | 108.9 MiB |
+| 输出时切换 Workspace / Project | 278 | 0.750 ms | 2.320 ms | 3.919 ms | 111.0 MiB |
+| 切换 Workflow / Agent 目录 | 30 | 0.720 ms | 1.138 ms | 1.403 ms | 117.1 MiB |
+| 刷新 Runtime Control | 30 | 1.157 ms | 1.421 ms | 1.477 ms | 116.8 MiB |
+
+暖机终端 p95 低于固定 P2 7.421 ms。最终模式切换场景包含终端隐藏和页面更新，p95 相比单终端上升约 64%，早期并行轮的模式切换 p95 为 6.365 ms。两组数据均作为场景诊断保留，同可见负载的 M5 正式比较仍待验收。

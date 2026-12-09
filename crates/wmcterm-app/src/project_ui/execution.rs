@@ -391,7 +391,7 @@ fn history(
     }
 }
 
-fn levels(graph: &Value) -> BTreeMap<&str, usize> {
+pub(super) fn levels(graph: &Value) -> BTreeMap<&str, usize> {
     let nodes = graph["nodes"]
         .as_array()
         .map(Vec::as_slice)
@@ -1023,5 +1023,31 @@ fn review_view(p: &mut Paint<'_>, lang: Language, area: ui::Bounds, review: &Val
     );
     for (index, row) in list[visible].iter().enumerate() {
         line(p, panel, index + 1, row);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m3_dependency_layout_uses_node_ids_independent_of_input_order() {
+        let graph = json!({
+            "nodes": [
+                {"id":"final","key":"same"}, {"id":"b","key":"same"},
+                {"id":"root","key":"root"}, {"id":"a","key":"same"}
+            ],
+            "edges": [
+                {"parent_id":"a","child_id":"final"},
+                {"parent_id":"b","child_id":"final"},
+                {"parent_id":"root","child_id":"a"},
+                {"parent_id":"root","child_id":"b"}
+            ],
+        });
+        let depth = levels(&graph);
+        assert_eq!(
+            depth,
+            BTreeMap::from([("a", 1), ("b", 1), ("final", 2), ("root", 0)])
+        );
     }
 }

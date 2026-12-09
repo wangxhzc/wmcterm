@@ -16,6 +16,15 @@ const MAX_TIME: i64 = 253_402_300_799_999;
 pub(super) fn dispatch(service: &mut Service, ns: &str, method: &str, p: &Value) -> Result<Value> {
     let db = &mut service.db;
     match method {
+        "schedule.validate" => {
+            let project = uuid(p, "project_id")?;
+            let (workflow, interval, first, inputs) = definition(db, &project, p)?;
+            Ok(
+                json!({"project_id":project,"workflow_revision_id":workflow,"interval_ms":interval,
+                "first_due_ms":first,"inputs":inputs,"timezone":"UTC"}),
+            )
+        }
+        "schedule.delete" => store::mutate(db, ns, method, p, |tx| delete(tx, p)),
         "schedule.create" => store::mutate(db, ns, method, p, |tx| create(tx, p)),
         "schedule.update" => store::mutate(db, ns, method, p, |tx| update(tx, p)),
         "schedule.pause" | "schedule.resume" | "schedule.disable" => {
@@ -31,15 +40,22 @@ pub(super) fn dispatch(service: &mut Service, ns: &str, method: &str, p: &Value)
         "schedule.get" => {
             let id = uuid(p, "schedule_id")?;
             let mut result = read(db, &id)?;
+            check_scope(p, &result)?;
             let mut statement = db.prepare(
-                "SELECT due_at_ms,task_id,execution_id,created_ms FROM schedule_occurrences
-                 WHERE schedule_id=?1 ORDER BY due_at_ms DESC LIMIT 20",
+                "SELECT o.due_at_ms,o.task_id,o.execution_id,o.created_ms,e.state FROM schedule_occurrences o
+                 JOIN executions e ON e.id=o.execution_id
+                 WHERE o.schedule_id=?1 ORDER BY o.due_at_ms DESC LIMIT 20",
             )?;
-            result["occurrences"] =
-                json!(statement.query_map([id],|row|Ok(json!({
-                "due_at_ms":row.get::<_,i64>(0)?,"task_id":row.get::<_,String>(1)?,
-                "execution_id":row.get::<_,String>(2)?,"created_ms":row.get::<_,i64>(3)?,
-            })))?.collect::<rusqlite::Result<Vec<_>>>()?);
+            result["occurrences"] = json!(statement.query_map([id],|row| {
+                    let mut occurrence = json!({
+                        "due_at_ms":row.get::<_,i64>(0)?,"task_id":row.get::<_,String>(1)?,
+                        "execution_id":row.get::<_,String>(2)?,"created_ms":row.get::<_,i64>(3)?,
+                    });
+                    if p["metadata"]==true {
+                        occurrence["execution_state"]=json!(row.get::<_,String>(4)?);
+                    }
+                    Ok(occurrence)
+                })?.collect::<rusqlite::Result<Vec<_>>>()?);
             Ok(result)
         }
         "schedule.list" => {
@@ -85,7 +101,7 @@ fn view(row: &Row<'_>) -> rusqlite::Result<Value> {
         "workflow_revision_id":row.get::<_,String>(2)?,"state":row.get::<_,String>(3)?,
         "interval_ms":row.get::<_,i64>(4)?,"first_due_ms":row.get::<_,i64>(5)?,
         "next_due_ms":row.get::<_,i64>(6)?,"last_due_ms":row.get::<_,Option<i64>>(7)?,
-        "inputs":inputs,"reason_code":row.get::<_,Option<String>>(9)?,"revision":row.get::<_,i64>(10)?}),
+        "timezone":"UTC","inputs":inputs,"reason_code":row.get::<_,Option<String>>(9)?,"revision":row.get::<_,i64>(10)?}),
     )
 }
 
@@ -167,6 +183,7 @@ fn create(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
 fn update(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
     let id = uuid(p, "schedule_id")?;
     let previous = read(tx, &id)?;
+    check_scope(p, &previous)?;
     revision(
         p,
         previous["revision"]
@@ -213,6 +230,7 @@ fn update(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
 fn control(tx: &Transaction<'_>, p: &Value, next: &str) -> Result<Value> {
     let id = uuid(p, "schedule_id")?;
     let previous = read(tx, &id)?;
+    check_scope(p, &previous)?;
     revision(
         p,
         previous["revision"]
@@ -234,6 +252,43 @@ fn control(tx: &Transaction<'_>, p: &Value, next: &str) -> Result<Value> {
     let mut result = read(tx, &id)?;
     event(tx, "schedule.state_changed", &mut result)?;
     Ok(result)
+}
+
+fn check_scope(p: &Value, record: &Value) -> Result<()> {
+    ensure!(
+        p["project_id"].is_null() || record["project_id"] == uuid(p, "project_id")?,
+        "invalid_params: Schedule outside project"
+    );
+    Ok(())
+}
+
+fn delete(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
+    let id = uuid(p, "schedule_id")?;
+    let project = uuid(p, "project_id")?;
+    let mut previous = read(tx, &id)?;
+    check_scope(p, &previous)?;
+    revision(
+        p,
+        previous["revision"]
+            .as_i64()
+            .context("missing schedule revision")?,
+    )?;
+    let has_history: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schedule_occurrences WHERE schedule_id=?1)",
+        [&id],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        previous["state"] != "enabled" && !has_history,
+        "invalid_state: disable an active Schedule first; Schedules with history remain available for audit"
+    );
+    tx.execute(
+        "DELETE FROM schedules WHERE id=?1 AND project_id=?2",
+        params![id, project],
+    )?;
+    previous["state"] = json!("deleted");
+    event(tx, "schedule.deleted", &mut previous)?;
+    Ok(previous)
 }
 
 fn coalesce(next: i64, interval: i64, time: i64) -> Option<(i64, i64)> {

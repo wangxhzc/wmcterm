@@ -3326,14 +3326,8 @@ impl WmctermApplication {
                     self.rebuild_scene();
                 }
             }
-            Action::Production(operation, setup) => {
-                self.load_orchestration(
-                    orchestration_browser::View::CodexSetup(setup),
-                    None,
-                    Some(operation),
-                    false,
-                );
-            }
+            Action::OpenRuntime => self.open_runtime_control(),
+            Action::OpenRecipes(project) => self.open_test_recipes(project),
             Action::Show(view) => self.load_orchestration_view(view, None, false),
             Action::Command {
                 method,
@@ -3347,16 +3341,6 @@ impl WmctermApplication {
         &mut self,
         view: orchestration_browser::View,
         command: Option<(&'static str, Value)>,
-        refresh: bool,
-    ) {
-        self.load_orchestration(view, command, None, refresh);
-    }
-
-    fn load_orchestration(
-        &mut self,
-        mut view: orchestration_browser::View,
-        command: Option<(&'static str, Value)>,
-        production: Option<production_setup::Operation>,
         refresh: bool,
     ) {
         if self.orchestration_loading && (refresh || !self.orchestration_refresh_in_flight) {
@@ -3395,18 +3379,6 @@ impl WmctermApplication {
         let language = self.language;
         thread::spawn(move || {
             let _worker = FramePhase::new("rpc_worker");
-            if let (Some(operation), orchestration_browser::View::CodexSetup(setup)) =
-                (production, &mut view)
-            {
-                setup.notice = Some(match production_setup::perform(operation, setup) {
-                    Ok(message) if !message.is_empty() => message,
-                    Ok(_) => {
-                        orchestration_browser::label(language, "Request completed", "操作已完成")
-                            .into()
-                    }
-                    Err(error) => format!("{error:#}"),
-                });
-            }
             let action = match command {
                 Some((method, params)) => {
                     let result = wmcterm_orchestration::call(method, params).map(|_| ());
@@ -3464,11 +3436,7 @@ impl WmctermApplication {
                     self.load_orchestration_view(view, None, false);
                 }
             }
-            "orchestration.codex_setup" => self.load_orchestration_view(
-                orchestration_browser::View::CodexSetup(production_setup::Setup::default()),
-                None,
-                false,
-            ),
+            "orchestration.codex_setup" => self.open_runtime_control(),
             "project.navigate" => self.request_project_catalog(),
             "project.register_directory" => self.open_project_registration(true),
             "command.palette" => {

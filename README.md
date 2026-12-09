@@ -761,10 +761,18 @@ Gate. Project mode reloads the saved execution route when the GUI reopens.
 Open a normal project terminal from
 the overview. Managed Worktree creation and removal use the daemon's Git checks.
 
-Open **Background Codex Setup** from the command palette or project management on
-Linux. Enter the supported Codex executable and the port of an existing trusted
-loopback CONNECT proxy. Drain the user service before changing the dedicated
-account or dispatch settings. Browser authorization uses the dedicated daemon
+Open **Workflows** in a project to manage Workflow TOML, Agent policies, Test
+Recipes, and UTC Schedules. **Validate** checks a draft with the daemon and
+previews the result. Editing an Agent, Workflow, or Test Recipe publishes a new
+revision. Schedules retain their occurrence history. Archive or remove unused
+definitions from the detail page.
+
+Open **Runtime Control** from the project sidebar or use **Background Codex
+Setup** in the command palette on Linux. Enter the supported native Codex
+executable and the port of an existing trusted loopback CONNECT proxy.
+**Save connection** retains the validated path and port for this GUI. The
+service uses its own effective settings. Drain the user service before changing
+the dedicated account or dispatch settings. Browser authorization uses the dedicated daemon
 account. The GUI writes a single user service override after explicit
 confirmation, and starting the service is a separate confirmed action. The service
 still checks its production admission conditions on startup. Units with existing

@@ -227,3 +227,19 @@ wmcterm execution list TASK_UUID --state succeeded --limit 24
 wmcterm execution list TASK_UUID --state succeeded --before EXECUTION_NO --limit 24
 wmcterm execution get EXECUTION_UUID
 ```
+
+### Project GUI M4 定义与运行管理
+
+`service.hello.capabilities` 增加 `definition_management`。SQLite schema 10 保持兼容。
+
+| RPC | 参数及结果 |
+| --- | --- |
+| `agent_definition.validate` | 使用与 `publish` 相同的 `project_id` 和 JSON 对象或 TOML 输入。返回经过 Provider 校验的 `definition`、字段来源 `sources` 和固定的工具及网络策略。JSON 预览区分显式字段、schema 默认值和 Provider 模型默认值。 |
+| `agent_definition.list/get` | `list` 使用 `management=true` 请求定义的最新活动修订，以 `page_token` 继续分页。旧选择器继续使用原列表。 `get` 可附 `project_id` 做归属校验，返回名称、当前修订和最新修订号。 |
+| `agent_definition.archive` | `project_id`、`definition_id`、`expected_revision`、`idempotency_key`。正在被生效 Workflow 或未终结 Execution 引用时拒绝。归档保留历史对象并阻止新选版。 |
+| `workflow.list/get/archive` | `list` 的 `management=true` 返回每组定义的最新修订。 `get` 可校验项目，并返回 TOML、图与归档时间。归档接受项目 ID、Workflow ID、最新修订和幂等键。未终结 Execution 或启用、暂停的 Schedule 使用时拒绝。旧 `workflow.revoke` 继续提供原修订撤销语义。 |
+| `test_recipe.validate/get/delete` | `validate` 使用项目与配方对象，返回归一化对象、指纹和环境策略。`get` 加 `metadata=true` 返回定义、最近版本和 SHA-256。`delete` 接受项目、`reference`、`expected_sha256` 和幂等键。任何已存 Workflow 修订引用该配方时拒绝。 |
+| `schedule.validate/get/delete` | `validate` 使用项目、Workflow revision、UTC 首次触发毫秒数、间隔和输入，校验编译图及必需输入。`get` 可附 `project_id`，附 `metadata=true` 时，最近 20 次发生记录提供 Execution 状态。删除需要项目、Schedule ID、revision 和幂等键，只适用于无发生记录且未启用的定义。已有历史时用禁用保留审计。 |
+| `provider.catalog` | 返回实际注册的 Provider、协议能力、模型默认识别值和 Agent 资源默认值及上下限。Fake 能力只在测试 fixture 注册。模型 ID 继续通过 Agent 定义设置，生产执行时由 Provider 核对。 |
+
+GUI 的发布编辑生成新修订。Schedule 通过现有 revision 和幂等检查更新规则。发布、管理和归档接口沿用调用方所在的 daemon 和项目权限边界。

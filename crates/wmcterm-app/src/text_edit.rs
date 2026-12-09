@@ -172,6 +172,37 @@ impl TextEditor {
         self.cursor = next_boundary(&self.text, self.cursor);
     }
 
+    pub(crate) fn move_definition_line(&mut self, down: bool, extend: bool) {
+        let line_start = self.text[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let column = UnicodeWidthStr::width(&self.text[line_start..self.cursor]);
+        let line_end = self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |index| self.cursor + index);
+        let (start, end) = if down && line_end < self.text.len() {
+            let start = line_end + 1;
+            (
+                start,
+                self.text[start..]
+                    .find('\n')
+                    .map_or(self.text.len(), |index| start + index),
+            )
+        } else if !down && line_start > 0 {
+            let end = line_start - 1;
+            (
+                self.text[..end].rfind('\n').map_or(0, |index| index + 1),
+                end,
+            )
+        } else {
+            return;
+        };
+        let byte = boundary_at_or_before_column(&self.text[start..end], column).0;
+        self.clear_preedit();
+        self.begin_or_clear_selection(extend);
+        self.cursor = start + byte;
+    }
+
     pub(crate) fn move_home_with_selection(&mut self, extend: bool) {
         self.clear_preedit();
         self.begin_or_clear_selection(extend);

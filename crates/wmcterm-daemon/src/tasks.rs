@@ -10,7 +10,9 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use uuid::Uuid;
 use wmcterm_codex::headless::CodexProvider;
-use wmcterm_orchestration::provider::{AgentRevision, ProviderRegistry};
+use wmcterm_orchestration::provider::{
+    AgentDefinition, AgentRevision, ProviderRegistry, ResourceLimits,
+};
 use wmcterm_orchestration::workflow::{AgentSource, valid_key};
 
 const TASK_COLUMNS: &str =
@@ -45,8 +47,62 @@ pub(super) fn dispatch(
         "agent_definition.publish" => store::mutate(db, namespace, method, params, |tx| {
             publish(tx, params, fixture_provider)
         }),
-        "agent_definition.get" => get_revision(db, &uuid(params, "revision_id")?),
-        "agent_definition.list" => list_revisions(db, &uuid(params, "project_id")?),
+        "agent_definition.validate" => {
+            let project = uuid(params, "project_id")?;
+            let (key, name, input) = agent_input(db, &project, params)?;
+            let candidate = validated_agent(Uuid::new_v4(), 1, input, fixture_provider)?;
+            let document = serde_json::to_value(candidate)?;
+            let sources = document["definition"]
+                .as_object()
+                .context("missing Agent definition")?
+                .keys()
+                .map(|field| {
+                    let source = if params["toml"].is_string() {
+                        "agent_toml_or_schema_default"
+                    } else if params["definition"].get(field).is_some() {
+                        "agent_revision"
+                    } else {
+                        "schema_default"
+                    };
+                    (field.clone(), json!(source))
+                })
+                .collect::<serde_json::Map<_, _>>();
+            Ok(
+                json!({"key":key,"name":name,"definition":document["definition"],
+                "sources":sources,"project_overrides":false,"tool_policy":"codex-standard",
+                "tool_network":"off","model_default_source":"provider"}),
+            )
+        }
+        "agent_definition.archive" => store::mutate(db, namespace, method, params, |tx| {
+            archive_agent(tx, params)
+        }),
+        "agent_definition.get" => {
+            let result = get_revision(db, &uuid(params, "revision_id")?)?;
+            ensure!(
+                params["project_id"].is_null()
+                    || result["project_id"] == uuid(params, "project_id")?,
+                "invalid_params: Agent revision is outside project"
+            );
+            Ok(result)
+        }
+        "agent_definition.list" => list_revisions(db, params),
+        "provider.catalog" => {
+            let registry = provider_registry(fixture_provider)?;
+            let mut items = Vec::new();
+            for name in ["codex", "fake"] {
+                if let Ok(provider) = registry.get(name) {
+                    let report = provider.probe(provider_version(name))?;
+                    items.push(json!({"id":name,"protocol_version":report.version,
+                        "capabilities":report.capabilities,"model_default":"default",
+                        "fixture_only":name=="fake"}));
+                }
+            }
+            Ok(
+                json!({"items":items,"resource_defaults":ResourceLimits::default(),
+                "resource_min":{"cpu_millicores":50,"memory_mib":128,"pids":16},
+                "resource_max":{"cpu_millicores":1000,"memory_mib":1024,"pids":128}}),
+            )
+        }
         "task.update" => store::mutate(db, namespace, method, params, |tx| update(tx, params)),
         "task.create" => store::mutate(db, namespace, method, params, |tx| create(tx, params)),
         "task.retry.preview" => {
@@ -121,12 +177,14 @@ pub(super) fn provider_version(provider: &str) -> &'static str {
     }
 }
 
-fn publish(tx: &Transaction<'_>, p: &Value, fixture_provider: Option<&str>) -> Result<Value> {
-    let project = uuid(p, "project_id")?;
-    let state: String =
-        tx.query_row("SELECT state FROM projects WHERE id=?1", [&project], |r| {
-            r.get(0)
-        })?;
+fn agent_input(
+    db: &Connection,
+    project: &str,
+    p: &Value,
+) -> Result<(String, String, AgentDefinition)> {
+    let state: String = db.query_row("SELECT state FROM projects WHERE id=?1", [project], |r| {
+        r.get(0)
+    })?;
     ensure!(state != "archived", "invalid_state: archived project");
     let parsed = p
         .get("toml")
@@ -157,6 +215,32 @@ fn publish(tx: &Transaction<'_>, p: &Value, fixture_provider: Option<&str>) -> R
     };
     ensure!(valid_key(key), "invalid agent definition key");
     ensure!(name.chars().count() <= 120, "invalid agent definition name");
+    Ok((key.into(), name.into(), input))
+}
+
+fn validated_agent(
+    id: Uuid,
+    next: u32,
+    input: AgentDefinition,
+    fixture: Option<&str>,
+) -> Result<AgentRevision> {
+    let registry = provider_registry(fixture)?;
+    let version = provider_version(&input.provider);
+    Ok(AgentRevision::publish(id, next, input, &registry, version)?)
+}
+
+fn publish(tx: &Transaction<'_>, p: &Value, fixture_provider: Option<&str>) -> Result<Value> {
+    let project = uuid(p, "project_id")?;
+    let (key, name, input) = agent_input(tx, &project, p)?;
+    ensure!(
+        !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_definitions WHERE project_id=?1
+        AND key=?2 AND archived_ms IS NOT NULL)",
+            params![project, key],
+            |row| row.get::<_, bool>(0)
+        )?,
+        "invalid_state: Agent key is archived"
+    );
     let (id, previous):(String,u32)=tx.query_row(
         "SELECT d.id,COALESCE(MAX(r.version),0) FROM agent_definitions d LEFT JOIN agent_revisions r ON r.definition_id=d.id
          WHERE d.project_id=?1 AND d.key=?2 AND d.archived_ms IS NULL GROUP BY d.id",
@@ -164,9 +248,7 @@ fn publish(tx: &Transaction<'_>, p: &Value, fixture_provider: Option<&str>) -> R
         .unwrap_or_else(||(Uuid::new_v4().to_string(),0));
     revision(p, i64::from(previous))?;
     let next = previous.checked_add(1).context("agent revision overflow")?;
-    let registry = provider_registry(fixture_provider)?;
-    let version = provider_version(&input.provider);
-    let candidate = AgentRevision::publish(Uuid::parse_str(&id)?, next, input, &registry, version)?;
+    let candidate = validated_agent(Uuid::parse_str(&id)?, next, input, fixture_provider)?;
     let agent_revision_id = Uuid::new_v4().to_string();
     let document = serde_json::to_string(&candidate)?;
     let digest = store::digest(document.as_bytes());
@@ -174,6 +256,11 @@ fn publish(tx: &Transaction<'_>, p: &Value, fixture_provider: Option<&str>) -> R
         tx.execute(
             "INSERT INTO agent_definitions (id,project_id,key,name) VALUES (?1,?2,?3,?4)",
             params![id, project, key, name],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE agent_definitions SET name=?2 WHERE id=?1",
+            params![id, name],
         )?;
     }
     tx.execute("INSERT INTO agent_revisions (id,definition_id,version,schema_version,digest,definition_json,created_ms,published_ms)
@@ -200,24 +287,94 @@ fn read_revision(row: &Row<'_>) -> rusqlite::Result<Value> {
     Ok(
         json!({"id":row.get::<_,String>(0)?,"definition_id":row.get::<_,String>(1)?,
         "version":row.get::<_,u32>(2)?,"digest":row.get::<_,String>(3)?,
-        "definition":document["definition"],"key":row.get::<_,String>(5)?,"project_id":row.get::<_,String>(6)?}),
+        "definition":document["definition"],"key":row.get::<_,String>(5)?,"project_id":row.get::<_,String>(6)?,"name":row.get::<_,String>(7)?,
+        "latest_version":row.get::<_,i64>(8)?}),
     )
 }
 
 fn get_revision(db: &Connection, id: &str) -> Result<Value> {
-    Ok(db.query_row("SELECT r.id,d.id,r.version,r.digest,r.definition_json,d.key,d.project_id
-        FROM agent_revisions r JOIN agent_definitions d ON d.id=r.definition_id WHERE r.id=?1 AND r.revoked_ms IS NULL",
-        [id],read_revision)?)
+    Ok(db.query_row(
+        "SELECT r.id,d.id,r.version,r.digest,r.definition_json,d.key,d.project_id,d.name,
+        (SELECT MAX(version) FROM agent_revisions WHERE definition_id=d.id)
+        FROM agent_revisions r JOIN agent_definitions d ON d.id=r.definition_id
+        WHERE r.id=?1 AND r.revoked_ms IS NULL AND d.archived_ms IS NULL",
+        [id],
+        read_revision,
+    )?)
 }
 
-fn list_revisions(db: &Connection, project: &str) -> Result<Value> {
-    let mut stmt=db.prepare("SELECT r.id,d.id,r.version,r.digest,r.definition_json,d.key,d.project_id FROM agent_revisions r
-        JOIN agent_definitions d ON d.id=r.definition_id WHERE d.project_id=?1 AND r.revoked_ms IS NULL ORDER BY d.key,r.version LIMIT 20")?;
-    let items = stmt.query_map([project], |r| Ok(json!({
-        "id":r.get::<_,String>(0)?,"definition_id":r.get::<_,String>(1)?,"version":r.get::<_,u32>(2)?,
-        "digest":r.get::<_,String>(3)?,"key":r.get::<_,String>(5)?,"project_id":r.get::<_,String>(6)?
-    })))?;
-    Ok(json!({"items":items.collect::<rusqlite::Result<Vec<_>>>()?}))
+fn list_revisions(db: &Connection, p: &Value) -> Result<Value> {
+    let project = uuid(p, "project_id")?;
+    let management = p["management"] == true;
+    let after = p["page_token"].as_str().unwrap_or_default();
+    ensure!(after.len() <= 36, "invalid_params: Agent page token");
+    // Preserve legacy selection ordering. Management pages use an ID cursor.
+    let sql = if management {
+        "SELECT r.id,d.id,r.version,r.digest,d.key,d.name FROM agent_revisions r
+         JOIN agent_definitions d ON d.id=r.definition_id
+         WHERE d.project_id=?1 AND r.id>?2 AND r.revoked_ms IS NULL AND d.archived_ms IS NULL
+          AND r.version=(SELECT MAX(version) FROM agent_revisions WHERE definition_id=d.id)
+         ORDER BY r.id LIMIT 21"
+    } else {
+        "SELECT r.id,d.id,r.version,r.digest,d.key,d.name FROM agent_revisions r
+         JOIN agent_definitions d ON d.id=r.definition_id
+         WHERE d.project_id=?1 AND r.revoked_ms IS NULL AND d.archived_ms IS NULL AND ?2=''
+         ORDER BY d.key,r.version LIMIT 20"
+    };
+    let mut stmt = db.prepare(sql)?;
+    let mut items = stmt.query_map(params![project,after], |row| Ok(json!({
+        "id":row.get::<_,String>(0)?,"definition_id":row.get::<_,String>(1)?,"version":row.get::<_,u32>(2)?,
+        "digest":row.get::<_,String>(3)?,"key":row.get::<_,String>(4)?,"name":row.get::<_,String>(5)?,
+        "project_id":project
+    })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let next = if items.len() > 20 {
+        items.pop();
+        items.last().map(|item| item["id"].clone())
+    } else {
+        None
+    };
+    Ok(json!({"items":items,"next_page_token":next}))
+}
+
+fn archive_agent(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
+    let id = uuid(p, "definition_id")?;
+    let project = uuid(p, "project_id")?;
+    let version: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(r.version),0) FROM agent_definitions d JOIN agent_revisions r ON r.definition_id=d.id
+         WHERE d.id=?1 AND d.project_id=?2 AND d.archived_ms IS NULL GROUP BY d.id",
+        params![id,project], |row| row.get(0))?;
+    revision(p, version)?;
+    let in_use: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_revisions a JOIN nodes n ON n.agent_revision_id=a.id
+         JOIN executions e ON e.id=n.execution_id WHERE a.definition_id=?1
+         AND e.state IN ('queued','running','blocked','awaiting_review','cancelling'))
+         OR EXISTS(SELECT 1 FROM workflows w JOIN workflow_revisions r ON r.workflow_id=w.id
+         JOIN json_each(r.ir_json,'$.nodes') node
+         JOIN agent_revisions a ON a.id=json_extract(node.value,'$.agent.revision_id')
+         WHERE w.project_id=?2 AND w.archived_ms IS NULL AND r.revoked_ms IS NULL
+           AND r.published_ms IS NOT NULL AND a.definition_id=?1)",
+        params![id, project],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        !in_use,
+        "invalid_state: Agent is referenced by a Workflow or active Execution"
+    );
+    let time = now();
+    tx.execute(
+        "UPDATE agent_definitions SET archived_ms=?2 WHERE id=?1",
+        params![id, time],
+    )?;
+    let seq = store::event(
+        tx,
+        "agent_definition.archived",
+        "agent_definition",
+        &id,
+        version,
+        &project,
+        &json!({"archived_ms":time}),
+    )?;
+    Ok(json!({"id":id,"project_id":project,"archived_ms":time,"event_seq":seq}))
 }
 
 fn task_view(row: &Row<'_>) -> rusqlite::Result<Value> {

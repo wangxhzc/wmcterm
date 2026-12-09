@@ -102,7 +102,7 @@ pub(super) fn dispatch(
                 "invalid_state: execution is not ready for Review"
             );
             let raw:String=tx.query_row("SELECT a.definition_json FROM agent_revisions a JOIN agent_definitions d ON d.id=a.definition_id
-                WHERE a.id=?1 AND d.project_id=?2 AND a.revoked_ms IS NULL",params![agent,project],|r|r.get(0))?;
+                WHERE a.id=?1 AND d.project_id=?2 AND a.revoked_ms IS NULL AND d.archived_ms IS NULL",params![agent,project],|r|r.get(0))?;
             let config: Value = serde_json::from_str(&raw)?;
             let definition: AgentDefinition = serde_json::from_value(config["definition"].clone())?;
             reviewer_policy(&definition)?;

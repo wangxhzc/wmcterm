@@ -3,17 +3,18 @@
 use super::orchestration_browser::{HISTORY_STATES, View};
 use super::*;
 use std::io::Read;
+use std::path::Path;
 
 fn path() -> Option<PathBuf> {
     Some(state_path()?.with_file_name("project-execution-location.json"))
 }
 
-fn uuid(value: &Value, field: &str) -> Option<String> {
+pub(super) fn uuid(value: &Value, field: &str) -> Option<String> {
     let id = value[field].as_str()?;
     Some(uuid::Uuid::parse_str(id).ok()?.to_string())
 }
 
-pub(super) fn load() -> Option<(String, View)> {
+pub(super) fn read_data() -> Option<Value> {
     let input = std::fs::File::open(path()?).ok()?;
     let mut bytes = Vec::new();
     input.take(4097).read_to_end(&mut bytes).ok()?;
@@ -21,9 +22,11 @@ pub(super) fn load() -> Option<(String, View)> {
         return None;
     }
     let data: Value = serde_json::from_slice(&bytes).ok()?;
-    if data["version"] != 1 {
-        return None;
-    }
+    (data["version"] == 1).then_some(data)
+}
+
+pub(super) fn load() -> Option<(String, View)> {
+    let data = read_data()?;
     let project = uuid(&data, "project")?;
     let task = uuid(&data, "task")?;
     let execution = || uuid(&data, "execution");
@@ -153,9 +156,19 @@ pub(super) fn save(project: &str, view: &View) {
         _ => return,
     };
     data["project"] = json!(project);
+    write_data(data);
+}
+
+pub(super) fn write_data(mut data: Value) {
     data["version"] = json!(1);
     let Some(path) = path() else { return };
-    let Some(parent) = path.parent() else { return };
+    if let Err(error) = write_private_json(&path, &data) {
+        tracing::debug!(%error,"saving project execution location failed");
+    }
+}
+
+pub(super) fn write_private_json(path: &Path, data: &Value) -> std::io::Result<()> {
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     let temporary = path.with_extension(uuid::Uuid::new_v4().to_string());
     let saved = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
@@ -167,11 +180,11 @@ pub(super) fn save(project: &str, view: &View) {
             options.mode(0o600);
         }
         let file = options.open(&temporary)?;
-        serde_json::to_writer(file, &data)?;
-        std::fs::rename(&temporary, &path)
+        serde_json::to_writer(file, data)?;
+        std::fs::rename(&temporary, path)
     })();
-    if let Err(error) = saved {
+    if saved.is_err() {
         let _ = std::fs::remove_file(temporary);
-        tracing::debug!(%error,"saving project execution location failed");
     }
+    saved
 }

@@ -113,6 +113,60 @@ impl Recipe {
     }
 }
 
+pub(super) fn validate(db: &Connection, p: &Value) -> Result<Value> {
+    let project = service::uuid(p, "project_id")?;
+    let available: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id=?1 AND state!='archived')",
+        [&project],
+        |row| row.get(0),
+    )?;
+    ensure!(available, "invalid_state: project is unavailable");
+    let recipe: Recipe = serde_json::from_value(p["definition"].clone())?;
+    recipe.validate()?;
+    let data = serde_json::to_string(&recipe)?;
+    Ok(
+        json!({"reference":format!("{}@{}",recipe.key,recipe.version),
+        "sha256":store::digest(data.as_bytes()),"definition":recipe,
+        "environment":"runner_allowlist"}),
+    )
+}
+
+pub(super) fn delete(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
+    let project = service::uuid(p, "project_id")?;
+    let reference = service::field(p, "reference")?;
+    let recipe = get(tx, &project, reference)?;
+    let fingerprint = store::digest(serde_json::to_string(&recipe)?.as_bytes());
+    ensure!(
+        service::field(p, "expected_sha256")? == fingerprint,
+        "revision_conflict"
+    );
+    let referenced: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM workflows w JOIN workflow_revisions r ON r.workflow_id=w.id
+         JOIN json_each(r.ir_json,'$.nodes') node WHERE w.project_id=?1
+           AND json_extract(node.value,'$.node.check')=?2)",
+        params![project, reference],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        !referenced,
+        "invalid_state: Test Recipe is referenced by a Workflow revision"
+    );
+    tx.execute(
+        "DELETE FROM project_test_recipes WHERE project_id=?1 AND recipe_key=?2 AND version=?3",
+        params![project, recipe.key, recipe.version],
+    )?;
+    let seq = store::event(
+        tx,
+        "test_recipe.deleted",
+        "project",
+        &project,
+        i64::from(recipe.version),
+        &project,
+        &json!({"reference":reference,"sha256":fingerprint}),
+    )?;
+    Ok(json!({"project_id":project,"reference":reference,"event_seq":seq}))
+}
+
 pub(super) fn publish(tx: &Transaction<'_>, params: &Value) -> Result<Value> {
     let project = service::uuid(params, "project_id")?;
     let recipe: Recipe = serde_json::from_value(params["definition"].clone())?;
@@ -144,11 +198,20 @@ pub(super) fn publish(tx: &Transaction<'_>, params: &Value) -> Result<Value> {
 
 pub(super) fn query(db: &Connection, params: &Value) -> Result<Value> {
     let project = service::uuid(params, "project_id")?;
-    Ok(serde_json::to_value(get(
-        db,
-        &project,
-        service::field(params, "reference")?,
-    )?)?)
+    let recipe = get(db, &project, service::field(params, "reference")?)?;
+    if params["metadata"] != true {
+        return Ok(serde_json::to_value(recipe)?);
+    }
+    let latest: u32 = db.query_row(
+        "SELECT MAX(version) FROM project_test_recipes WHERE project_id=?1 AND recipe_key=?2",
+        params![project, recipe.key],
+        |row| row.get(0),
+    )?;
+    let data = serde_json::to_string(&recipe)?;
+    Ok(
+        json!({"project_id":project,"reference":format!("{}@{}",recipe.key,recipe.version),
+        "definition":recipe,"latest_version":latest,"sha256":store::digest(data.as_bytes())}),
+    )
 }
 
 pub(super) fn list(db: &Connection, params: &Value) -> Result<Value> {
