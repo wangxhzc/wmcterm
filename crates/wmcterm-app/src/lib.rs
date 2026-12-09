@@ -307,7 +307,11 @@ enum UserEvent {
         generation: u64,
         view: orchestration_browser::View,
         refresh: bool,
-        result: Result<Vec<orchestration_browser::Row>, String>,
+        result: Box<Result<orchestration_browser::Projection, String>>,
+    },
+    OrchestrationWrite {
+        generation: u64,
+        result: Result<(), String>,
     },
     ProjectCatalog {
         generation: u64,
@@ -1096,8 +1100,9 @@ struct WmctermApplication {
     project_ui: project_ui::ProjectUi,
     orchestration_generation: u64,
     orchestration_refresh_in_flight: bool,
-    orchestration_rows: Option<Result<Vec<orchestration_browser::Row>, String>>,
+    orchestration_rows: Option<Result<orchestration_browser::Projection, String>>,
     orchestration_prompt: Option<orchestration_browser::Prompt>,
+    orchestration_write: Option<project_ui::ExecutionWrite>,
     orchestration_loading: bool,
     orchestration_refresh: Option<(orchestration_browser::View, std::time::Instant)>,
     project_catalog: Option<Result<Vec<wmcterm_orchestration::Project>, String>>,
@@ -1344,6 +1349,7 @@ impl WmctermApplication {
             orchestration_refresh_in_flight: false,
             orchestration_rows: None,
             orchestration_prompt: None,
+            orchestration_write: None,
             orchestration_loading: false,
             orchestration_refresh: None,
             project_catalog: None,
@@ -3356,12 +3362,32 @@ impl WmctermApplication {
         if self.orchestration_loading && (refresh || !self.orchestration_refresh_in_flight) {
             return;
         }
+        if let Some((method, params)) = &command
+            && let Some(pending) = &self.orchestration_write
+            && (!pending.unknown
+                || !pending.checked
+                || pending.method != *method
+                || pending.params != *params)
+        {
+            return;
+        }
         self.orchestration_loading = true;
         self.orchestration_refresh_in_flight = refresh;
         self.orchestration_generation = self.orchestration_generation.wrapping_add(1);
         let generation = self.orchestration_generation;
+        if let Some((method, params)) = &command {
+            self.orchestration_write = Some(project_ui::ExecutionWrite {
+                generation,
+                method,
+                params: params.clone(),
+                view: view.clone(),
+                unknown: false,
+                checked: false,
+            });
+        }
+
         if !refresh {
-            self.project_compatibility();
+            self.project_browser_destination(&view);
             self.project_reset_legacy_scroll();
             self.rebuild_scene();
         }
@@ -3382,13 +3408,24 @@ impl WmctermApplication {
                 });
             }
             let action = match command {
-                Some((method, params)) => wmcterm_orchestration::call(method, params).map(|_| ()),
+                Some((method, params)) => {
+                    let result = wmcterm_orchestration::call(method, params).map(|_| ());
+                    let _ = proxy.send_event(UserEvent::OrchestrationWrite {
+                        generation,
+                        result: result.clone(),
+                    });
+                    result
+                }
                 None => Ok(()),
             };
             let mut result = orchestration_browser::load(&view, language);
             if let Err(error) = action {
-                if let Ok(rows) = &mut result {
-                    orchestration_browser::prepend_error(rows, error);
+                if let Ok(projection) = &mut result {
+                    if view.native_execution() {
+                        projection.operation_error = Some(error);
+                    } else {
+                        orchestration_browser::prepend_error(&mut projection.rows, error);
+                    }
                 } else {
                     result = Err(error);
                 }
@@ -3397,7 +3434,7 @@ impl WmctermApplication {
                 generation,
                 view,
                 refresh,
-                result,
+                result: Box::new(result),
             });
         });
     }
@@ -11993,12 +12030,26 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
             UserEvent::Rpc(request, response) => {
                 let _ = response.send(self.handle_rpc(request));
             }
+            UserEvent::OrchestrationWrite { generation, result } => {
+                if let Some(write) = &mut self.orchestration_write
+                    && write.generation == generation
+                {
+                    if let Err(error) = result
+                        && project_ui::uncertain_execution_write(&error)
+                    {
+                        write.unknown = true;
+                    } else {
+                        self.orchestration_write = None;
+                    }
+                }
+            }
             UserEvent::OrchestrationBrowser {
                 generation,
                 view,
                 refresh,
                 result,
             } => {
+                let result = *result;
                 if generation != self.orchestration_generation {
                     return;
                 }
@@ -12009,6 +12060,9 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 {
                     return;
                 }
+                if result.is_ok() && !refresh {
+                    self.remember_execution_location(&view);
+                }
                 if self.frame_metrics && result.is_ok() && !refresh {
                     let title = view.title(Language::English);
                     if let orchestration_browser::View::Patch { split, offset, .. } = &view {
@@ -12017,6 +12071,14 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                     } else {
                         eprintln!("wmcterm_view {title}");
                     }
+                }
+                if result.is_ok()
+                    && !refresh
+                    && let Some(write) = &mut self.orchestration_write
+                    && write.unknown
+                    && write.view == view
+                {
+                    write.checked = true;
                 }
                 self.orchestration_view = Some(view.clone());
                 use orchestration_browser::View;
@@ -12033,7 +12095,10 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                         std::time::Instant::now() + std::time::Duration::from_secs(seconds),
                     )
                 });
-                if refresh && self.orchestration_rows.as_ref() == Some(&result) {
+                if refresh
+                    && let (Some(Ok(previous)), Ok(current)) = (&self.orchestration_rows, &result)
+                    && previous.same_view(current)
+                {
                     return;
                 }
                 if workflow_refresh && self.frame_metrics {

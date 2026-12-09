@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod execution;
+mod execution_location;
+
 const PAGE_SIZE: usize = 16;
 const ROW: f32 = 30.0;
 const STATES: [&str; 8] = [
@@ -33,6 +36,7 @@ enum Page {
     Settings,
     Register,
     Compatibility,
+    Execution,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,6 +156,19 @@ struct Mutation {
     params: Value,
 }
 
+pub(super) struct ExecutionWrite {
+    pub generation: u64,
+    pub method: &'static str,
+    pub params: Value,
+    pub view: orchestration_browser::View,
+    pub unknown: bool,
+    pub checked: bool,
+}
+
+pub(super) fn uncertain_execution_write(error: &str) -> bool {
+    returned_rpc_error(error).is_none_or(|code| matches!(code, -32019 | -32021 | -32603))
+}
+
 #[derive(Debug)]
 pub(super) enum Reply {
     Read(Ticket, Result<Value, String>),
@@ -196,6 +213,11 @@ enum Action {
     Submit(Mutation),
     ClearConfirmation,
     RetryWrite,
+    BrowserBack,
+    BrowserActions,
+    ToggleRetryNode(String),
+    RetryNodes,
+    ReplayBrowserWrite,
 }
 
 #[derive(Default)]
@@ -252,6 +274,13 @@ pub(super) struct ProjectUi {
     editor_bounds: Option<ui::Bounds>,
     scroll: usize,
     legacy_scroll: usize,
+    execution_actions: bool,
+    execution_stack: Vec<(orchestration_browser::View, usize, usize)>,
+    restore_execution_scroll: Option<(usize, usize)>,
+    action_scroll: usize,
+    retry_nodes: Vec<String>,
+    location_loaded: bool,
+
     ticket: u64,
     loading: Vec<Ticket>,
     requested: Option<Query>,
@@ -297,6 +326,13 @@ impl Default for ProjectUi {
             editor_bounds: None,
             scroll: 0,
             legacy_scroll: 0,
+            execution_actions: false,
+            execution_stack: Vec::new(),
+            restore_execution_scroll: None,
+            action_scroll: 0,
+            retry_nodes: Vec::new(),
+            location_loaded: false,
+
             ticket: 0,
             loading: Vec::new(),
             requested: None,
@@ -443,6 +479,10 @@ impl ProjectUi {
                 {
                     self.project = Some(id.into());
                     self.query_page();
+                } else if let Some(id) = &self.project
+                    && self.detail.is_null()
+                {
+                    self.request(Query::Project(id.clone()));
                 }
             }
             Query::Project(id) => {
@@ -565,6 +605,13 @@ impl WmctermApplication {
         self.project_ui.mode = mode;
         self.project_ui.resizing = false;
         self.navigation_hover = None;
+        if mode == MainMode::Project && !self.project_ui.location_loaded {
+            self.project_ui.location_loaded = true;
+            if let Some((project, view)) = execution_location::load() {
+                self.project_ui.project = Some(project);
+                self.load_orchestration_view(view, None, false);
+            }
+        }
         if mode == MainMode::Project && self.project_ui.catalog.items.is_empty() {
             self.project_ui.request(Query::Catalog { cursor: None });
             self.start_project_read();
@@ -726,12 +773,31 @@ impl WmctermApplication {
         }
     }
 
-    pub(super) fn project_compatibility(&mut self) {
+    pub(super) fn project_browser_destination(&mut self, view: &orchestration_browser::View) {
         self.set_main_mode(MainMode::Project);
-        if self.project_ui.page != Page::Compatibility {
+        let state = &mut self.project_ui;
+        let destination = if view.native_execution() {
+            Page::Execution
+        } else {
+            Page::Compatibility
+        };
+        if state.page != destination || self.orchestration_view.as_ref() != Some(view) {
+            if state.page == Page::Execution
+                && state.restore_execution_scroll.is_none()
+                && let Some(parent) = self.orchestration_view.clone()
+            {
+                if state.execution_stack.len() == 20 {
+                    state.execution_stack.remove(0);
+                }
+                state
+                    .execution_stack
+                    .push((parent, state.legacy_scroll, state.action_scroll));
+            }
             self.orchestration_rows = None;
-            self.project_ui.go(Page::Compatibility);
-            self.project_ui.legacy_scroll = 0;
+            self.orchestration_view = Some(view.clone());
+            state.go(destination);
+            state.execution_actions = false;
+            state.retry_nodes.clear();
         }
     }
 
@@ -743,6 +809,20 @@ impl WmctermApplication {
             && let Some(field) = state.focus.take()
         {
             state.editor_mut(field).clear_preedit();
+        }
+        if matches!(
+            action,
+            Action::Select(_) | Action::SelectSettings(_) | Action::Page(_) | Action::StartRegister
+        ) {
+            self.orchestration_generation = self.orchestration_generation.wrapping_add(1);
+            self.orchestration_loading = false;
+            self.orchestration_refresh_in_flight = false;
+            self.orchestration_refresh = None;
+            self.orchestration_view = None;
+            self.orchestration_rows = None;
+            state.execution_stack.clear();
+            state.restore_execution_scroll = None;
+            state.retry_nodes.clear();
         }
         match action {
             Action::Select(ref id) | Action::SelectSettings(ref id) => {
@@ -1099,6 +1179,64 @@ impl WmctermApplication {
                         "Remove this managed Worktree? Git safety checks still apply.",
                         "移除此受管工作树？仍将执行 Git 安全检查。",
                     ));
+                }
+            }
+            Action::ReplayBrowserWrite => {
+                if let Some(write) = &self.orchestration_write
+                    && write.unknown
+                    && write.checked
+                {
+                    self.load_orchestration_view(
+                        write.view.clone(),
+                        Some((write.method, write.params.clone())),
+                        false,
+                    );
+                    return;
+                }
+            }
+            Action::BrowserBack => {
+                if let Some((previous, scroll, actions)) = state.execution_stack.pop() {
+                    state.restore_execution_scroll = Some((scroll, actions));
+                    self.load_orchestration_view(previous, None, false);
+                    return;
+                }
+                state.go(Page::Tasks);
+            }
+            Action::BrowserActions => state.execution_actions = !state.execution_actions,
+            Action::ToggleRetryNode(id) => {
+                if state.retry_nodes.contains(&id) {
+                    state.retry_nodes.retain(|selection| selection != &id);
+                } else {
+                    state.retry_nodes.push(id);
+                }
+            }
+            Action::RetryNodes => {
+                if let Some(Ok(projection)) = &self.orchestration_rows
+                    && let orchestration_browser::Content::Execution(graph) = &projection.content
+                {
+                    let task = &graph["current_task"];
+                    let selected = graph["nodes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|node| {
+                            string(node, "id")
+                                .is_some_and(|id| state.retry_nodes.iter().any(|value| value == id))
+                        })
+                        .filter_map(|node| string(node, "key").map(str::to_owned))
+                        .collect::<Vec<_>>();
+                    if !selected.is_empty() && task["execution_id"] == graph["id"] {
+                        self.orchestration_action(orchestration_browser::Action::Prompt(
+                            orchestration_browser::Prompt::WorkflowInputs {
+                                task: value(task, "id").into(),
+                                revision: task["revision"].as_i64().unwrap_or_default(),
+                                workflow: value(graph, "workflow_revision_id").into(),
+                                parent: string(graph, "id").map(str::to_owned),
+                                selected: Some(selected),
+                            },
+                        ));
+                        return;
+                    }
                 }
             }
             Action::Compatibility(action) => {
@@ -1712,6 +1850,48 @@ impl WmctermApplication {
                     );
                 }
             }
+            Page::Execution => {
+                execution::paint(
+                    &mut p,
+                    lang,
+                    rect(x, top, width, h - top),
+                    self.orchestration_view.as_ref(),
+                    self.orchestration_rows.as_ref(),
+                    self.orchestration_loading && !self.orchestration_refresh_in_flight,
+                );
+                if let Some(write) = &self.orchestration_write
+                    && write.unknown
+                {
+                    let y = h - 35.0;
+                    p.fill(rect(x, y, width, 33.0), p.chrome);
+                    p.text(
+                        rect(x + 8.0, y + 5.0, width - 214.0, 26.0),
+                        t(
+                            "Write result unknown · refresh the original page",
+                            "提交结果未知 · 请刷新原页面",
+                        ),
+                        13.0,
+                        p.warning,
+                    );
+                    if write.checked {
+                        p.button(
+                            rect(x + width - 195.0, y + 1.0, 188.0, 29.0),
+                            t("Retry the same request", "按原请求重试"),
+                            Action::ReplayBrowserWrite,
+                            false,
+                        );
+                    } else {
+                        p.button(
+                            rect(x + width - 195.0, y + 1.0, 188.0, 29.0),
+                            t("Recheck original page", "核对原页面"),
+                            Action::Compatibility(orchestration_browser::Action::Show(
+                                write.view.clone(),
+                            )),
+                            false,
+                        );
+                    }
+                }
+            }
             Page::Compatibility => {
                 if let Some(view) = &self.orchestration_view {
                     p.text(
@@ -1731,7 +1911,8 @@ impl WmctermApplication {
                     );
                 } else if let Some(result) = &self.orchestration_rows {
                     match result {
-                        Ok(rows) => {
+                        Ok(projection) => {
+                            let rows = &projection.rows;
                             let capacity = ((h - top - 10.0) / ROW).max(1.0) as usize;
                             let visible =
                                 ui::scrolled_range(rows.len(), p.state.legacy_scroll, capacity);
@@ -1912,12 +2093,20 @@ impl WmctermApplication {
             )
         } else {
             match p.page {
+                Page::Execution
+                    if p.execution_actions
+                        || (self.window_size.width as f32 - sidebar >= 850.0
+                            && self.cursor_position.0 >= self.window_size.width as f32 - 250.0) =>
+                {
+                    (&mut p.action_scroll, 250)
+                }
+                Page::Execution => (&mut p.legacy_scroll, 260),
                 Page::Compatibility => (
                     &mut p.legacy_scroll,
                     self.orchestration_rows
                         .as_ref()
                         .and_then(|result| result.as_ref().ok())
-                        .map_or(0, |rows| rows.len().saturating_sub(1)),
+                        .map_or(0, |projection| projection.rows.len().saturating_sub(1)),
                 ),
                 Page::Tasks | Page::Reviews => {
                     (&mut p.tasks.scroll, p.tasks.items.len().saturating_sub(1))
@@ -1939,6 +2128,10 @@ impl WmctermApplication {
                 state.context_project = None;
                 self.rebuild_scene();
             }
+            return;
+        }
+        if state.page == Page::Execution && event.logical_key == Key::Named(NamedKey::Escape) {
+            self.apply_project_action(Action::BrowserBack);
             return;
         }
         if state.confirmation.is_some() {
@@ -2508,9 +2701,12 @@ fn paint_task_detail(p: &mut Paint<'_>, lang: Language, area: ui::Bounds) {
         );
         p.button(
             rect(x, y + 153.0, w.min(250.0), 29.0),
-            t("Execution, run and review", "执行、运行与审查"),
+            t("Execution history", "执行批次历史"),
             Action::Compatibility(orchestration_browser::Action::Show(
-                orchestration_browser::View::Task(id.into()),
+                orchestration_browser::View::history(
+                    value(&p.state.task, "project_id").into(),
+                    id.into(),
+                ),
             )),
             true,
         );
@@ -2665,12 +2861,23 @@ fn paint_trees(p: &mut Paint<'_>, lang: Language, area: ui::Bounds) {
 }
 
 impl WmctermApplication {
+    pub(super) fn remember_execution_location(&self, view: &orchestration_browser::View) {
+        if self.project_ui.page == Page::Execution
+            && let Some(project) = &self.project_ui.project
+        {
+            execution_location::save(project, view);
+        }
+    }
+
     pub(super) fn project_wants_compatibility(&self) -> bool {
-        self.project_ui.page == Page::Compatibility
+        matches!(self.project_ui.page, Page::Compatibility | Page::Execution)
     }
 
     pub(super) fn project_reset_legacy_scroll(&mut self) {
-        self.project_ui.legacy_scroll = 0;
+        let state = &mut self.project_ui;
+        let (scroll, actions) = state.restore_execution_scroll.take().unwrap_or((0, 0));
+        state.legacy_scroll = scroll;
+        state.action_scroll = actions;
     }
 }
 

@@ -62,6 +62,7 @@ pub(super) fn dispatch(
         "task.get" => read_task(db, &uuid(params, "task_id")?),
         "task.list" => list_tasks(db, params),
         "execution.get" => read_execution(db, &uuid(params, "execution_id")?),
+        "execution.list" => list_executions(db, params),
         _ => bail!("method_not_found"),
     }
 }
@@ -669,14 +670,84 @@ fn cancel(tx: &Transaction<'_>, p: &Value) -> Result<Value> {
     )
 }
 
+pub(super) const EXECUTION_STATES: &[&str] = &[
+    "queued",
+    "running",
+    "blocked",
+    "awaiting_review",
+    "cancelling",
+    "succeeded",
+    "failed",
+    "cancelled",
+];
+
+fn list_executions(db: &Connection, params: &Value) -> Result<Value> {
+    let task = uuid(params, "task_id")?;
+    let project: String =
+        db.query_row("SELECT project_id FROM tasks WHERE id=?1", [&task], |row| {
+            row.get(0)
+        })?;
+    if !params["project_id"].is_null() {
+        ensure!(
+            uuid(params, "project_id")? == project,
+            "execution history project mismatch"
+        );
+    }
+    let state = if params["state"].is_null() {
+        None
+    } else {
+        let state = params["state"]
+            .as_str()
+            .context("expected an execution state")?;
+        ensure!(EXECUTION_STATES.contains(&state), "unknown execution state");
+        Some(state)
+    };
+    let before = if params["before"].is_null() {
+        None
+    } else {
+        Some(
+            params["before"]
+                .as_i64()
+                .filter(|value| *value > 0)
+                .context("expected a positive execution number")?,
+        )
+    };
+    let limit = params["limit"].as_i64().unwrap_or(24).clamp(1, 60) as usize;
+    let mut statement = db.prepare(
+        "SELECT id,execution_no,state,revision,workflow_revision_id,primary_worktree_id,
+                base_oid,parent_execution_id,created_ms,finished_ms
+         FROM executions WHERE task_id=?1 AND (?2 IS NULL OR execution_no<?2)
+           AND (?3 IS NULL OR state=?3) ORDER BY execution_no DESC LIMIT ?4",
+    )?;
+    let mut items = statement.query_map(params![task,before,state,limit+1], |row| {
+        Ok(json!({
+            "id":row.get::<_,String>(0)?, "execution_no":row.get::<_,i64>(1)?,
+            "state":row.get::<_,String>(2)?, "revision":row.get::<_,i64>(3)?,
+            "workflow_revision_id":row.get::<_,String>(4)?, "worktree_id":row.get::<_,Option<String>>(5)?,
+            "base_oid":row.get::<_,String>(6)?, "parent_execution_id":row.get::<_,Option<String>>(7)?,
+            "created_ms":row.get::<_,i64>(8)?, "finished_ms":row.get::<_,Option<i64>>(9)?
+        }))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let next = if items.len() > limit {
+        items.pop();
+        items.last().and_then(|item| item["execution_no"].as_i64())
+    } else {
+        None
+    };
+    Ok(json!({"task_id":task,"project_id":project,"items":items,"next_before":next}))
+}
+
 pub(super) fn read_execution(db: &Connection, id: &str) -> Result<Value> {
     let mut value=db.query_row("SELECT task_id,workflow_revision_id,primary_worktree_id,base_oid,state,revision,not_before_ms,
         json_extract(frozen_json,'$.workflow_failure') IS NOT NULL,
-        EXISTS(SELECT 1 FROM workflow_execution_control c WHERE c.execution_id=executions.id)
+        EXISTS(SELECT 1 FROM workflow_execution_control c WHERE c.execution_id=executions.id),
+        execution_no,parent_execution_id,created_ms,finished_ms
         FROM executions WHERE id=?1",[id],|r|Ok(json!({"id":id,"task_id":r.get::<_,String>(0)?,
             "workflow_revision_id":r.get::<_,String>(1)?,"primary_worktree_id":r.get::<_,Option<String>>(2)?,
             "base_oid":r.get::<_,String>(3)?,"state":r.get::<_,String>(4)?,"revision":r.get::<_,i64>(5)?,
-            "not_before_ms":r.get::<_,i64>(6)?,"workflow":r.get::<_,bool>(7)?,"paused":r.get::<_,bool>(8)?})))?;
+            "not_before_ms":r.get::<_,i64>(6)?,"workflow":r.get::<_,bool>(7)?,"paused":r.get::<_,bool>(8)?,
+            "execution_no":r.get::<_,i64>(9)?,"parent_execution_id":r.get::<_,Option<String>>(10)?,
+            "created_ms":r.get::<_,i64>(11)?,"finished_ms":r.get::<_,Option<i64>>(12)?})))?;
     let mut stmt=db.prepare("SELECT id,node_key,worktree_id,agent_revision_id,state,kind,revision,COALESCE(result_json,'null'),EXISTS(SELECT 1 FROM workflow_node_control c WHERE c.node_id=nodes.id),
         (SELECT id FROM operation_intents o WHERE o.resource_id=nodes.id AND o.resource_type='node'
           AND o.kind IN ('workflow.conflict.edit','workflow.integrate.resolve') AND o.state='planned' LIMIT 1),

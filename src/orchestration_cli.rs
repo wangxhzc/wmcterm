@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::io::Read;
 use wmcterm_orchestration::call;
@@ -353,6 +353,22 @@ pub fn run(scope: &str, args: Vec<String>) -> Result<()> {
             "artifact.get",
             json!({"execution_id":execution,"node_id":node,"name":name,"offset":offset.parse::<u64>()?}),
         )?,
+        ("execution", ["list", task, options @ ..]) => {
+            let mut params = json!({"task_id":task});
+            let mut options = options.iter();
+            while let Some(flag) = options.next() {
+                let option = options
+                    .next()
+                    .context("missing execution history option value")?;
+                match *flag {
+                    "--state" => params["state"] = json!(option),
+                    "--before" => params["before"] = json!(option.parse::<i64>()?),
+                    "--limit" => params["limit"] = json!(option.parse::<i64>()?),
+                    _ => bail!("unknown execution list option {flag}"),
+                }
+            }
+            rpc("execution.list", params)?
+        }
         ("execution", ["get", id]) => rpc("execution.get", json!({"execution_id":id}))?,
         ("run", ["continue", id, session, revision, text]) => rpc(
             "run.continue",

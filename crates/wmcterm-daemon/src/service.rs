@@ -154,7 +154,7 @@ impl Service {
 
             "service.hello" => Ok(
                 json!({"protocol":{"major":1,"minor":0}, "instance_id":self.epoch,
-                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests","diff_snapshots","workflow_catalog","workflow_schedules","workflow_artifacts","workflow_node_control","workflow_resource_budget","project_test_recipes","workflow_file_artifacts","workflow_retry_preview","service_diagnostics"],
+                "stream_id":store::stream(&self.db)?,"phase":"ready","capabilities":["projects","worktrees","events","task_catalog","execution_history","agent_definitions","scheduler_control","runtime_queries","runtime_control","runtime_requests","diff_snapshots","workflow_catalog","workflow_schedules","workflow_artifacts","workflow_node_control","workflow_resource_budget","project_test_recipes","workflow_file_artifacts","workflow_retry_preview","service_diagnostics"],
                 "limits":{"frame_bytes":wmcterm_orchestration::MAX_FRAME}}),
             ),
             "service.diagnostics" => {

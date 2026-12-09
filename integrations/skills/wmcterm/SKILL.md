@@ -433,6 +433,9 @@ interactive workspace, pane, and surface control.
 ### Linux orchestration task views
 
 `wmcterm task list PROJECT_UUID` reads the independent daemon's task catalog.
+Use `wmcterm execution list TASK_UUID --state succeeded` to find completed
+batches. Pass the returned `next_before` as `--before EXECUTION_NO` with the
+same filter to fetch the next page.
 Use `wmcterm execution get EXECUTION_UUID` to find node IDs and
 `wmcterm run list NODE_UUID` to find Run IDs. Inspect the available history with
 `wmcterm run transcript RUN_UUID`. These platform Run IDs are distinct from the

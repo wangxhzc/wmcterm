@@ -213,3 +213,17 @@ Codex Agent Revision 的 `model` 可为 `default` 或精确的 Provider 模型 I
 `wmcterm service capabilities` 返回 IPC 版本、能力和限额。 `wmcterm service diagnostics` 对应只读 `service.diagnostics`，返回 schema、数据库页占用、工件载荷字节、Transcript 数量、未决作用域与写租约计数以及生产准入原因。报告省略认证、输入和业务文件。单 Run 的 CPU、Memory、PIDs 和 Token 使用量继续通过 Run 查询读取。
 
 `wmcterm service drain` 使用现有 `service.stop` 并等待同一 IPC 端点撤下。超时返回非零。 `wmctermd doctor` 可在 daemon 离线时执行。备份和恢复通过离线本机命令操作，同一服务锁保护运行目录。
+
+### Project GUI M3 执行历史
+
+`service.hello.capabilities` 包含 `execution_history`。新增只读 `execution.list`。请求使用必填的 `task_id`，可选 `project_id` 用于校验项目归属。可选 `state` 接受 `queued`、`running`、`blocked`、`awaiting_review`、`cancelling`、`succeeded`、`failed`、`cancelled`。可选 `before` 是排除自身的正整数批次号。默认页大小 24，上限 60，按批次号倒序。未知状态、无效游标和归属不匹配走常规 RPC 参数错误。
+
+返回 `task_id`、`project_id`、`items` 和 `next_before`。每项包含 Execution ID、批次号、状态、revision、Workflow revision、Worktree、基准 OID、父批次和起止时间。下一页使用原过滤条件及响应的 `next_before`。首屏刷新可以看到新批次。按状态过滤是实时查询，状态迁移可能改变后续页的内容。
+
+`execution.get` 增加 `execution_no`、`parent_execution_id`、`created_ms`、`finished_ms`。 `run.get/list` 增加 `execution_id` 和 `task_id`，供运行详情回到所属节点。字段扩展与原有调用兼容，Schema 仍为 10。GUI 的业务写入沿用既有审批、审查、执行和幂等契约。
+
+```sh
+wmcterm execution list TASK_UUID --state succeeded --limit 24
+wmcterm execution list TASK_UUID --state succeeded --before EXECUTION_NO --limit 24
+wmcterm execution get EXECUTION_UUID
+```

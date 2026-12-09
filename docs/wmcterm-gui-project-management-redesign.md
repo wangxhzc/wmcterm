@@ -232,3 +232,62 @@ python3 -B scripts/project-mode-gpu-smoke.py target/release/wmcterm --report /tm
 | 项目导航 | [注册与 Git 预览](screenshots/gui-m2/04-registration-en.png) · [项目设置](screenshots/gui-m2/10-project-settings-en.png) · [收起侧栏](screenshots/gui-m2/08-project-sidebar-collapsed-en.png) |
 | 任务和工作树 | [任务列表](screenshots/gui-m2/05-task-list-en.png) · [草稿表单](screenshots/gui-m2/06-draft-en.png) · [第二页](screenshots/gui-m2/15-task-page-two-en.png) · [Worktree 与详情](screenshots/gui-m2/07-worktrees-en.png) · [移除确认](screenshots/gui-m2/16-worktree-remove-confirm-en.png) · [原有执行详情入口](screenshots/gui-m2/14-task-execution-compatibility-en.png) |
 | 尺寸、语言和服务状态 | [窄窗口](screenshots/gui-m2/09-project-narrow-en.png) · [Workspace 中文](screenshots/gui-m2/11-workspace-zh-CN.png) · [Project 中文](screenshots/gui-m2/12-project-overview-zh-CN.png) · [服务离线](screenshots/gui-m2/13-project-offline-zh-CN.png) · [150% DPI](screenshots/gui-m2/17-project-150-percent-en.png) |
+
+## M3 执行与审查实施
+
+实施基线为 `04d4aa9`。选择 Project → 任务 → 执行历史可按状态查看所选任务的批次。历史通过批次号游标分页，支持前后翻页。批次中的 DAG 以原生分层依赖表展示，边来自后端 `parent_id/child_id`，打开节点和选择重跑节点使用节点 UUID。每次确认重跑前由 daemon 根据选定节点及输入生成预览。新执行和原始执行分别保留。
+
+执行详情显示批次、基准、工作树及真实节点状态。节点提供 Run、工件、冻结候选和审查证据。Run 显示会话、Turn、Transcript、工具摘要和待处理请求，沿用暂停、继续、中断、取消和审批操作。执行内容与操作区分别滚动，窄窗口经“操作”切换。Diff 文件与 patch 均通过冻结快照查询，原生视图支持统一和并排布局、文件评论、旧行与新行锚定的行评论。Review 与 Gate 显示同一候选并调用原审批接口，批准仍由 daemon 核对候选身份和 revision。现有只读 Reviewer 和写租约由原有 Runner 和 daemon 管理。
+
+业务页面读取使用异步 RPC 和导航代次。旧响应不能替换当前 Project 内容。写操作可跨页面完成，响应不明确时保留同一幂等请求，显式读取原操作目标后方可重发原请求。导航检查点记录 UUID、历史过滤与游标、Transcript 序号和 Diff 位置。首次启动进入 Workspace，切换 Project 时查询 daemon 恢复已保存的执行页。当前窗口内返回时还保留内容和操作区的滚动位置。
+
+[RPC 增量](agent-orchestration-api.md#project-gui-m3-执行历史)包括 `execution.list` 和 Execution、Run 的向后兼容字段扩展。服务、Scheduler、Runner、SQLite schema 10 沿用现有实现。Agent 与 Workflow 定义、测试配方、周期任务和全局服务设置继续使用兼容页，留待 M4 迁移。完整终端、DAG、Transcript、Diff 同负载验收留到 M5。
+
+### M3 验收与复现（2026-12-09）
+
+| 范围 | 实际验证 |
+| --- | --- |
+| Execution 历史 | 测试仓库的同一任务生成 55 个真实批次。CLI 以 11 条分页按降序遍历，过滤无匹配状态和错误状态。Release 点击第二页，重开窗口后按原过滤和游标恢复，进入页首具体批次。另一个项目及任务的批次范围独立。 |
+| DAG、Run、重跑 | Fake Provider 和真实 daemon 生成五角色节点、依赖、Run 与 Transcript。通过节点进入 Run，关闭并重开 GUI 后恢复 Run，人工 Gate 继续待处理。界面提出修改后重新勾选 Implementer、填写输入、生成新预览并确认。服务端持久化新的 Execution、相应下游节点和快照，保留旧批次。 |
+| Diff、审查及人工门 | 从候选 Review 打开其冻结 Diff。另用有实际编辑的临时 Worktree 验证 Unified、Side-by-side、文件评论和新旧侧行评论写入。在 150% DPI 的窄布局打开操作区并批准新 Gate。P3 回归验证候选变化导致旧批准失效，P4 回归验证事务回滚、候选证据篡改拒绝和已完成节点恢复。 |
+| 模式、IPC、既有业务 | M1/M2 Release 回归覆盖同一终端身份、持续输出、项目注册、草稿和 Worktree 保护。P1/P2 目录及持久开关、UI、Runtime Control 和 Window State 通过。 |
+| 真 Codex | 0.174.0 App Server 与本机 SSE，在普通用户委托单元和私有网络中验证正式 Launcher。Reviewer 只读访问冻结代码，结构化 Finding、工具与模型网络分离、退出证明和租约释放通过。关闭并重开 Release GUI 后，从持久 Run 恢复待处理的真实 Codex 请求，点击拒绝并核对 provider 回执。运行回归也覆盖受限批准、结构化输入、继续、中断、取消、资源作用域清理及异常恢复。 |
+| Cargo | `fmt --check`、workspace Clippy、Workspace Test 和两个 Release 构建通过。全量测试 513 通过、0 失败，原有 4 项默认忽略保持。 |
+| 后续 | M3 的物理 GPU 数据用于终端持续输出、Project 模式切换和冻结 patch 视图专项。多负载同可见、同负载的 20% 配对验收留到 M5。GUI 内完整 Workflow 定义及全局资源编辑留到 M4。 |
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace -- --test-threads=1
+cargo build --release -p wmcterm -p wmcterm-daemon --bin wmcterm --bin wmctermd
+cargo build --release -p wmcterm-daemon --features runtime-fixture --example wmctermd-runtime-fixture
+xvfb-run -a -s '-screen 0 1680x1050x24 -noreset' python3 -B scripts/project-execution-ui-smoke.py \
+  --cli target/release/wmcterm --fixture target/release/examples/wmctermd-runtime-fixture \
+  --shots /tmp/wmcterm-m3-shots
+python3 -B scripts/project-execution-ui-smoke.py --cli target/release/wmcterm \
+  --fixture target/release/examples/wmctermd-runtime-fixture \
+  --shots /tmp/wmcterm-m3-gpu-shots --report /tmp/wmcterm-m3-gpu.json
+```
+
+Reviewer 复验沿用 [正式 Launcher 验证](agent-orchestration-tasks.md)的临时用户单元、CPU/Memory/PIDs 委托、私有网络和普通用户身份。将校验过的 0.2.0 发布包内 `wmcterm-bwrap` 放在测试 daemon 同目录，构建该 daemon 时通过 `WMCTERM_BWRAP_SHA256` 绑定其摘要。对 `scripts/orchestration-runtime-smoke.py` 传入绝对路径 `--daemon`、`--cli`、`--codex` 和当前 `--unit`，仅 Reviewer 使用 `--review-only`。原生审批恢复回归使用 `--m3-approval-screenshot /tmp/wmcterm-m3-approval.png`，覆盖本机 SSE 和 GUI 重开。正向限权审批、结构化输入、继续与中断的专项证据来自 CLI/RPC，M3 窗口加载和请求恢复另有实测。
+
+### M3 Release 截图
+
+| 页面 | 证据 |
+| --- | --- |
+| 执行批次 | [历史首页](screenshots/gui-m3/01-execution-history.png) · [第二页](screenshots/gui-m3/13-execution-history-page-two.png) · [切换项目](screenshots/gui-m3/14-other-project-scope.png) |
+| 工作流和运行 | [DAG](screenshots/gui-m3/02-workflow-dag.png) · [节点](screenshots/gui-m3/03-workflow-node.png) · [Run、Turn 与 Transcript](screenshots/gui-m3/04-run-transcript.png) · [重开后的 Run](screenshots/gui-m3/05-restored-run.png) · [真实 Codex 待审批](screenshots/gui-m3/16-codex-pending-approval.png) |
+| 候选与审查 | [人工 Gate](screenshots/gui-m3/06-human-gate.png) · [Review](screenshots/gui-m3/07-review.png) · [候选测试工件](screenshots/gui-m3/15-candidate-test-artifact.png) · [快照文件](screenshots/gui-m3/08-frozen-diff.png) · [Unified](screenshots/gui-m3/09-unified-patch.png) · [Side-by-side](screenshots/gui-m3/10-side-by-side-patch.png) |
+| 重跑与 DPI | [选择性重跑预览](screenshots/gui-m3/11-selective-retry-preview.png) · [150% DPI 的 Gate](screenshots/gui-m3/12-gate-150-percent.png) |
+
+### M3 物理 GPU 专项
+
+[逐帧数据与三轮结果](benchmarks/gui-m3-execution.json)来自 Intel UHD 730、Vulkan 和独立 Mutter/Xwayland 后台虚拟屏幕。各轮保持 1200×740 窗口和 180 行/秒，依次测试暖机终端、持续输出期间切换模式、冻结 patch 统一与并排布局切换。各轮验证全部 5,400 行序号连续。记录的 `frame_work` 包含 CPU 场景构建与渲染回调。GPU 引擎占用率单列，GPU 执行时间和实际呈现延迟仍待专项采集。
+
+| 最终 Release 场景 | 帧数 | p95 | p99 | 最大值 | 峰值 RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 暖机持续终端 | 207 | 1.501 ms | 1.734 ms | 2.077 ms | 108.9 MiB |
+| 输出期间切换 Workspace / Project | 278 | 1.552 ms | 3.784 ms | 4.309 ms | 111.2 MiB |
+| 冻结 patch 切换布局 | 32 | 1.498 ms | 1.616 ms | 1.616 ms | 106.8 MiB |
+
+三轮暖机终端 p95 为 1.432–1.501 ms，低于 `7148912` 的 7.421 ms 固定对照。模式切换 p95 为 1.552–1.732 ms，其中一轮相对其暖机终端增加 20.95%。该场景包含终端隐藏时段，数据保留为专项诊断。同可见负载的正式 20% 配对验收留到 M5。本轮终端输入使用 IPC 发送到 PTY，以轮询检测回执文件。80 ms 轮询间隔限制了输入尾延迟的测量精度。150% DPI 覆盖 X11 固定缩放，跨物理显示器热切换仍待复验。

@@ -2,7 +2,9 @@
 """Exercise the daemon-owned single-Agent runtime with Fake or real Codex and a local model."""
 
 import argparse
+import csv
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -118,6 +120,44 @@ def gui_create(args, root, env, cli, project):
             gui_root(key)
             choose(key, "GUI draft")
     print("PASS: native GUI created a draft; daemon retained it across GUI restart")
+
+
+def m3_pending_approval(args, root, env, cli, project, task, run, request):
+    """Open the current Project Run page, restart the GUI and decline there."""
+    with display(root, env) as x11:
+        x11["WMCTERM_FRAME_METRICS"] = "1"
+        state = Path(x11["XDG_DATA_HOME"]) / "wmcterm/project-execution-location.json"
+        state.parent.mkdir(exist_ok=True)
+        state.write_text(json.dumps({
+            "version": 1, "view": "run", "follow": True,
+            "project": project, "task": task, "run": run,
+        }))
+        for responding in (False, True):
+            with window(args, root, x11) as key:
+                target = key("getwindowfocus")
+                key("windowsize", target, "1200", "740")
+                key("mousemove", "--window", target, "173", "20", "click", "1")
+                log = root / "gui-smoke.log"
+                wait_for(lambda: "wmcterm_view Run and transcript" in log.read_text(), timeout=6)
+                assert cli("request", "list", run)["items"][0]["state"] == "pending"
+                if not responding:
+                    key("mousemove", "--window", target, "80", "20", "click", "1")
+                    assert cli("request", "list", run)["items"][0]["state"] == "pending"
+                    key("mousemove", "--window", target, "173", "20", "click", "1")
+                    assert cli("request", "list", run)["items"][0]["state"] == "pending"
+                    continue
+                shot = args.m3_approval_screenshot
+                subprocess.run(["import", "-window", target, shot], env=x11, check=True)
+                pixels = subprocess.check_output(["convert", shot, "-colorspace", "Gray", "-negate",
+                                                  "-auto-level", "-resize", "200%", "png:-"])
+                words = subprocess.check_output(["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
+                                                input=pixels, stderr=subprocess.DEVNULL).decode()
+                decline = next(row for row in csv.DictReader(io.StringIO(words), delimiter="\t")
+                               if row["text"].casefold() == "decline" and int(row["left"]) > 1500)
+                key("mousemove", "--window", target, str(int(decline["left"]) // 2 + 5),
+                    str((int(decline["top"]) + int(decline["height"]) // 2) // 2), "click", "1")
+                wait_for(lambda: any(item["id"] == request and item["state"] == "resolved"
+                                     for item in cli("request", "list", run)["items"]), timeout=6)
 
 
 class BudgetPreflight(ThreadingHTTPServer):
@@ -437,10 +477,16 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                 request = wait_for(lambda: cli("request", "list", active[0]["id"])["items"])[0]
                 assert request["state"] == "pending"
                 assert request["summary"]["choices"] == ["decline"]
-                assert cli("request", "reply", request["id"], request["revision"])["state"] == "decided"
+                if args.m3_approval_screenshot:
+                    m3_pending_approval(args, root, env, cli, project["id"], approval["id"],
+                                        active[0]["id"], request["id"])
+                    print("PASS: M3 native Run restored pending Codex approval after GUI restart and declined it")
+                else:
+                    assert cli("request", "reply", request["id"], request["revision"])["state"] == "decided"
                 wait_for(lambda: cli("task", "get", approval["id"])["state"] in ("succeeded", "failed"))
                 assert cli("request", "list", active[0]["id"])["items"][0]["state"] == "resolved"
-                print("PASS: real Codex approval through daemon persisted request, CLI decline, provider resolution")
+                interface = "M3 GUI" if args.m3_approval_screenshot else "CLI"
+                print(f"PASS: real Codex approval through daemon persisted request, {interface} decline, provider resolution")
 
                 grant_tree = cli("worktree", "create", project["id"], project["revision"])["worktree_id"]
                 grant_task = cli("task", "create", project["id"], grant_tree,
@@ -904,12 +950,15 @@ def main():
     parser.add_argument("--gui", action="store_true")
     parser.add_argument("--review-only", action="store_true")
     parser.add_argument("--review-screenshot")
+    parser.add_argument("--m3-approval-screenshot", type=lambda path: Path(path).resolve())
     parser.add_argument("--review-timeout", action="store_true")
     parser.add_argument("--gpu-report")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--budget-preflight", action="store_true")
     mode.add_argument("--host-network-preflight", action="store_true")
     args = parser.parse_args()
+    if args.m3_approval_screenshot and (not args.daemon or not args.codex or not args.unit):
+        parser.error("--m3-approval-screenshot requires Release daemon and isolated Codex")
     args.review_only |= args.review_timeout or bool(args.gpu_report)
     if args.gpu_report and args.review_timeout:
         parser.error("--gpu-report requires a successful synthetic review")

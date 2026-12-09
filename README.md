@@ -754,8 +754,11 @@ Choose a project in the sidebar, then use its header tabs for **Overview**,
 **Tasks**, **Worktrees**, **Workflows**, **Code review**, and **Settings**. Task
 lists show status, priority, target Worktree, and latest execution. They support
 status filters, pagination, and search within the current page. A draft form
-edits the title, instructions, and priority. Execution, Run, Diff and Review
-details remain available from each task. Open a normal project terminal from
+edits the title, instructions, and priority. **Execution history** opens a
+paginated list with a state filter. Choose a batch to see its nodes and
+dependencies, then open a Run, transcript, artifact, Diff, Review, or Human
+Gate. Project mode reloads the saved execution route when the GUI reopens.
+Open a normal project terminal from
 the overview. Managed Worktree creation and removal use the daemon's Git checks.
 
 Open **Background Codex Setup** from the command palette or project management on
@@ -767,11 +770,12 @@ confirmation, and starting the service is a separate confirmed action. The servi
 still checks its production admission conditions on startup. Units with existing
 overrides can continue to be configured using the documented CLI procedure.
 
-Use project management to create a draft, inspect a Run, or review its output
-and pending requests. CLI
-navigation includes `wmcterm task list PROJECT_UUID`, `wmcterm execution get
-EXECUTION_UUID`, `wmcterm run list NODE_UUID`, and `wmcterm run transcript
-RUN_UUID`. Scheduler and project pause controls are persistent.
+Use `wmcterm execution list TASK_UUID --state succeeded` to find completed
+batches. Reuse `next_before` as `--before EXECUTION_NO` with the same filter
+to fetch the next page. Use `wmcterm execution get EXECUTION_UUID`,
+`wmcterm run list NODE_UUID`, and `wmcterm run transcript RUN_UUID` to follow
+the batch into its nodes and output. Scheduler and project pause controls are
+persistent.
 
 The regular service reports the production execution gate in `wmcterm service
 status`. The release daemon also supports local Codex acceptance in a disposable
@@ -972,8 +976,8 @@ accepts the current Worktree's existing read access for one turn.
 
 ### Git Diff and snapshot review (Linux)
 
-Open **Project Tasks** in the command palette and choose a Task with a settled
-Execution. Under **Diff snapshots**, capture a comparison, refresh until it is
+In **Projects → Tasks**, open **Execution history** and choose a settled
+batch. Under **Diff snapshots**, capture a comparison, refresh until it is
 ready, then open a file. The native view offers unified and side-by-side patches,
 hunk jumps and snapshot-anchored comments. Bind `orchestration.diff.toggle_layout`
 in `[keybindings]` to switch layouts from the file view. The base comparison can be reviewed

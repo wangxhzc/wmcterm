@@ -5,7 +5,6 @@ use crate::{
     production_setup::{self, Operation, Setup},
 };
 use serde_json::{Value, json};
-use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum View {
@@ -28,6 +27,13 @@ pub(crate) enum View {
         reference: String,
     },
     Task(String),
+    History {
+        project: String,
+        task: String,
+        state: Option<&'static str>,
+        before: Option<i64>,
+        previous: Vec<Option<i64>>,
+    },
     Agents {
         task: String,
         project: String,
@@ -100,6 +106,33 @@ pub(crate) enum View {
 }
 
 impl View {
+    pub(crate) fn native_execution(&self) -> bool {
+        matches!(
+            self,
+            Self::History { .. }
+                | Self::RetryPreview(_)
+                | Self::WorkflowDag { .. }
+                | Self::WorkflowNode { .. }
+                | Self::Artifact { .. }
+                | Self::Run { .. }
+                | Self::Snapshots { .. }
+                | Self::Diff { .. }
+                | Self::Reviews { .. }
+                | Self::Review { .. }
+                | Self::Patch { .. }
+        )
+    }
+
+    pub(crate) fn history(project: String, task: String) -> Self {
+        Self::History {
+            project,
+            task,
+            state: None,
+            before: None,
+            previous: Vec::new(),
+        }
+    }
+
     pub(crate) fn title(&self, language: Language) -> &'static str {
         let title = match self {
             Self::Projects => ("Project tasks", "项目任务"),
@@ -110,6 +143,7 @@ impl View {
             Self::RetryPreview(_) => ("Selective retry preview", "选择性重跑预览"),
             Self::Tasks(_) | Self::TaskPage { .. } => ("Tasks", "任务"),
             Self::Task(_) => ("Task and execution", "任务与执行批次"),
+            Self::History { .. } => ("Execution history", "执行批次历史"),
             Self::Agents { .. } => ("Select an Agent revision", "选择 Agent 修订版"),
             Self::WorkflowCatalog { .. } => ("Workflow revisions", "工作流修订版"),
             Self::WorkflowDag { .. } => ("Workflow dependencies", "工作流依赖"),
@@ -761,9 +795,96 @@ fn load_setup(rows: &mut Vec<Row>, setup: &Setup, lang: Language) {
     ));
 }
 
-pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
+#[derive(Debug, PartialEq)]
+pub(crate) enum Content {
+    None,
+    History {
+        task: Value,
+        page: Value,
+    },
+    Execution(Value),
+    Node {
+        node: Value,
+        gate: Option<Value>,
+    },
+    Run {
+        run: Value,
+        turns: Value,
+        transcript: Value,
+        requests: Value,
+    },
+    Artifact(Value),
+    Snapshot {
+        details: Value,
+        page: Value,
+    },
+    Collection(Value),
+    Patch(Value),
+    Review(Value),
+    Retry(Value),
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Projection {
+    pub rows: Vec<Row>,
+    pub content: Content,
+    pub operation_error: Option<String>,
+}
+
+impl Projection {
+    pub(crate) fn same_view(&self, other: &Self) -> bool {
+        self.operation_error == other.operation_error
+            && self.content == other.content
+            && self.rows.len() == other.rows.len()
+            && self.rows.iter().zip(&other.rows).all(|(a, b)| {
+                a.title == b.title
+                    && match (&a.action, &b.action) {
+                        (
+                            Action::Command {
+                                method: a,
+                                params: left,
+                                view: x,
+                            },
+                            Action::Command {
+                                method: b,
+                                params: right,
+                                view: y,
+                            },
+                        ) => {
+                            a == b
+                                && x == y
+                                && left
+                                    .as_object()
+                                    .zip(right.as_object())
+                                    .is_some_and(|(l, r)| {
+                                        l.len() == r.len()
+                                            && l.iter().all(|(key, value)| {
+                                                key == "idempotency_key"
+                                                    || r.get(key) == Some(value)
+                                            })
+                                    })
+                        }
+                        _ => a.action == b.action,
+                    }
+            })
+    }
+}
+
+pub(crate) const HISTORY_STATES: [&str; 8] = [
+    "queued",
+    "running",
+    "blocked",
+    "awaiting_review",
+    "cancelling",
+    "succeeded",
+    "failed",
+    "cancelled",
+];
+
+pub(crate) fn load(view: &View, lang: Language) -> Result<Projection, String> {
     let t = |en, zh| label(lang, en, zh);
     let mut rows = vec![show(t("Refresh", "刷新"), view.clone())];
+    let mut content = Content::None;
     match view {
         View::Projects => {
             rows.push(show(
@@ -911,14 +1032,36 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 ));
             }
         }
-        View::Tasks(project) => return load_tasks(project, None, None, lang),
+        View::CodexSetup(setup) => load_setup(&mut rows, setup, lang),
+        View::Tasks(project) => rows = load_tasks(project, None, None, lang)?,
         View::TaskPage {
             project,
             state,
             page,
-        } => return load_tasks(project, *state, page.as_deref(), lang),
-        View::CodexSetup(setup) => {
-            load_setup(&mut rows, setup, lang);
+        } => {
+            rows = load_tasks(project, *state, page.as_deref(), lang)?;
+        }
+        View::History {
+            project,
+            task,
+            state,
+            before,
+            ..
+        } => {
+            let detail = rpc("task.get", json!({"task_id":task}))?;
+            if detail["project_id"] != project.as_str() {
+                return Err(t("Task belongs to another project", "任务属于其他项目").into());
+            }
+            let page = rpc(
+                "execution.list",
+                json!({"project_id":project,"task_id":task,
+                "state":state,"before":before,"limit":24}),
+            )?;
+            rows.push(show(
+                t("Task actions", "任务操作"),
+                View::Task(task.clone()),
+            ));
+            content = Content::History { task: detail, page };
         }
         View::Task(id) => {
             let task = rpc("task.get", json!({"task_id":id}))?;
@@ -1002,6 +1145,10 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     ));
                 }
             }
+            rows.push(show(
+                t("Execution history", "执行批次历史"),
+                View::history(text(&task, "project_id"), id.clone()),
+            ));
             if state == "draft" || workflow && matches!(state.as_str(), "failed" | "cancelled") {
                 rows.push(show(
                     t("Select Workflow revision", "选择工作流修订版"),
@@ -1161,7 +1308,11 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
             }
         }
         View::WorkflowDag { execution, task } => {
-            let graph = rpc("execution.get", json!({"execution_id":execution}))?;
+            let mut graph = rpc("execution.get", json!({"execution_id":execution}))?;
+            if graph["task_id"] != task.as_str() {
+                return Err(t("Execution belongs to another task", "执行批次属于其他任务").into());
+            }
+            graph["current_task"] = rpc("task.get", json!({"task_id":task}))?;
             rows.push(show(
                 t("Task details", "任务详情"),
                 View::Task(task.clone()),
@@ -1229,6 +1380,38 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     ),
                 ));
             }
+            rows.push(show(
+                t("Diff snapshots", "变更快照"),
+                View::Snapshots {
+                    execution: execution.clone(),
+                    task: task.clone(),
+                },
+            ));
+            rows.push(show(
+                t("Review history", "审查历史"),
+                View::Reviews {
+                    execution: execution.clone(),
+                    task: task.clone(),
+                },
+            ));
+            if matches!(
+                graph["state"].as_str(),
+                Some("queued" | "running" | "blocked" | "awaiting_review")
+            ) {
+                let current = &graph["current_task"];
+                if current["execution_id"] == execution.as_str() {
+                    rows.push(item(
+                        t("Cancel current execution", "取消当前批次"),
+                        command(
+                            "task.cancel",
+                            json!({"task_id":task,"execution_id":execution,
+                        "expected_revision":current["revision"]}),
+                            view.clone(),
+                        ),
+                    ));
+                }
+            }
+            content = Content::Execution(graph.clone());
             let names: std::collections::BTreeMap<_, _> = graph["nodes"]
                 .as_array()
                 .into_iter()
@@ -1280,6 +1463,9 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
             id,
         } => {
             let graph = rpc("execution.get", json!({"execution_id":execution}))?;
+            if graph["task_id"] != task.as_str() {
+                return Err(t("Execution belongs to another task", "执行批次属于其他任务").into());
+            }
             let node = graph["nodes"]
                 .as_array()
                 .into_iter()
@@ -1339,8 +1525,16 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     ));
                 }
             }
+            content = Content::Node {
+                node: node.clone(),
+                gate: None,
+            };
             if node["kind"] == "gate" {
                 let gate = rpc("gate.get", json!({"node_id":id}))?;
+                content = Content::Node {
+                    node: node.clone(),
+                    gate: Some(gate.clone()),
+                };
                 if let Some(review) = gate["review"]["id"].as_str() {
                     rows.push(show(
                         t("Candidate review findings", "候选审查发现"),
@@ -1493,6 +1687,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 "artifact.get",
                 json!({"execution_id":execution,"node_id":node,"name":name,"offset":offset}),
             )?;
+            content = Content::Artifact(artifact.clone());
             rows.push(show(
                 t("Workflow node", "工作流节点"),
                 View::WorkflowNode {
@@ -1635,6 +1830,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
             let task = View::Task(text(request, "task_id"));
             rows.push(show(t("Task details", "任务详情"), task.clone()));
             let preview = rpc("task.retry.preview", request.clone())?;
+            content = Content::Retry(preview.clone());
             for key in preview["rerun_nodes"]
                 .as_array()
                 .into_iter()
@@ -1730,6 +1926,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 ));
             }
             let list = rpc("diff.list", json!({"execution_id":execution}))?;
+            content = Content::Collection(list.clone());
             for snapshot in items(&list) {
                 let state = text(snapshot, "status");
                 let name = format!(
@@ -1827,6 +2024,10 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 "diff.page",
                 json!({"snapshot_id":snapshot,"after_file_id":after,"directory_hex":directory}),
             )?;
+            content = Content::Snapshot {
+                details: details.clone(),
+                page: page.clone(),
+            };
             let mut directories = std::collections::HashSet::new();
             let depth = directory
                 .as_bytes()
@@ -1892,6 +2093,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 View::Task(task.clone()),
             ));
             let reviews = rpc("review.list", json!({"execution_id":execution}))?;
+            content = Content::Collection(reviews.clone());
             for review in items(&reviews) {
                 let id = text(review, "id");
                 rows.push(show(
@@ -1959,6 +2161,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 },
             ));
             let review = rpc("review.get", json!({"review_id":id}))?;
+            content = Content::Review(review.clone());
             let snapshot = text(&review, "snapshot_id");
             rows.push(show(
                 t("Reviewed diff", "被审查差异"),
@@ -2078,6 +2281,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 "diff.file",
                 json!({"snapshot_id":snapshot,"file_id":file,"offset":offset}),
             )?;
+            content = Content::Patch(patch.clone());
             let page_view = |offset, split| View::Patch {
                 snapshot: snapshot.clone(),
                 execution: execution.clone(),
@@ -2184,59 +2388,6 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     }
                 }
             }
-            let lines = patch["lines"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            for line in lines {
-                let visible = text(line, "text")
-                    .chars()
-                    .filter(|c| !c.is_control() || *c == '\t')
-                    .take(512)
-                    .collect::<String>();
-                let l = line["old_line"]
-                    .as_u64()
-                    .map(|n| n.to_string())
-                    .unwrap_or_default();
-                let r = line["new_line"]
-                    .as_u64()
-                    .map(|n| n.to_string())
-                    .unwrap_or_default();
-                let left_column = || {
-                    let mut width = 0;
-                    let text: String = visible
-                        .replace('\t', "    ")
-                        .chars()
-                        .take_while(|character| {
-                            width += character.width().unwrap_or(0);
-                            width <= 36
-                        })
-                        .collect();
-                    let occupied = unicode_width::UnicodeWidthStr::width(text.as_str());
-                    format!("{text}{}", " ".repeat(36 - occupied))
-                };
-                let title = if *split && !l.is_empty() && line["kind"] == "deleted" {
-                    format!("{l:>5} {} │", left_column())
-                } else if *split && !r.is_empty() && line["kind"] == "added" {
-                    format!("{:42} │ {r:>5} {visible}", "")
-                } else if *split && line["kind"] == "context" {
-                    format!("{l:>5} {} │ {r:>5} {visible}", left_column())
-                } else {
-                    format!("{l:>5} {r:>5} {visible}")
-                };
-                let side = match line["kind"].as_str() {
-                    Some("deleted") => line["old_line"].as_i64().map(|number| ("old", number)),
-                    Some("added" | "context") => {
-                        line["new_line"].as_i64().map(|number| ("new", number))
-                    }
-                    _ => None,
-                };
-                let action=side.map(|(side,line)|Action::Prompt(Prompt::DiffComment{
-                    params:json!({"snapshot_id":snapshot,"file_id":file,"side":side,"line":line}),
-                    view:view.clone(),editing:false,
-                })).unwrap_or(Action::None);
-                rows.push(item(title, action));
-            }
         }
         View::Run {
             id,
@@ -2245,6 +2396,21 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
             follow,
         } => {
             let run = rpc("run.get", json!({"run_id":id}))?;
+            if run["task_id"].is_string() && run["task_id"] != task.as_str() {
+                return Err(t("Run belongs to another task", "运行属于其他任务").into());
+            }
+            if let (Some(execution), Some(node)) =
+                (run["execution_id"].as_str(), run["node_id"].as_str())
+            {
+                rows.push(show(
+                    t("Workflow node", "工作流节点"),
+                    View::WorkflowNode {
+                        execution: execution.into(),
+                        task: task.clone(),
+                        id: node.into(),
+                    },
+                ));
+            }
             let session = text(&run, "session_id");
             rows.insert(
                 0,
@@ -2327,7 +2493,8 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 rows.push(item(t("Finish","结束"),command("run.finish",
                     json!({"run_id":id,"session_id":session,"expected_revision":run["revision"]}),view.clone())));
             }
-            for request in items(&rpc("request.list", json!({"run_id":id}))?) {
+            let requests = rpc("request.list", json!({"run_id":id}))?;
+            for request in items(&requests) {
                 if request["state"] != "pending" {
                     continue;
                 }
@@ -2387,6 +2554,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                 }
                 rows.push(item(summary, Action::None));
             }
+            let mut turn_page = Value::Null;
             if !session.is_empty() {
                 let attached = rpc("session.get", json!({"session_id":session}))?;
                 rows.push(item(
@@ -2405,6 +2573,7 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     ));
                 }
                 let turns = rpc("turn.list", json!({"session_id":session}))?;
+                turn_page = turns.clone();
                 for turn in items(&turns) {
                     if run["state"] == "running" && turn["state"] == "running" {
                         rows.push(item(
@@ -2472,30 +2641,17 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                     },
                 ));
             }
-            for output in items(&transcript) {
-                if let Some(tool) = output["item"]["tool"].as_str() {
-                    rows.push(item(
-                        format!(
-                            "{} · {} · {}",
-                            t("Tool", "工具"),
-                            tool,
-                            text(&output["item"], "status")
-                        ),
-                        Action::None,
-                    ));
-                }
-                let delta = text(&output["item"], "delta");
-                for line in delta.lines().take(10) {
-                    rows.push(item(
-                        line.chars()
-                            .filter(|c| !c.is_control())
-                            .take(200)
-                            .collect::<String>(),
-                        Action::None,
-                    ));
-                }
-            }
+            content = Content::Run {
+                run: run.clone(),
+                turns: turn_page,
+                transcript: transcript.clone(),
+                requests,
+            };
         }
     }
-    Ok(rows)
+    Ok(Projection {
+        rows,
+        content,
+        operation_error: None,
+    })
 }

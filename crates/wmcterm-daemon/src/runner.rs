@@ -1043,7 +1043,7 @@ pub(super) fn query(db: &Connection, method: &str, p: &Value) -> Result<Value> {
 
 const RUN_QUERY: &str = "SELECT json_object('id',runs.id,'node_id',runs.node_id,'worktree_id',runs.worktree_id,'state',runs.state,
     'reason_code',runs.reason_code,'generation',runs.generation,'revision',runs.revision,'created_ms',runs.created_ms,'finished_ms',runs.finished_ms,'deadline_ms',runs.deadline_ms,'soft_token_budget',json_extract(runs.effective_json,'$.soft_token_budget'),
-    'session_id',root.id,
+    'session_id',root.id,'execution_id',nodes.execution_id,'task_id',executions.task_id,
     'token_budget',json_object('limit_tokens',json_extract(effective_json,'$.soft_token_budget'),
         'reported_tokens',usage.total_tokens,'cached_input_tokens',usage.cached_input_tokens,
         'overshoot_tokens',MAX(usage.total_tokens-json_extract(effective_json,'$.soft_token_budget'),0),
@@ -1054,6 +1054,8 @@ const RUN_QUERY: &str = "SELECT json_object('id',runs.id,'node_id',runs.node_id,
             ELSE 'within_budget' END),
     'resources',json((SELECT json_object('cpu_usec',cpu_usec,'cgroup_memory_peak',json_extract(runs.process_json,'$.exit.resources.cgroup_memory_peak'),
         'pids_peak',peak_processes,'wall_ms',wall_ms,'quality',quality) FROM run_usage WHERE run_id=runs.id))) FROM runs
+    JOIN nodes ON nodes.id=runs.node_id
+    JOIN executions ON executions.id=nodes.execution_id
     LEFT JOIN sessions root ON root.run_id=runs.id AND root.parent_id IS NULL
     LEFT JOIN turn_usage usage ON usage.turn_id=(SELECT stats.turn_id FROM turn_usage stats JOIN turns t ON t.id=stats.turn_id
         WHERE t.session_id=root.id ORDER BY stats.total_tokens DESC,t.rowid DESC LIMIT 1)";
