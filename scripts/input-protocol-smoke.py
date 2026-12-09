@@ -30,10 +30,17 @@ def main():
         for name in ("runtime", "config", "data", "workspace"):
             (root / name).mkdir(mode=0o700)
         env.update(XDG_RUNTIME_DIR=str(root / "runtime"), XDG_CONFIG_HOME=str(root / "config"), XDG_DATA_HOME=str(root / "data"), WGPU_BACKEND="gl")
+        compose_fixture = "--compose" in sys.argv[2:]
+        clipboard_fixture = "--clipboard" in sys.argv[2:]
+        if compose_fixture:
+            compose = root / "Compose"
+            compose.write_text('<Multi_key> <w> <m> : "中文"\n')
+            env.update(LC_ALL="C.UTF-8", XMODIFIERS="@im=none", XCOMPOSEFILE=str(compose))
+            subprocess.run(["setxkbmap", "-option", "compose:ralt"], env=env, check=True)
         received = root / "input.bin"
         reader = """import os, sys, tty
 tty.setraw(0)
-os.write(1, b'line\\r\\n' * 200 + b'\\x1b[?1003h\\x1b[?1006h\\x1b[?1004h\\x1b[>7uREADY')
+os.write(1, b'line\\r\\n' * 200 + b'\\x1b[?1003h\\x1b[?1006h\\x1b[?1004h\\x1b[?2004h\\x1b[>7uREADY')
 with open(sys.argv[1], 'ab', buffering=0) as output:
     while True:
         output.write(os.read(0, 4096))
@@ -117,7 +124,59 @@ with open(sys.argv[1], 'ab', buffering=0) as output:
                 wait_for(lambda: b"\x1b[O" in data()[before:])
                 rpc("surface.activate", {"id": target})
                 wait_for(lambda: b"\x1b[I" in data()[before:])
-                print("Input protocol smoke passed: shortcuts, Codex Ctrl+C/Ctrl+X/F9, hover, buttons, wheel, focus")
+
+                def terminal_focused():
+                    return next(item for item in rpc("app.diagnostics")["terminals"]
+                                if item["surface_id"] == target)["input_focused"]
+
+                xdo("mousemove", "--window", window, "600", "300")
+                before = len(data())
+                xdo("mousedown", "3")
+                wait_for(lambda: b"\x1b[<2;" in data()[before:])
+                xdo("mousemove", "--window", window, "172", "20", "click", "1")
+                wait_for(lambda: not terminal_focused())
+                assert b"m" in data()[before:], "mode switch must release terminal capture"
+                xdo("mouseup", "3")
+                time.sleep(.2)
+                before = len(data())
+                xdo("mousemove", "--window", window, "600", "300", "click", "4")
+                xdo("key", "F8")
+                time.sleep(.2)
+                assert data()[before:] == b"", data()[before:]
+                xdo("mousemove", "--window", window, "79", "20", "click", "1")
+                wait_for(terminal_focused)
+                xdo("key", "F8")
+                wait_for(lambda: b"\x1b[19~" in data()[before:])
+                if compose_fixture:
+                    before = len(data())
+                    xdo("key", "Multi_key", "w", "m")
+                    wait_for(lambda: "中文".encode() in data()[before:])
+                    print("PASS X11 Compose commits CJK through native GUI into the active PTY")
+                if clipboard_fixture:
+                    text = "clipboard fixture 中文".encode()
+                    xclip = ["xclip", "-selection", "clipboard"]
+                    with subprocess.Popen([*xclip, "-quiet", "-loops", "1"], env=env,
+                                          stdin=subprocess.PIPE, stderr=subprocess.DEVNULL) as clipboard:
+                        clipboard.stdin.write(text)
+                        clipboard.stdin.close()
+                        try:
+                            time.sleep(.2)
+                            before = len(data())
+                            xdo("key", "ctrl+shift+v")
+                            wait_for(lambda: b"\x1b[200~" + text + b"\x1b[201~" in data()[before:])
+                        finally:
+                            if clipboard.poll() is None:
+                                clipboard.terminate()
+                    xdo("mousemove", "--window", window, "272", "220", "keydown", "Shift_L", "mousedown", "1")
+                    time.sleep(.15)
+                    xdo("mousemove", "--window", window, "312", "220")
+                    time.sleep(.15)
+                    xdo("mouseup", "1", "keyup", "Shift_L")
+                    xdo("key", "ctrl+shift+c")
+                    copied = subprocess.check_output([*xclip, "-o"], env=env, timeout=5)
+                    assert copied.strip() == b"line", copied
+                    print("PASS native terminal selection, system clipboard copy and bracketed paste")
+                print("Input protocol smoke passed: shortcuts, mouse capture, wheel, focus and Project isolation")
             except AssertionError as error:
                 raise AssertionError(f"{error}; PTY received: {data()!r}") from error
             finally:

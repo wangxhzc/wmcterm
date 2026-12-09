@@ -2,13 +2,17 @@
 """Exercise the native Workspace/Project modes using an isolated display and daemon."""
 
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import runpy
 import socket
+import socketserver
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
@@ -23,6 +27,31 @@ def until(predicate, seconds=12):
     raise AssertionError("fixture did not reach expected state")
 
 
+class DelayedReply(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            with socket.socket(socket.AF_UNIX) as daemon:
+                daemon.connect(str(self.server.upstream))
+                with daemon.makefile("rwb") as upstream:
+                    for frame in self.rfile:
+                        upstream.write(frame)
+                        upstream.flush()
+                        reply = upstream.readline()
+                        request = json.loads(frame)
+                        self.server.observe(request["method"])
+                        if (request["method"] == "project.get"
+                                and request["params"].get("project_id") == self.server.delayed_project
+                                and not self.server.held.is_set()):
+                            self.server.held.set()
+                            if self.server.release.wait(15):
+                                self.wfile.write(reply)
+                                self.server.delivered.set()
+                                continue
+                        self.wfile.write(reply)
+        except OSError:
+            pass
+
+
 def exercise(root, args):
     for directory in ("home", "config", "data", "runtime", "repo", "external"):
         (root / directory).mkdir(mode=0o700)
@@ -34,6 +63,7 @@ def exercise(root, args):
     daemon = subprocess.Popen([args.daemon, "run"], env=env)
     root_path = root / "repo"
     app = None
+    proxy = None
 
     def git(repo, *values):
         return subprocess.run(["git", "-C", repo, *values], env=env, check=True, stdout=subprocess.DEVNULL)
@@ -112,13 +142,33 @@ def exercise(root, args):
         assert rpc("worktree.get", worktree_id=tree["worktree_id"])["state"] == "ready"
 
         gui_env = dict(env)
+        if args.reply_reordering:
+            proxy_dir = root / "proxy"
+            proxy_dir.mkdir(mode=0o700)
+            proxy = socketserver.ThreadingUnixStreamServer(str(proxy_dir / "daemon.sock"), DelayedReply)
+            proxy.daemon_threads = True
+            proxy.upstream = root / "daemon/daemon.sock"
+            proxy.observe = lambda method: None
+            proxy.delayed_project = None
+            proxy.held, proxy.release, proxy.delivered = (threading.Event() for _ in range(3))
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            gui_env["WMCTERMD_DATA_DIR"] = str(proxy_dir)
         app, window, logs = launch("en")
         gui_env["WMCTERM_WORKSPACE_ID"] = cli("workspace", "list")[0]["id"]
 
         def surface_ids():
             return [(item["id"], item["terminal"]) for item in cli("surface", "list")]
 
+        def fixture_prompt():
+            ready = root / "fixture-prompt-ready"
+            ready.unlink(missing_ok=True)
+            enter(f"PS1='fixture$ '; clear; touch {ready}")
+            keys("Return")
+            until(ready.is_file)
+            time.sleep(.2)
+
         surfaces = surface_ids()
+        fixture_prompt()
         capture("01-workspace-en")
         receipt = root / "shell-pid"
         progress = root / "terminal-output"
@@ -136,6 +186,13 @@ def exercise(root, args):
         capture("03-project-command-palette-en")
         keys("Escape")
         until(lambda: progress.is_file() and progress.read_text().splitlines()[-1:] == ["100"])
+        terminal_surface = surfaces[0][0]
+
+        def hidden_terminal_output():
+            lines = cli("rpc", "screen.read", json.dumps({"surface": terminal_surface}))["text"].splitlines()
+            return all(str(i) in (line.strip() for line in lines) for i in range(97, 101))
+
+        until(hidden_terminal_output)
         enter("should_not_reach_terminal")
         click(79, 20)
         assert surface_ids() == surfaces
@@ -160,7 +217,28 @@ def exercise(root, args):
 
         # Repeated registration yields the existing database record.
         assert mutate("project.register", path=str(root / "external"), name="Duplicate")["name"] == "External checkout"
-        click(70, 105 if rpc("project.list")["items"][0]["id"] == project["id"] else 152)
+        first = rpc("project.list")["items"][0]["id"] == project["id"]
+        own_y, external_y = (105, 152) if first else (152, 105)
+        if proxy:
+            def visible_external():
+                image = root / "visible-project.png"
+                subprocess.run(["import", "-window", window, "-crop", "920x100+225+41", image],
+                               env=gui_env, check=True)
+                text = subprocess.check_output(["tesseract", image, "stdout", "--psm", "11"],
+                                               text=True, stderr=subprocess.DEVNULL)
+                return "External checkout" in text
+
+            proxy.delayed_project = project["id"]
+            click(70, own_y)
+            assert proxy.held.wait(7), "fixture did not intercept original project detail"
+            click(70, external_y)
+            until(visible_external)
+            proxy.release.set()
+            assert proxy.delivered.wait(7), "original project detail was not delivered"
+            time.sleep(.5)
+            assert visible_external(), "late project detail displaced the active project"
+            print("PASS real daemon response reordered across two Project selections")
+        click(70, own_y)
         click(390, 119)
         time.sleep(0.4)
         capture("05-task-list-en")
@@ -229,6 +307,7 @@ def exercise(root, args):
         app.wait(timeout=8)
         gui_env.pop("WMCTERM_WORKSPACE_ID", None)
         app, window, _ = launch("zh-CN")
+        fixture_prompt()
         capture("11-workspace-zh-CN")
         click(147, 20)
         time.sleep(0.6)
@@ -247,19 +326,134 @@ def exercise(root, args):
         app.wait(timeout=8)
         daemon = subprocess.Popen([args.daemon, "run"], env=env)
         assert until(lambda: rpc("service.status"))["agent_execution_enabled"] is False
-        gui_env["WINIT_X11_SCALE_FACTOR"] = "1.5"
-        app, window, _ = launch("en")
-        click(255, 27)
-        time.sleep(0.6)
-        capture("17-project-150-percent-en")
-        click(114, 27)
-        scaled_input = root / "scaled-terminal-input"
-        enter(f"echo ok > {scaled_input}")
-        keys("Return")
-        until(scaled_input.is_file)
+        for scale, name in (
+            (1.5, "17-project-150-percent-en"),
+            (1.0, "18-project-100-percent-en"),
+            (1.25, "19-project-125-percent-en"),
+            (2.0, "20-project-200-percent-en"),
+        ):
+            gui_env["WINIT_X11_SCALE_FACTOR"] = str(scale)
+            app, window, _ = launch("en")
+            before = cli("workspace", "list")[0]["id"]
+            click(round(170 * scale), round(18 * scale))
+            time.sleep(0.6)
+            capture(name)
+            click(round(76 * scale), round(18 * scale))
+            scaled_input = root / f"scaled-terminal-input-{scale}"
+            enter(f"echo ok > {scaled_input}")
+            keys("Return")
+            until(scaled_input.is_file)
+            assert cli("workspace", "list")[0]["id"] == before
+            app.terminate()
+            app.wait(timeout=8)
+            print(f"PASS fixed {scale:.0%} X11 scale: titlebar hits and terminal input")
+        if args.live_x11_dpi:
+            physical = args.live_x11_dpi == "physical"
+            fixture = Path(__file__).with_name(
+                "orchestration-gpu-smoke.py" if physical else "orchestration-runtime-smoke.py"
+            )
+            runtime = runpy.run_path(str(fixture))
+            live = root / "live-scale-display"
+            live.mkdir()
+            display = runtime["virtual_display"](live) if physical else runtime["display"](live, gui_env)
+            with display as x11, ExitStack() as cleanup:
+                gui_env.update(DISPLAY=x11["DISPLAY"])
+                gui_env.pop("WINIT_X11_SCALE_FACTOR", None)
+                gui_env.pop("XAUTHORITY", None)
+                if physical:
+                    gui_env.update(XAUTHORITY=x11["XAUTHORITY"], WGPU_BACKEND="vulkan")
+                if args.window_manager:
+                    wm = subprocess.Popen([args.window_manager], env=gui_env)
+
+                    def stop_wm():
+                        wm.terminate()
+                        wm.wait(timeout=8)
+
+                    cleanup.callback(stop_wm)
+                    until(lambda: "window id" in subprocess.check_output(
+                        ["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"], env=gui_env, text=True
+                    ))
+
+                def resource_dpi(value):
+                    subprocess.run(["xrdb", "-nocpp", "-merge"], env=gui_env, check=True,
+                                   text=True, input=f"Xft.dpi: {value}\n")
+
+                def width():
+                    dimensions = xdo("getwindowgeometry", "--shell", window)
+                    return int(next(line[6:] for line in dimensions.splitlines() if line.startswith("WIDTH=")))
+
+                resource_dpi(96)
+                app, window, live_log = launch("en")
+                if physical:
+                    adapter = until(lambda: next((line for line in live_log.read_text().splitlines()
+                                                  if line.startswith("wmcterm_adapter ")), None))
+                    assert "Intel(R) UHD Graphics 730" in adapter and "backend: Vulkan" in adapter, adapter
+                    print(adapter)
+                gui_env["WMCTERM_WORKSPACE_ID"] = cli("workspace", "list")[0]["id"]
+                xdo("windowsize", window, 800, 500)
+                until(lambda: width() == 800)
+                initial_surfaces = surface_ids()
+                resource_dpi(144)
+                until(lambda: width() == 1200)
+                click(255, 27)
+                capture("21-project-live-150-percent-en")
+                assert not next(item for item in cli("rpc", "app.diagnostics")["terminals"]
+                                if item["surface_id"] == initial_surfaces[0][0])["input_focused"]
+                click(114, 27)
+                resource_dpi(96)
+                until(lambda: width() == 800)
+                assert surface_ids() == initial_surfaces
+                echoed = root / "live-scale-shell"
+                enter(f"echo ok > {echoed}")
+                keys("Return")
+                until(echoed.is_file)
+                if args.window_manager:
+                    def position():
+                        geometry = xdo("getwindowgeometry", "--shell", window).splitlines()
+                        return tuple(int(line[2:]) for line in geometry if line.startswith(("X=", "Y=")))
+
+                    xdo("windowmove", window, 120, 120)
+                    time.sleep(.2)
+                    original = position()
+                    xdo("mousemove", "--window", window, 241, 20, "mousedown", 1)
+                    time.sleep(.16)
+                    xdo("mousemove_relative", "--", 65, 45)
+                    time.sleep(.15)
+                    xdo("mouseup", 1)
+                    until(lambda: position() != original)
+                    print("PASS native titlebar drag under isolated WM")
+                    time.sleep(.55)
+
+                    def double_titlebar():
+                        xdo("mousemove", "--window", window, 241, 20)
+                        for _ in range(2):
+                            xdo("mousedown", 1)
+                            time.sleep(.10)
+                            xdo("mouseup", 1)
+                            time.sleep(.10)
+
+                    def maximized():
+                        wm_state = subprocess.check_output(
+                            ["xprop", "-id", window, "_NET_WM_STATE"], env=gui_env, text=True
+                        )
+                        return "_NET_WM_STATE_MAXIMIZED_VERT" in wm_state
+
+                    double_titlebar()
+                    until(maximized)
+                    time.sleep(.55)
+                    double_titlebar()
+                    until(lambda: not maximized() and width() == 800)
+                    print("PASS native titlebar double-click maximize/restore under isolated WM")
+                app.terminate()
+                app.wait(timeout=8)
+                print("PASS live XRDB scale 100% → 150% → 100% on an isolated X11 display")
         print("PASS native modes, terminal identity and output, independent palette, project registration, draft, Worktree navigation, locale and offline terminal")
         print(next((line for line in logs.read_text().splitlines() if "wmcterm_adapter" in line), "adapter not reported"))
     finally:
+        if proxy:
+            proxy.release.set()
+            proxy.shutdown()
+            proxy.server_close()
         for process in (app, daemon):
             if process is None or process.poll() is not None:
                 continue
@@ -273,6 +467,9 @@ if __name__ == "__main__":
     parser.add_argument("daemon", type=Path)
     parser.add_argument("--shots", type=Path)
     parser.add_argument("--backend", default="gl")
+    parser.add_argument("--reply-reordering", action="store_true")
+    parser.add_argument("--live-x11-dpi", nargs="?", const="xvfb", choices=("xvfb", "physical"))
+    parser.add_argument("--window-manager", type=Path, help="Executable for the isolated live-DPI display")
     args = parser.parse_args()
     args.gui = args.gui.resolve()
     args.daemon = args.daemon.resolve()

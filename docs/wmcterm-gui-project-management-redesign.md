@@ -376,3 +376,76 @@ python3 -B scripts/project-management-m4-smoke.py \
 | 刷新 Runtime Control | 30 | 1.157 ms | 1.421 ms | 1.477 ms | 116.8 MiB |
 
 暖机终端 p95 低于固定 P2 7.421 ms。最终模式切换场景包含终端隐藏和页面更新，p95 相比单终端上升约 64%，早期并行轮的模式切换 p95 为 6.365 ms。两组数据均作为场景诊断保留，同可见负载的 M5 正式比较仍待验收。
+
+## 13. M5 实施与验收
+
+M1/M2 `04d4aa9`、M3 `2daa298` 和 M4 `b5d775d` 为本轮基线，M5 候选产品源码为 `1ce0175e568f`。Workspace 与 Project 的标题栏、侧栏和终端对象模型沿用 M1–M4。Git、Provider、Scheduler、Runner、安全准入及 SQLite schema 10 沿用正式 0.2.0 的契约。候选产品的后台派发默认关闭。
+
+### 实施与入口迁移
+
+| 阶段或功能 | M5 入口 | 实施与回归证据 |
+| --- | --- | --- |
+| M1 主窗口与 Workspace | 标题栏 Workspace / Projects、全局命令面板和通知 | Release 原生界面验证模式切换、同一 Surface 和 Shell PID、隐藏期间读取真实 VT 区域、固定四档 DPI、标题栏拖动及双击、独立命令面板和服务离线时的终端输入。跨屏 DPI 热切换另列。 |
+| M2 项目注册、设置、工作树和任务 | Project 侧栏与 Overview、Settings、Worktrees、Tasks 页签 | 删除旧项目目录和任务列表的命令面板数据状态、查询及投影。`project.navigate` 直接跳到项目概览；从概览可打开普通 checkout。创建和编辑草稿进入原生表单。依赖执行状态的暂停和取消继续在执行详情使用。P1 和 Release 界面验证重复注册、分页、草稿和脏 Worktree 保护。 |
+| M3 Execution、DAG、Run、Session、Turn、Transcript、工具、工件和人工审批 | Tasks → Execution history → 批次 / 节点 / Run | 删除 `Page::Compatibility`。保留原有按实体 ID 生成的动作、确认和权限检查，使用执行内容区显示。Release 验证 55 条历史分页、稳定节点路由、候选和测试产物、换项目隔离、重新打开后恢复 Run、Gate 与真实 Codex 待审批。 |
+| M3 Diff、Review、行和文件评论、人工 Gate、冲突续作、选择性重跑 | 执行详情的 Change / Review 及节点详情 | 保留独立只读 Reviewer、不可变快照、候选校验、操作意图及 revision 保护。批准、拒绝、要求修改、冲突及重跑仍走 daemon。Release 与 P3/P4 fixture 验证 Diff、评论、人工门、重跑、外部改动使旧候选失效以及冲突续作。 |
+| M4 定义管理与周期调度 | Workflows 下的 Agent、Workflow、Test Recipes、Schedules | 项目作用域沿用 daemon。定义列表和表单保留。任务和 Reviewer 的修订选择器进入原生执行内容区。Release 验证校验、引用保护、历史冻结、恢复与调度防重。 |
+| M4 运维与 Codex | 独立 Runtime Control 和 Codex Connection | 保留全局运维导航。测试针对临时服务检查生产状态、Scheduler 暂停和恢复、离线状态、配置保存和 GUI 重开。 |
+| M5 回归与候选构建 | 全部正式页签、原生命令、局部对话框 | 清理项目业务与命令面板显示状态的耦合。保留执行投影中的共用业务动作及短表单。保留本地候选、实机采样、截图及下列验收记录。 |
+
+M5 没有新增或改名 RPC，也没有新增数据库迁移。最小后端契约仍为 [M3 执行历史](agent-orchestration-api.md#project-gui-m3-执行历史)和 [M4 定义与运行管理](agent-orchestration-api.md#project-gui-m4-定义与运行管理)。`project.navigate` 的动作标识保留；行为为跳转到项目概览。Execution 明细、选项与提交继续复用 `orchestration_browser` 的 RPC 构建。已提交写操作持续追踪原目标、参数、revision 和幂等键。读取以 generation 过滤，实测在代理中延迟 A 项目的真实 `project.get` 回执，B 项目的回执先到达，A 回执到达后界面仍显示 B。Run 自动跟随的真实 `run.transcript` 读请求在 Workspace 隐藏期间停发，返回 Project 后恢复。
+
+### 工程回归与证据
+
+| 命令或专项 | 实际结果 |
+| --- | --- |
+| `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` | 通过。有既存 Cargo 清单未使用依赖提示。 |
+| `cargo test --workspace` | 宿主上 517 通过、0 失败、4 个默认忽略。默认执行沙箱内的初次运行在两个 Claude Unix Socket 用例失败，宿主重跑通过。 |
+| `cargo build --release -p wmcterm -p wmcterm-daemon --bin wmcterm --bin wmctermd` | 两个 Release 二进制通过，隔离工作树的正式打包流程再次构建通过。 |
+| UI、Runtime Control、Window State、SSH | 三个 smoke、输入和鼠标捕获专项、X11 Compose 中文提交、选区复制及 bracketed paste、临时 SSH 服务通过。另以 Release 分别运行 `project-ui-smoke.py --reply-reordering`、`project-execution-ui-smoke.py --verify-hidden-poll`、`project-management-m4-smoke.py`。[工程回归日志摘录](benchmarks/gui-m5-regression.txt)。 |
+| P1–P4 | P1 GUI 与资源目录、P2 正式 Runner／待审批恢复／异常清理、P3 Diff／Review、P4 Fake 与真实 Codex 0.174.0＋本机 SSE 工作流和故障恢复通过。 |
+| 四个默认忽略用例 | `actual_codex_stdio_loopback` 和 `actual_codex_inline_review` 在只有回环网络的用户级单元通过。`fixture_process_tree_is_reaped` 和 `fixture_resource_limits_are_enforced` 在 CPU、Memory、PIDs 委派用户单元通过。保留默认忽略配置。 |
+| Hook、Skill、CLI 与 IPC | 隔离安装器、Codex 和 Claude Code 生成 Hook 合约、真实 Codex TUI `/side`、本机 Codex 审批、Claude 模拟服务上的权限和结构化输入通过。修正了 TUI 测试在快速逐字输入后立即发送回车的时序。用户安装位置未变。 |
+| P5 本地打包 | tar.gz 的隔离安装、升级、匹配版本回滚、备份恢复和卸载保留数据通过。DEB 通过摘要、控制元数据、文件权限、提取及从解包目录运行的 Release GUI/daemon 回归。本轮未执行系统级 DEB 覆盖安装。 |
+
+### 物理 GPU 配对
+
+使用 Intel UHD Graphics 730、Mesa 23.2.1、Vulkan、Mutter/Xwayland 隔离后台显示 1680×1050@60。同一 Release GUI，测试时记录实际二进制 SHA-256，源码对应 `1ce0175e568f`。主窗口 900×620，配套窗口 760×620，100% 缩放、默认字体及主题。每秒 180 行，每行 148 字节，暖机 5 秒，按现有口径每个窗口采样约 5 秒。终端在两个混合采样中一直可见。独立配套窗口驱动 Project / Workspace、DAG 暂停/恢复、双路实际 Codex SSE、滚动冻结大 Diff、Review、Runtime 和定义目录。每路最终持久化 1,500 条 Transcript，Diff 41 个文件，其中 40 个文件各 3,200 行。Review 写操作发生在第一轮，第二轮保留 Review 窗口和正常查询。窗口帧数和各自实际重绘量均记录在原始文件中。
+
+| 轮次 | 暖机终端 p95 / p99 | 混合 p95 / p99 | 附加开销 | 原有 20% 与 P2 对照 |
+| --- | --- | --- | --- | --- |
+| 1 | 3.151 / 3.549 ms，208 帧 | 2.378 / 2.769 ms，207 帧 | −24.532% | 主窗口通过 |
+| 2 | 3.245 / 3.468 ms，209 帧 | 2.697 / 4.207 ms，211 帧 | −16.888% | 主窗口通过 |
+
+`frame_work` 为 CPU 场景构建与渲染回调耗时。GPU 利用率来自驱动 fdinfo，完整 GPU 执行及实际屏幕呈现未纳入 `frame_work`。各轮发出 900 行 PTY 输出，核对可见终端的 CLI→本地文件回执，混合六次回执 7.9–13.6 ms，原始数据区分 CLI/RPC 和文件观测阶段。冷窗口最大值分别为终端 20.087 ms、Diff 24.283 ms、Review 27.172 ms；Diff 与 Review 冷窗口各 5 帧。混合进程组峰值 RSS 851.6 MiB，原始文件同时保留 CPU、GPU、各配套窗口样本数及输出计数。
+
+M2 的 2.925/2.809 ms、M3 的 +20.95%、M4 的 1.416/2.320/1.138/1.421 ms 均继续保留。M2–M4 的模式切换包含终端隐藏时段，M4 定义目录及 Runtime 是单窗口专项。它们仍用于诊断，不参与 M5 两轮数值计算。固定 P2 `7148912` 的 7.421 ms 对照继续适用，P3 原 2.496 ms 门槛历次失败记录保持原样。[M2 原始数据](benchmarks/gui-m2-mode-switch.json) · [M3 原始数据](benchmarks/gui-m3-execution.json) · [M4 原始数据](benchmarks/gui-m4-management.json) · [M5 原始帧及配对数据](benchmarks/gui-m5-paired.json) · [M5 定义和 Runtime 诊断](benchmarks/gui-m5-management-diagnostic.json)。
+
+### DPI、截图及候选安装
+
+当前 Ubuntu 桌面只启用了 `HDMI-1`。内核同时探测到 HDMI 与 DP 连接。固定 X11 100%、125%、150%、200% 的标题栏点击和终端回执已实测，150% 另覆盖执行、Gate、定义和运维页面。通过 `project-ui-smoke.py --live-x11-dpi physical`，在独立 Mutter/Xwayland 和实际 Intel Vulkan Adapter 上改变运行中 X11 的 `Xft.dpi`，验证窗口宽度按 800→1200→800 变化，切回 Workspace 后 Surface ID 和终端输入保持。Xvfb 上也复验相同变化。独立 Xwayland 内使用临时 Openbox 验证拖动与双击最大化、还原。真实跨两个不同缩放比例的物理输出移动窗口仍待补验。双屏复验应检查热切换后的命中、IME、Diff、DAG、字符网格与捕获释放。
+
+[最终截图索引](screenshots/gui-m5/README.md)含真实 Release 捕获的中英文主界面、布局、执行、审查、定义和运维画面。M2、M3、M4 原始截图继续保留。
+
+候选沿用 0.2.0，文件名记录 `1ce0175e568f`。两个包在仓库下的 `target/dist/v0.2.0-local-m5/`，同目录提供 `SHA256SUMS` 和 `.files.txt`。包内 Bubblewrap 0.13.1 的 SHA-256 与已验收的正式 0.2.0 一致，保留密封执行及 Ghostty 安全回移。现有 Hook 与 Skill 可继续使用，SQLite schema 10、IPC 1.0 和备份格式兼容。试用覆盖需另行确认；建议在现有安装方式下先执行正式离线备份，使用 tar.gz 的环境在服务停稳后可从原包执行 `./manage.sh upgrade BACKUP_DIRECTORY` 切回原构建，Debian 环境在确认后可用原正式 DEB 执行覆盖回滚。需要数据回滚时使用匹配版本的离线备份，恢复后按既有流程处理 Scheduler 暂停及安全准入。[正式 Linux 发布兼容性](linux-v0.2.0-release-audit.md)。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `wmcterm-0.2.0-1ce0175e568f-linux-x86_64.tar.gz` | `d15bfb586048eb491d08f367322175b29649409ed3408d5a5b559554ac8f9b76` |
+| `wmcterm_0.2.0-1ce0175e568f_amd64.deb` | `821ba18aba8dbb4080fbb2022473b49129802d354e418e6f45418696ea396e3d` |
+
+### 复验命令
+
+性能二进制旁放置已校验的产品用 `wmcterm-bwrap`。在具备物理 GPU、Mutter/Xwayland 和用户级 CPU、Memory、PIDs 委派的 Ubuntu 22.04 上，用以下命令启动专用单元。`CODEX_0174_BIN` 指向原生 Codex 0.174.0 可执行文件。仅使用脚本生成的临时仓库和本机 SSE。
+
+```bash
+unit=wmcterm-verify-m5-$(date +%s).service
+systemd-run --user --slice=-.slice --wait --pipe --collect --unit="$unit" \
+  -p 'Delegate=cpu memory pids' -p PrivateUsers=yes -p PrivateNetwork=yes \
+  -p KillMode=control-group -p RuntimeMaxSec=3900s \
+  --setenv=WMCTERM_M5_GPU=1 --setenv=WMCTERM_M5_SOAK_SECONDS=3600 \
+  --setenv=WMCTERM_M5_COMMIT="$(git rev-parse HEAD)" \
+  python3 -Bu "$PWD/scripts/orchestration-runtime-smoke.py" \
+  --cli "$WMCTERM_RELEASE_BIN" --daemon "$WMCTERMD_RELEASE_BIN" \
+  --codex "$CODEX_0174_BIN" --unit "$unit" --gpu-report /tmp/wmcterm-m5-paired.json
+```

@@ -758,8 +758,9 @@ edits the title, instructions, and priority. **Execution history** opens a
 paginated list with a state filter. Choose a batch to see its nodes and
 dependencies, then open a Run, transcript, artifact, Diff, Review, or Human
 Gate. Project mode reloads the saved execution route when the GUI reopens.
-Open a normal project terminal from
-the overview. Managed Worktree creation and removal use the daemon's Git checks.
+**Open Registered Project** in the command palette opens the Projects overview.
+Select a project and choose **Open terminal** for its normal checkout. Managed
+Worktree creation and removal use the daemon's Git checks.
 
 Open **Workflows** in a project to manage Workflow TOML, Agent policies, Test
 Recipes, and UTC Schedules. **Validate** checks a draft with the daemon and

@@ -102,9 +102,13 @@ trust_level = "trusted"
                     assert layout["auto_split_depth_env"] == "WMCTERM_CODEX_MAX_AUTO_DEPTH"
                     wait(lambda: "OpenAI Codex" in read_screen() and "mock-model" in screen)
                     xdo("type", "Start the local pane fixture")
+                    wait(lambda: "Start the local pane fixture" in read_screen())
+                    # Codex batches fast character input as a paste. Submit after it has settled.
+                    time.sleep(0.35)
                     xdo("key", "Return")
                     wait(lambda: "Completed local input test." in read_screen())
                     xdo("type", "/side")
+                    time.sleep(0.35)
                     xdo("key", "Return")
                     wait(lambda: "Side from main thread" in read_screen())
                     terminal_ids = {surface["id"] for surface in rpc("surface.list", {"workspace": workspace})}

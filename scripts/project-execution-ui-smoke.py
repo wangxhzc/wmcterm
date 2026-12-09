@@ -9,8 +9,10 @@ import json
 import os
 from pathlib import Path
 import shlex
+import socketserver
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -42,6 +44,8 @@ def exercise(args, root, desktop=None):
     env.pop("WAYLAND_DISPLAY", None)
     processes = []
     app = None
+    proxy = None
+    transcript_requests = 0
     socket = root / "data/daemon.sock"
     navigation = root / "gui/wmcterm/project-execution-location.json"
 
@@ -106,6 +110,8 @@ def exercise(args, root, desktop=None):
     def start_gui(scale="1"):
         nonlocal gui_env, window, log
         gui_env = dict(env, WINIT_X11_SCALE_FACTOR=scale)
+        if proxy:
+            gui_env["WMCTERMD_DATA_DIR"] = str(Path(proxy.server_address).parent)
         log = root / f"gui-{len(processes)}.log"
         with log.open("w") as record:
             child = subprocess.Popen([args.cli, "gui"], env=gui_env, cwd=root / "repo", stdout=record, stderr=record)
@@ -145,6 +151,21 @@ def exercise(args, root, desktop=None):
                 raise RuntimeError((root / "daemon.log").read_text()[-2600:])
             return socket.is_socket()
         wait_for(ready)
+        if args.verify_hidden_poll:
+            def observe(method):
+                nonlocal transcript_requests
+                if method == "run.transcript":
+                    transcript_requests += 1
+
+            proxy_root = root / "rpc-meter"
+            proxy_root.mkdir(mode=0o700)
+            handler = load_script("project-ui-smoke").DelayedReply
+            proxy = socketserver.ThreadingUnixStreamServer(str(proxy_root / "daemon.sock"), handler)
+            proxy.daemon_threads = True
+            proxy.upstream = socket
+            proxy.observe = observe
+            proxy.delayed_project = None
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
         project = cli("project", "register", root / "repo", "Execution fixture")
         other = cli("project", "register", root / "repo-other", "Other project")
         project_id = project["id"]
@@ -196,8 +217,20 @@ def exercise(args, root, desktop=None):
         click("Run 1")
         wait_for(lambda: anchor().get("run") == run["id"])
         screenshot("04-run-transcript")
+        if proxy:
+            before = transcript_requests
+            wait_for(lambda: transcript_requests > before, 6)
         coords(80,20)
+        if proxy:
+            # Allow a request already sent before the switch to finish.
+            time.sleep(.5)
+            before = transcript_requests
+            time.sleep(3)
+            assert transcript_requests == before, "hidden Run view issued a Transcript read"
         coords(171,20)
+        if proxy:
+            wait_for(lambda: transcript_requests > before, 6)
+            print("PASS Transcript RPC polling stops in Workspace and resumes in Project")
         assert anchor()["run"] == run["id"]
 
         # Restore the actual GUI-written anchor while a backend gate is still pending.
@@ -350,6 +383,9 @@ def exercise(args, root, desktop=None):
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=8)
+        if proxy:
+            proxy.shutdown()
+            proxy.server_close()
 
 
 def history_pages(cli, project, other, agent):
@@ -423,6 +459,7 @@ def main():
     parser.add_argument("--fixture",type=lambda p:Path(p).resolve(),required=True)
     parser.add_argument("--shots",type=lambda p:Path(p).resolve(),required=True)
     parser.add_argument("--report",type=lambda p:Path(p).resolve())
+    parser.add_argument("--verify-hidden-poll", action="store_true")
     args=parser.parse_args()
     args.shots.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="wmcterm-runtime-m3-") as folder:

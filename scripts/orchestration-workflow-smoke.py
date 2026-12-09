@@ -105,6 +105,45 @@ def workflow_in_gui(options, env, root, task_title, enqueue_payload=None, review
             app.wait(timeout=5)
 
 
+def capture_file_artifact(options, env, root, project, task, execution, node):
+    """Restore the native node route and follow its binary artifact link."""
+    from types import SimpleNamespace
+    import csv
+
+    runtime = runpy.run_path(str(Path(__file__).with_name("orchestration-runtime-smoke.py")))
+    folder = root / "artifact-shot"
+    folder.mkdir()
+    with runtime["display"](folder, env) as x11:
+        x11["WMCTERM_FRAME_METRICS"] = "1"
+        location = Path(x11["XDG_DATA_HOME"]) / "wmcterm/project-execution-location.json"
+        location.parent.mkdir()
+        location.write_text(json.dumps({"version": 1, "project": project, "task": task,
+                                        "view": "node", "execution": execution, "node": node}))
+        with runtime["window"](SimpleNamespace(cli=options.cli), folder, x11) as key:
+            window = key("search", "--name", "^wmcterm$").splitlines()[0]
+            key("windowsize", window, "1200", "740")
+            key("mousemove", "--window", window, "173", "20", "click", "1")
+            log = folder / "gui-smoke.log"
+            wait_for(lambda: "wmcterm_view Workflow node" in log.read_text())
+            shot = folder / "node.png"
+
+            def artifact_label():
+                subprocess.run(["import", "-window", window, shot], env=x11, check=True)
+                scaled = subprocess.check_output(["convert", shot, "-negate", "-auto-level", "-resize", "200%", "png:-"])
+                data = subprocess.check_output(["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
+                                               input=scaled, stderr=subprocess.DEVNULL).decode()
+                for row in csv.DictReader(io.StringIO(data), delimiter="\t"):
+                    if row["text"].casefold() == "binary":
+                        return int(row["left"]) // 2 + 6, int(row["top"]) // 2 + 5
+                return None
+
+            x, y = wait_for(artifact_label, 12)
+            key("mousemove", "--window", window, str(x), str(y), "click", "1")
+            wait_for(lambda: "wmcterm_view Workflow artifact" in log.read_text())
+            subprocess.run(["import", "-window", window, options.file_artifact_shot], env=x11, check=True)
+            print("PASS: native Project node opened the immutable binary file artifact")
+
+
 def exercise(options, root, model=None):
     home = root / "home"
     repo = root / "repo"
@@ -623,6 +662,8 @@ id = "review"''').replace('needs = ["test", "review"]', 'needs = ["test", "verif
                             assert item["content"]==[0,128,255] and item["media_type"]=="application/octet-stream"
                             assert any(entry["name"]=="binary" and entry["media_type"]=="application/octet-stream"
                                        for entry in run("artifact","list",execution)["items"])
+                            if options.file_artifact_shot:
+                                capture_file_artifact(options, env, root, project, task["id"], execution, test_node["id"])
                             if options.screenshots:
                                 workflow_in_gui(options, env, root, "recipe_transfer", review_path=[
                                     ("Workflow dependencies", "Workflow dependencies"), ("test", "Workflow node", 1),
@@ -1035,6 +1076,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--daemon", type=lambda path: str(Path(path).resolve()), required=True)
     parser.add_argument("--screenshots", type=Path)
+    parser.add_argument("--file-artifact-shot", type=lambda path: Path(path).resolve())
     parser.add_argument("--fixture", type=lambda path: str(Path(path).resolve()))
     parser.add_argument("--unit")
     parser.add_argument("--codex", type=lambda path: str(Path(path).resolve()))
