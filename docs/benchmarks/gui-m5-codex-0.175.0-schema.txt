@@ -1,0 +1,61 @@
+Codex native generated with app-server generate-json-schema --experimental.
+0.174.0 native SHA-256 3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f
+0.175.0 native SHA-256 fa832e9d70ff4dd36ae29ac1fa3bfa58f37d4a54e5c0ebfa7b05829bdadf28b0
+
+structural ClientRequest.json
+structural ServerNotification.json
+structural codex_app_server_protocol.schemas.json
+structural codex_app_server_protocol.v2.schemas.json
+structural v2/AccountRateLimitsUpdatedNotification.json
+documentation v2/ConfigReadResponse.json
+structural v2/ConfigRequirementsReadResponse.json
+structural v2/GetAccountRateLimitsResponse.json
+structural v2/NullableGetAccountRateLimitsParams.json
+documentation v2/ThreadForkParams.json
+documentation v2/ThreadForkResponse.json
+documentation v2/ThreadListResponse.json
+documentation v2/ThreadMetadataUpdateResponse.json
+documentation v2/ThreadReadResponse.json
+documentation v2/ThreadResumeParams.json
+documentation v2/ThreadResumeResponse.json
+documentation v2/ThreadRevertResponse.json
+structural v2/ThreadSampleParams.json
+added v2/ThreadSampleTextDeltaNotification.json
+documentation v2/ThreadSearchPartialNotification.json
+documentation v2/ThreadSearchResponse.json
+documentation v2/ThreadSettingsUpdateParams.json
+documentation v2/ThreadSettingsUpdatedNotification.json
+documentation v2/ThreadStartParams.json
+documentation v2/ThreadStartResponse.json
+documentation v2/ThreadStartedNotification.json
+documentation v2/ThreadUnarchiveResponse.json
+documentation v2/TurnSettingsUpdateParams.json
+documentation v2/TurnStartParams.json
+
+Provider operation files:
+identical CommandExecutionRequestApprovalParams.json
+identical CommandExecutionRequestApprovalResponse.json
+identical ToolRequestUserInputParams.json
+identical ToolRequestUserInputResponse.json
+identical v1/InitializeParams.json
+identical v1/InitializeResponse.json
+identical v2/AgentMessageDeltaNotification.json
+identical v2/ItemCompletedNotification.json
+identical v2/ReviewStartParams.json
+identical v2/ReviewStartResponse.json
+identical v2/ThreadReadParams.json
+documentation v2/ThreadReadResponse.json
+identical v2/ThreadReadStateChangedNotification.json
+identical v2/ThreadReadStateUpdateParams.json
+identical v2/ThreadReadStateUpdateResponse.json
+documentation v2/ThreadResumeParams.json
+documentation v2/ThreadResumeResponse.json
+documentation v2/ThreadStartParams.json
+documentation v2/ThreadStartResponse.json
+documentation v2/ThreadStartedNotification.json
+identical v2/ThreadTokenUsageUpdatedNotification.json
+identical v2/TurnInterruptParams.json
+identical v2/TurnInterruptResponse.json
+documentation v2/TurnStartParams.json
+identical v2/TurnStartResponse.json
+identical v2/TurnStartedNotification.json

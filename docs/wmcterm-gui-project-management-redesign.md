@@ -472,3 +472,11 @@ systemd-run --user --slice=-.slice --wait --pipe --collect --unit="$unit" \
 ### 结项状态
 
 M1–M4 已获阶段验收。M5 代码收口、本地候选构建、工程回归、物理 GPU 配对、60 分钟 GUI 有界运行及单显示器实时 DPI 验证已完成。长测末批因宿主 Codex 安装版本漂移出现启动失败，完整无中断长测仍需在固定的 Codex 0.174.0 路径复验。当前物理桌面只有一个启用的显示输出，跨两个不同 DPI 物理显示器的热切换待验收或由用户确认例外。M1–M5 全部验收尚未签结。
+
+### Linux 单用户试用签结与 Codex 0.175.0
+
+按用户批准的范围签结 M1–M5 原生 GUI 重构。上节及原始数据继续保留首次 60 分钟测试的结果，包括两条 `uncertain` Run。取消第二轮 60 分钟专项，后续从日常试用观察长期稳定性。单显示器已通过实际 Intel Vulkan 实时缩放，跨两个不同 DPI 的物理显示器仍未验证，作为本机试用的非阻塞例外。
+
+后台 Codex 的新验收基线为 0.175.0，保留 0.174.0。账户命令和 Launcher 探测原生可执行文件的实际版本，App Server `initialize` 的版本必须与探测相同。未经验证的版本和探测后版本漂移会被拒绝。0.175.0 生成的 Schema 更新了默认审批路由的说明，可能为符合条件的 OpenAI 会话选择 `auto_review`。wmcterm 已显式请求并核验 `approvalsReviewer: user`，继续检查命名权限、网络和工作区范围。`thread/resume` 和 `turn/start` 的相关环境选择描述也发生变化，本实现沿用既有单工作区配置。其余新增 API 如 thread sample 文本增量不用于 wmcterm 后台编排。[生成 Schema 差异](benchmarks/gui-m5-codex-0.175.0-schema.txt)。
+
+正式 Release daemon 使用与生产共享的隔离启动路径，在临时委托单元中用真实 0.175.0 和本机 SSE 验证单 Agent 工具与改文件、受限审批和输入、中断与继续、Token 与 Transcript、双 Implementer、只读 Reviewer、候选绑定 Test Recipe、异常退出与不确定写租约。生产认证及 HTTPS 路由沿用历史验收，本轮验证使用隔离的合成认证和回环模型响应。Bubblewrap 0.13.1 的身份校验与密封执行保持生效。SQLite schema 10、生产后台派发默认关闭和每专用 ChatGPT 账户一个活动 App Server 的限制保持不变。

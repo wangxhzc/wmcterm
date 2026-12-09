@@ -1,6 +1,6 @@
 //! Build-time test entry. Only the separate fixture executable can admit these launch plans.
 
-use super::codex_launcher::{CODEX_VERSION, ModelTransport, launch_codex};
+use super::codex_launcher::{ModelTransport, launch_codex};
 use super::{Claim, Endpoint};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
@@ -22,6 +22,7 @@ enum Config {
     Fake,
     Codex {
         executable: PathBuf,
+        version: &'static str,
         cgroup: PathBuf,
         port: u16,
         host_network_probe: bool,
@@ -55,11 +56,7 @@ impl FixtureHost {
                 ) =>
             {
                 let host_network_probe = kind != "codex";
-                let executable = Path::new(executable).canonicalize()?;
-                ensure!(
-                    executable.starts_with("/usr") && executable.is_file(),
-                    "expected installed Codex executable"
-                );
+                let (executable, version) = crate::account::pinned_codex(Path::new(executable))?;
                 let cgroup = Path::new(cgroup).canonicalize()?;
                 ensure!(
                     cgroup
@@ -103,6 +100,7 @@ impl FixtureHost {
                 };
                 Config::Codex {
                     executable,
+                    version,
                     cgroup,
                     port: port.parse()?,
                     host_network_probe,
@@ -188,7 +186,9 @@ impl FixtureHost {
                 "fixture-v1",
                 claim.path.to_str().context("non-UTF8 worktree")?,
             ),
-            Config::Codex { .. } => (Some("wmcterm-runtime".into()), CODEX_VERSION, "/workspace"),
+            Config::Codex { version, .. } => {
+                (Some("wmcterm-runtime".into()), version, "/workspace")
+            }
         };
         let plan = LaunchPlan {
             expected_permission_profile,
@@ -261,6 +261,7 @@ impl FixtureHost {
                 port,
                 host_network_probe,
                 online_home,
+                ..
             } => launch_codex(
                 claim,
                 checkout,

@@ -181,6 +181,9 @@ class Stdio:
     def __init__(self, env, work):
         self.buffer = b""
         self.seq = 0
+        name, self.version = subprocess.check_output(["codex", "--version"], cwd=work, env=env,
+                                                     text=True, timeout=10).split()
+        assert name == "codex-cli" and self.version in ("0.174.0", "0.175.0"), self.version
         self.process = subprocess.Popen(
             ["codex", "app-server", "--listen", "stdio://"], cwd=work, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -223,7 +226,7 @@ class Stdio:
         if named:
             params["capabilities"] = {"experimentalApi": True}
         response = self.call("initialize", params)
-        assert response["userAgent"].split()[0].endswith("/0.174.0"), response["userAgent"]
+        assert response["userAgent"].split()[0].endswith("/" + self.version), response["userAgent"]
         self.send({"method": "initialized"})
 
     def turn(self, thread, prompt):

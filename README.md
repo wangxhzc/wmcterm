@@ -943,14 +943,15 @@ and installed rollback copies remain available.
 Prepare the dedicated account with `wmctermd codex-account login /absolute/path/to/codex`;
 the CLI opens the official browser flow. `codex-account status`, `logout`, and
 `capabilities` take the same executable argument. Stop the daemon before login
-or logout. The executable must resolve under `/usr`; the supported release is
-Codex 0.174.0. Task Agent revisions use `default` or a specific provider model ID.
+or logout. Use a native Codex 0.175.0 executable under `/usr` for new installations.
+Codex 0.174.0 remains supported. The daemon checks the executable version and the
+App Server handshake. Task Agent revisions use `default` or a specific provider model ID.
 
 Background execution is off by default. To opt in, stop `wmctermd.service`, then
 complete the dedicated account login above. Add a user-unit drop-in such as
 `$HOME/.config/systemd/user/wmctermd.service.d/60-codex-dispatch.conf` with the
 following settings. Replace the executable and port with the installed Codex
-0.174.0 executable under `/usr` and the existing trusted loopback CONNECT proxy.
+native executable under `/usr` and the existing trusted loopback CONNECT proxy.
 
 ```ini
 [Service]

@@ -11,7 +11,8 @@ use wmcterm_orchestration::provider::{
 };
 use wmcterm_orchestration::{provider::valid_model_id, read_frame, write_frame};
 
-const VERSION: &str = "0.174.0";
+pub const PREFERRED_VERSION: &str = "0.175.0";
+pub const SUPPORTED_VERSIONS: &[&str] = &["0.174.0", PREFERRED_VERSION];
 const MAX_PENDING: usize = 32;
 const MAX_REQUEST_IDS: usize = 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
@@ -35,7 +36,7 @@ impl AgentProvider for CodexProvider {
     }
 
     fn probe(&self, version: &str) -> Result<CapabilityReport, ProviderError> {
-        if version != VERSION {
+        if !SUPPORTED_VERSIONS.contains(&version) {
             return Err(ProviderError::Unsupported);
         }
         Ok(CapabilityReport {
@@ -820,7 +821,7 @@ mod tests {
         LaunchPlan {
             expected_permission_profile: None,
             allow_worktree_read_approval: false,
-            version: VERSION.into(),
+            version: "0.174.0".into(),
             cwd: cwd.into(),
             model: None,
             sandbox: Sandbox::ReadOnly,
@@ -884,6 +885,41 @@ mod tests {
     fn thread_result(network: bool) -> Value {
         json!({"thread":{"id":"root"},"cwd":"/fixture","sandbox":{"type":"readOnly","networkAccess":network},
             "approvalPolicy":"on-request","approvalsReviewer":"user"})
+    }
+
+    #[test]
+    fn supported_version_must_match_the_app_server_handshake() {
+        for (configured, actual, accepted) in [
+            ("0.174.0", "0.174.0", true),
+            ("0.175.0", "0.175.0", true),
+            ("0.174.0", "0.175.0", false),
+            ("0.175.0", "0.176.0", false),
+        ] {
+            let mut config = plan("/fixture");
+            config.version = configured.into();
+            let (mut client, mut peer, mut wire) = pair_for(config);
+            let id = client.send(Operation::Initialize).unwrap();
+            assert_eq!(next(&mut wire)["method"], "initialize");
+            write_frame(
+                &mut peer,
+                &json!({"id":id,"result":{"userAgent":format!("wmctermd/{actual}")}}),
+            )
+            .unwrap();
+            let reply = client.receive(WAIT);
+            if accepted {
+                assert!(matches!(
+                    reply,
+                    Ok(Some(Event::Reply { result: Ok(_), .. }))
+                ));
+                assert_eq!(next(&mut wire)["method"], "initialized");
+            } else {
+                assert!(matches!(reply, Err(ProviderError::Unsupported)));
+            }
+        }
+        assert!(matches!(
+            CodexProvider.probe("0.176.0"),
+            Err(ProviderError::Unsupported)
+        ));
     }
 
     #[test]
@@ -1305,7 +1341,11 @@ mod tests {
                 reader: Box::new(process.0.stdout.take().unwrap()),
                 writer: Box::new(process.0.stdin.take().unwrap()),
             };
+            let output = Command::new("codex").arg("--version").output().unwrap();
+            assert!(output.status.success());
+            let detected = String::from_utf8(output.stdout).unwrap();
             let mut launch = plan(work.to_str().unwrap());
+            launch.version = detected.trim().strip_prefix("codex-cli ").unwrap().into();
             launch.expected_permission_profile = Some("fixture-policy".into());
             if review {
                 launch.approval = Approval::Deny;

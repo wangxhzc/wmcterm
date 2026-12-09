@@ -243,3 +243,7 @@ wmcterm execution get EXECUTION_UUID
 | `provider.catalog` | 返回实际注册的 Provider、协议能力、模型默认识别值和 Agent 资源默认值及上下限。Fake 能力只在测试 fixture 注册。模型 ID 继续通过 Agent 定义设置，生产执行时由 Provider 核对。 |
 
 GUI 的发布编辑生成新修订。Schedule 通过现有 revision 和幂等检查更新规则。发布、管理和归档接口沿用调用方所在的 daemon 和项目权限边界。
+
+### Codex 0.175.0 兼容基线
+
+`wmctermd codex-account capabilities` 返回指定可执行文件实际探测的版本与对应能力。0.175.0 为当前验收基线，0.174.0 继续受支持。Launcher 冻结探测版本，握手须报告同一版本。Thread 创建和恢复显式指定人工审批 reviewer 并校验生效策略。编排 IPC、SQLite schema 及现有任务输入保持原契约。[本机验证记录](wmcterm-gui-project-management-redesign.md#linux-单用户试用签结与-codex-01750)。

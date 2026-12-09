@@ -15,16 +15,16 @@ use uuid::Uuid;
 use wmcterm_codex::headless::CodexProvider;
 use wmcterm_orchestration::provider::{AgentProvider, LaunchPlan, ProviderIo, Sandbox};
 
-pub(crate) const CODEX_VERSION: &str = "0.174.0";
-
 pub(crate) struct LocalAcceptance {
     executable: std::path::PathBuf,
+    version: &'static str,
     unit: std::path::PathBuf,
     port: u16,
 }
 
 pub(crate) struct ProductionLauncher {
     executable: std::path::PathBuf,
+    version: &'static str,
     unit: std::path::PathBuf,
     home: std::path::PathBuf,
     proxy_port: u16,
@@ -79,14 +79,11 @@ impl LocalAcceptance {
                 && meta.mode() & 0o077 == 0,
             "expected private temporary data directory"
         );
-        let executable = executable.canonicalize()?;
-        ensure!(
-            executable.starts_with("/usr") && executable.is_file(),
-            "expected installed Codex executable"
-        );
+        let (executable, version) = crate::account::pinned_codex(executable)?;
         crate::sandbox_runtime::SandboxRuntime::probe()?;
         Ok(Self {
             executable,
+            version,
             unit,
             port,
         })
@@ -109,7 +106,7 @@ impl LocalAcceptance {
         let plan = LaunchPlan {
             expected_permission_profile: Some("wmcterm-runtime".into()),
             allow_worktree_read_approval: false,
-            version: CODEX_VERSION.into(),
+            version: self.version.into(),
             cwd: "/workspace".into(),
             model: (claim.definition.model != "default").then(|| claim.definition.model.clone()),
             sandbox: claim.definition.sandbox,
@@ -210,7 +207,7 @@ impl ProductionLauncher {
             crate::private_codex_home(&home, uid),
             "dedicated_codex_home_unverified"
         );
-        let executable = crate::account::pinned_codex(executable)?;
+        let (executable, version) = crate::account::pinned_codex(executable)?;
         if !verify {
             ensure!(
                 crate::account::chatgpt_authenticated(&executable, &home)?,
@@ -232,6 +229,7 @@ impl ProductionLauncher {
         }
         Ok(Self {
             executable,
+            version,
             unit,
             home,
             proxy_port,
@@ -272,7 +270,7 @@ impl ProductionLauncher {
         let plan = LaunchPlan {
             expected_permission_profile: Some("wmcterm-runtime".into()),
             allow_worktree_read_approval: false,
-            version: CODEX_VERSION.into(),
+            version: self.version.into(),
             cwd: "/workspace".into(),
             model: (claim.definition.model != "default").then(|| claim.definition.model.clone()),
             sandbox: claim.definition.sandbox,

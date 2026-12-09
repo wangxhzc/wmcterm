@@ -6,9 +6,10 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+use wmcterm_codex::headless::SUPPORTED_VERSIONS;
 use wmcterm_orchestration::provider::AgentProvider;
 
-pub(super) fn pinned_codex(path: &Path) -> Result<PathBuf> {
+pub(super) fn pinned_codex(path: &Path) -> Result<(PathBuf, &'static str)> {
     let path = path
         .canonicalize()
         .context("Codex executable unavailable")?;
@@ -17,7 +18,6 @@ pub(super) fn pinned_codex(path: &Path) -> Result<PathBuf> {
         path.starts_with("/usr") && meta.is_file() && meta.mode() & 0o002 == 0,
         "expected an installed Codex executable under /usr"
     );
-    let version = crate::runner::codex_launcher::CODEX_VERSION;
     let output = Command::new(&path)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -26,14 +26,18 @@ pub(super) fn pinned_codex(path: &Path) -> Result<PathBuf> {
         .arg("--version")
         .output()?;
     ensure!(
-        output.status.success()
-            && String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .strip_prefix("codex-cli ")
-                == Some(version),
-        "unsupported Codex version: expected {version}"
+        output.status.success(),
+        "unable to query Codex executable version"
     );
-    Ok(path)
+    let stdout = String::from_utf8(output.stdout).context("invalid Codex version output")?;
+    let detected = stdout.trim().strip_prefix("codex-cli ").unwrap_or("");
+    let Some(version) = SUPPORTED_VERSIONS.iter().copied().find(|v| *v == detected) else {
+        bail!(
+            "unsupported Codex version {detected:?}: expected {}",
+            SUPPORTED_VERSIONS.join(" or ")
+        );
+    };
+    Ok((path, version))
 }
 
 pub fn account_command(action: &str, executable: &Path) -> Result<()> {
@@ -54,9 +58,8 @@ pub fn account_command(action: &str, executable: &Path) -> Result<()> {
         );
         crate::server::private_directory(&home, uid)?;
     }
-    let codex = pinned_codex(executable)?;
+    let (codex, version) = pinned_codex(executable)?;
     if action == "capabilities" {
-        let version = crate::runner::codex_launcher::CODEX_VERSION;
         let report = wmcterm_codex::headless::CodexProvider.probe(version)?;
         println!(
             "{}",

@@ -173,7 +173,7 @@ pub(super) fn provider_version(provider: &str) -> &'static str {
     if provider == "fake" {
         "fixture-v1"
     } else {
-        "0.174.0"
+        wmcterm_codex::headless::PREFERRED_VERSION
     }
 }
 
