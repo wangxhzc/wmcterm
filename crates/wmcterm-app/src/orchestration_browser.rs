@@ -11,10 +11,6 @@ use unicode_width::UnicodeWidthChar;
 pub(crate) enum View {
     Projects,
     Project(String),
-    RegisterProject {
-        path: String,
-        name: String,
-    },
     Tasks(String),
     TaskPage {
         project: String,
@@ -104,24 +100,10 @@ pub(crate) enum View {
 }
 
 impl View {
-    pub(crate) fn is_management(&self) -> bool {
-        matches!(
-            self,
-            Self::Projects
-                | Self::Project(_)
-                | Self::RegisterProject { .. }
-                | Self::Tasks(_)
-                | Self::TaskPage { .. }
-                | Self::Task(_)
-                | Self::CodexSetup(_)
-        )
-    }
-
     pub(crate) fn title(&self, language: Language) -> &'static str {
         let title = match self {
             Self::Projects => ("Project tasks", "项目任务"),
             Self::Project(_) => ("Project overview", "项目概览"),
-            Self::RegisterProject { .. } => ("Register a project", "注册项目"),
             Self::CodexSetup(_) => ("Background Codex", "后台 Codex"),
             Self::TestRecipes { .. } => ("Project test recipes", "项目测试配方"),
             Self::TestRecipe { .. } => ("Test recipe revision", "测试配方修订版"),
@@ -833,44 +815,6 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Vec<Row>, String> {
                         Action::None,
                     ));
                 }
-            }
-        }
-        View::RegisterProject { path, name } => {
-            rows.push(show(t("Projects", "项目列表"), View::Projects));
-            match rpc("project.preview", json!({"path":path})) {
-                Ok(preview) => {
-                    rows.push(item(
-                        format!("{} · {}", name, text(&preview, "checkout_path")),
-                        Action::None,
-                    ));
-                    rows.push(item(
-                        format!(
-                            "{} · {} · {}",
-                            t("HEAD", "当前 HEAD"),
-                            text(&preview, "branch"),
-                            text(&preview, "base_oid")
-                        ),
-                        Action::None,
-                    ));
-                    if let Some(id) = preview["existing_project_id"].as_str() {
-                        rows.push(show(
-                            t("Open existing project", "打开已注册项目"),
-                            View::Project(id.into()),
-                        ));
-                    } else {
-                        rows.push(item(
-                            t("Confirm registration", "确认注册"),
-                            command(
-                                "project.register",
-                                json!({"path":preview["checkout_path"],"name":name,
-                                "expected_base_oid":preview["base_oid"],
-                                "expected_repository_identity":preview["repository_identity"]}),
-                                View::Projects,
-                            ),
-                        ));
-                    }
-                }
-                Err(error) => rows.push(item(error, Action::None)),
             }
         }
         View::Project(id) => {

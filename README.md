@@ -740,15 +740,23 @@ execution requires the later execution safety gate.
 
 ### Linux task catalog and Runtime previews
 
-Use **Projects** in the title bar or **Open Project Tasks** in the command
-palette to open project management. The project overview shows the checkout,
-base ref, and managed Worktrees. Task lists show status, priority, and the latest
-execution, with status filters and pagination. Open a draft to edit its title,
-instructions, or priority. Press Escape to return to the terminal. Opening
-**Projects** again returns to the previous management page.
+Use **Workspace** and **Projects** in the title bar to switch between the
+terminal and project management. Each mode has its own collapsible sidebar.
+The command palette opens separately in either mode. Returning to **Workspace**
+preserves terminal sessions. Returning to **Projects** keeps the selected page.
 
-**Register Current Workspace as Project** previews the Git checkout, branch,
-and HEAD before registration. An existing repository opens its registered project.
+Use the **+** in the project sidebar to browse for a local Git checkout or enter
+its absolute path. **Register Current Workspace as Project** preselects the
+current directory. Review the Git root, branch and HEAD before confirming
+registration. Existing projects can be opened from the preview.
+
+Choose a project in the sidebar, then use its header tabs for **Overview**,
+**Tasks**, **Worktrees**, **Workflows**, **Code review**, and **Settings**. Task
+lists show status, priority, target Worktree, and latest execution. They support
+status filters, pagination, and search within the current page. A draft form
+edits the title, instructions, and priority. Execution, Run, Diff and Review
+details remain available from each task. Open a normal project terminal from
+the overview. Managed Worktree creation and removal use the daemon's Git checks.
 
 Open **Background Codex Setup** from the command palette or project management on
 Linux. Enter the supported Codex executable and the port of an existing trusted

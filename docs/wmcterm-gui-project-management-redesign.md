@@ -1,0 +1,234 @@
+# wmcterm 原生项目管理界面重构设计
+
+评审基线为 GitHub main 与本机 HEAD 的 c69e4b5（c69e4b5877386d8dafe3b1ce2dfd42281d8f9057）。本机源码与已核对的远程跟踪引用一致。本文交付源码核查和设计方案，线框与验收计划均待实施。P0–P5 既有验收见[原生 GUI 设计](agent-orchestration-ui.md)和[任务验收记录](agent-orchestration-tasks.md)。
+
+## 1. 当前架构与问题
+
+| 模块 | 当前实现 |
+| --- | --- |
+| 应用与终端 | WmctermApplication 同时持有窗口、业务导航、输入几何和终端 actor 句柄。winit 处理窗口输入和后台 UserEvent。PTY/VT actor 经 TerminalWake 发布快照，应用合并场景更新并申请重绘。现有 Session 保存 Workspace、Pane、Surface、终端恢复信息和窗口尺寸。[事件分派](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L11911) · [终端事件](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L1878) · [会话格式](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-session/src/lib.rs#L10) |
+| 标题栏 | ui.rs 布局左侧三横线及右侧通知和窗口控件。lib.rs 单独计算命令框，并在其左侧追加项目按钮。普通点击、浮层点击、悬停和拖窗分别处理。[控件几何](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/ui.rs#L23) · [标题栏动作](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L3955) |
+| 项目页面 | orchestration_browser 用 View、Action、Prompt、Row 表达业务导航、内容和命令。palette_actions 将这些投影交给命令面板。旧项目目录还有单独的 ProjectCatalog 路径。全宽管理页和 Diff 页仍使用 command_palette_panel、命令查询及行命中。[投影类型](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/orchestration_browser.rs#L11) · [面板状态](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L3135) |
+| 异步 | 读取在后台线程执行，应用以全局 generation 拒绝过期响应。关闭 palette 会清除项目结果及刷新计划。Run 和 Review 约每 2 秒刷新，DAG 和节点详情约每 1 秒刷新。手工导航重置筛选和滚动。[后台调用](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L3337) · [响应处理](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L12003) |
+| 服务设置 | production_setup 调用用户级 systemd、daemon 状态 RPC 和官方专用账户命令，写入自有 drop-in。服务存在其他覆盖配置时保留原运维方式。[服务操作](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/production_setup.rs#L204) |
+| 渲染 | 矩形与 glyphon 文本块使用现有原生渲染器。底层和叠加层已有独立文本失效及准备缓存。Diff 已有可见行投影、分段计时与物理 GPU 对照。[场景构建](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L8482) · [文本准备](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-renderer/src/lib.rs#L549) |
+
+### 顶部项目按钮
+
+- **位置与显隐取决于命令框。** 命令框居中且宽度限制为 180–456 逻辑像素。项目按钮宽 72 像素，位于命令框左边 84 像素，只有 command.x ≥ 124 时才加入。按公式，宽度小于 428 时会隐藏项目按钮，小于 500 时命令框可能侵入右侧控件区。默认窗口下限是 600×360。前述数值是公式边界，并非普通窗口上实测到的重叠。[布局公式](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L3767) · [项目按钮](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L3990) · [窗口下限](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L11857)
+- **激活状态取决于 RPC 列表。** 项目按钮以 palette_visible && orchestration_rows.is_some() 高亮。初次加载会呈未激活，收到错误列表也可能高亮，打开普通命令面板会清除原项目视图。用户选择的模式应由显式状态表达。[高亮条件](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L3990) · [关闭及清理](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L3135)
+- **模式操作没有共同的命中规则。** 浮层打开时只对项目按钮单独放行，其他标题控件可能被面板外分支消耗。悬停在 palette 可见时提前返回。拖窗在导航点击未消费后用 y < 40 判定。鼠标已经换算为逻辑坐标，源码证据指向布局与输入路由耦合。标题栏通用标签的 TextBlock 还固定为 16 像素宽，长文字存在被裁剪的直接原因。[普通点击](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L5780) · [浮层点击](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L7080) · [悬停](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L7330) · [拖窗](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L6615) · [DPI](https://github.com/wangxhzc/wmcterm/blob/c69e4b5877386d8dafe3b1ce2dfd42281d8f9057/crates/wmcterm-app/src/lib.rs#L12166)
+
+## 2. 两种主界面模式
+
+采用独立 Workspace 和 Project 模式。首次启动进入 Workspace。顶部「工作区」「项目」明确切换。选中状态即时更新，在加载、离线及显示全局命令面板时保持可辨认。窗口、主题、字体、通知和渲染器共用现有实现。三横线继续展开或收起当前模式的侧栏，两种模式分别记忆状态。项目侧栏宽度与终端侧栏尺寸独立。
+
+Workspace 保留现有标签、分屏、工作区列表和快捷键。Project 左侧只选择项目。顶部是搜索与右侧加号，项目行展示名称、分支和摘要，支持分页和上下文操作。底部保留全局后台服务及调度器。右侧项目标题始终显示名称和检出状态，下方是概览、任务、工作树、工作流、代码审查、项目设置。收起左栏后，标题区保留展开项目选择和当前页入口。窄窗口允许页签换行或使用页面选择控件。
+
+Agent Definition 与 Workflow Definition 均按 project_id 持久化与查询。配置入口留在项目作用域，不创建全局副本。Agent、Test Recipe 和 Schedule 分别在工作流管理下作为项目级二级页。全局入口只承载 daemon、专用 Codex 与调度器等服务级能力。[Agent 数据模型](../crates/wmcterm-daemon/src/0002.sql) · [工作流作用域](../crates/wmcterm-daemon/src/workflows.rs)
+
+命令面板只负责全局命令查询与选择。命令可进入 Project 路由，离开面板时保留目标页面。Open Registered Project 维持选择项目并明确打开终端的行为。Register Current Workspace 进入带目录的预览表单，由用户确认注册。原有终端命令明确切换或定位目标 Workspace，项目控件不会向焦点终端发送误操作按键。
+
+## 3. 标题栏统一布局
+
+新增纯布局函数 titlebar_layout，输入逻辑宽度、现有字体实际测出的标签宽度和布局选项，输出控件及可拖动矩形。控件以稳定枚举标识。绘制、命中、hover、光标、双击和窗口拖动都使用同一份几何快照。非模态浮层遵循同一标题栏规则，安全确认保持现有模态保护。只有拖动区的点击参与双击最大化判定。
+
+| 区域 | 方案 |
+| --- | --- |
+| 左侧 | 保留三横线，随后放工作区和项目切换组。中英文标签按实际文字宽度与固定内边距分配。高亮直接读取 MainMode。 |
+| 中部 | 命令入口在左右已分配区域之间占位，宽窗口显示标签及快捷键，紧凑时显示简短入口或图标。其余空白定义为拖窗区。 |
+| 右侧 | 从右保留关闭、最大化、最小化和通知。通知计数沿当前 badge 规则，绘制与命中共用边界。 |
+| 极窄 | 模式组放不下时改为标明当前模式的按钮，下拉保留两个目的地。命令入口进一步压缩。布局裁剪保证控件不重叠、不越界。 |
+
+沿用 winit 物理到逻辑换算，在窗口尺寸、DPI、语言、主题字体或标签宽度变化后重算。600×360 至宽屏均可访问项目入口。内容区约 850 逻辑像素以上可显示列表与详情，640–849 依路由切换，低于此宽度采用单列和可收起导航。断点按实际可用内容宽度评估。并排 Diff 以行号及代码可读宽度为准，用户偏好单独保存。
+
+## 4. 评审线框
+
+### 工作区与项目主界面
+
+    工作区模式
+    ┌─ ☰ ─ [工作区] 项目 ───── [ 搜索命令  Ctrl+Shift+P ] ─── ● ─ — □ × ┐
+    │ 搜索工作区    │ 标签一  标签二                    │ 标签三         │
+    │ 工作区 A      │ 终端 A                            │ 终端 B         │
+    └───────────────┴───────────────────────────────────┴────────────────┘
+
+    项目模式
+    ┌─ ☰ ─ 工作区 [项目] ───── [ 搜索命令  Ctrl+Shift+P ] ─── ● ─ — □ × ┐
+    │ 搜索已加载项目  [+] │ 项目 A    release-3.2.1 · 已启用               │
+    │ ▸ 项目 A            │ 概览  [任务]  工作树  工作流  代码审查  项目设置 │
+    │   release-3.2.1     ├──────────────────────────┬────────────────────┤
+    │   项目 B            │ [状态 ▾] [搜索本页] [+]   │ 修复配置解析       │
+    │   main              │ 标题        状态  优先级 │ 概要 执行 变更 审查 │
+    │ [加载下一页]        │ 修复…       草稿    P2   │ [标题]  [优先级]   │
+    │                     │ 检查…       待审查  P3   │ [任务说明        ] │
+    ├─────────────────────┤ [上一页] [下一页]        │ [保存草稿]         │
+    │ 后台服务 · 调度器   │                          │ [Agent / 工作流]   │
+    └─────────────────────┴──────────────────────────┴────────────────────┘
+
+### 注册、重跑与审查
+
+    注册项目                            选择性重跑
+    ┌─────────────────────────────┐    ┌─────────────────────────────────┐
+    │ 目录 [                    ]  │    │ 父批次 #04    候选 <短 OID>      │
+    │ [用当前工作区目录] [预览]   │    │ ☑ implement_linux               │
+    │ Git 根 /…/checkout          │    │ ☐ implement_docs                │
+    │ 分支 release-3.2.1          │    │ [生成预览]                      │
+    │ HEAD <短 OID>               │    │ 重跑 implement_linux → test…   │
+    │ 名称 [        ] [确认注册]  │    │ 复用 implement_docs 已验证工件  │
+    └─────────────────────────────┘    │ [修改范围] [创建新批次]         │
+                                       └─────────────────────────────────┘
+    执行批次 #04 / 人工审查
+    ┌─────────────────────────────────────────────────────────────────────┐
+    │ 候选 <OID> · 快照 <ID>       测试 [2/2 必需通过]  Reviewer [Findings] │
+    │ 文件树          │ 统一 / 并排 Diff  旧行号 / 新行号  评论           │
+    │ 文件 A          │ 代码与行级锚点                                     │
+    │ 文件 B          │                         [拒绝] [要求修改] [批准] │
+    └─────────────────────────────────────────────────────────────────────┘
+
+目录变更即撤销旧预览，确认携带预览 OID 和仓库身份，由 daemon 复核。已有项目提供跳转。新用户可从 Workspace 建立本地 Git 仓库再注册，首期注册既有本地 checkout。窄窗口沿同一路由依次展示列表和详情，后退恢复选择及滚动锚点。
+
+### 全局后台服务
+
+    全局 / 后台服务
+    ┌─────────────────────────────────────────────────────────────────┐
+    │ 用户服务   运行中       最近检查 14:20     [刷新] [安全停止]    │
+    │ 生产派发   未启用       调度器 正常        [查看运行约束]       │
+    ├─────────────────────────────────────────────────────────────────┤
+    │ 专用账户   已授权                           [重新授权]          │
+    │ Codex 路径 [/usr/…/codex                 ]                     │
+    │ 模型路由   本机 CONNECT 端口 [           ]                     │
+    │ 启动检查   资源委托 / 运行时 / 账户目录 / 模型路由              │
+    │ [保存并启用派发配置]                      [启动用户服务]       │
+    └─────────────────────────────────────────────────────────────────┘
+
+入口可在 daemon 离线时打开，显示来自用户服务管理器的状态和最近可用 RPC 信息。检查项区分未执行、通过、失败、当前运行范围不适用。服务配置与启动分别确认，排队任务的影响在启动确认中展示。
+
+## 5. 页面设计与迁移矩阵
+
+「当前」指 c69e4b5 的 GUI，「目标」为待实施的界面。后台能力依据实际分派和字段开放，服务版本缺少能力时说明原因。项目、任务和其他列表分别保留当前服务支持的查询语义。
+
+| 页面 | 当前 GUI 与后端 | 目标布局与契约边界 |
+| --- | --- | --- |
+| 项目概览与设置 | 已有注册预览、概览和暂停恢复。project.preview/register/list/get/update/archive。 | 页首展示项目状态、checkout、基准、仓库身份以及各模块入口。设置独立编辑名称、基准、目录和状态。重新关联先预览再校验身份，归档需确认。列表按 ID 游标分页。搜索首先覆盖已加载条目，并明确范围。没有建仓、clone 或服务端名称搜索 RPC。 |
+| 任务 | 已有草稿、状态、分页、Agent/Workflow 选择、入队及取消。task.list/get/create/update/enqueue/retry/cancel。 | 标题、状态、优先级、目标 Worktree 和最近 Execution 分列。工具栏放新建、状态筛选及搜索本页。详情分概要、执行、变更、审查。编辑草稿时保留原 revision 和输入，入队前确认实际选中的定义修订及 Worktree。冻结后显示只读内容。服务端列表支持状态与 ID 游标，无全文搜索或按优先级、更新时间排序。 |
+| 工作树 | 概览列出并创建受管 Worktree。worktree.list/get/create/remove、operation.get。 | 显示分支、路径、基准 OID、状态和已知关联。创建和删除走持久化意图及回执，删除前明确目标和保护语义。打开终端限于经验证的普通项目 checkout。受管目录有路径查看和任务入口。当前通用受管写 Shell 租约及外部 Worktree 导入无适用 RPC，冲突续作沿用专门认领。 |
+| Execution、Run、Transcript、审批 | 已有运行跟随、节点状态、结构化输入与审批。execution.get/pause/resume、node.pause/resume、run.get/list/transcript/continue/finish/interrupt/diagnose/reconcile、session.get、turn.get/list、request.list/reply/cancel。 | 批次头显示冻结定义、候选 OID、资源与预算。节点导航到 Run，详情分状态、会话、Turn、输出、工具与待处理请求。Transcript 用序列号分页及追尾，滚离底部保留锚点，显示裁剪范围。操作由服务端接受范围和已有证据约束。Task 返回最近 Execution，Run 按节点查询，审批按 Run 查询。没有按 Task 分页列出全部 Execution 的接口，也没有全局审批查询；已知批次与通知仍可跳转。 |
+| 工作流与 DAG | 任务可选择修订和输入，已有依赖视图、节点动作。workflow.templates/validate/publish/list/get/revoke。 | 独立定义表格与 TOML 表单，先验证再发布，模板可预填。运行批次展示冻结版本。DAG 使用有界拓扑层和稳定节点 ID，配同源节点列表作为键盘入口。详情分依赖、工作树、运行、工件和阻塞原因。节点状态变化局部刷新。现有 DSL 编译器决定合法性。 |
+| Agent | 现有入口主要为任务和审查选择修订。agent_definition.list/get/publish。 | 以定义与修订分组，显示模型、权限、工具、预算及策略，发布生成新修订。现有 list 仅返回最多 20 个活动修订，达到上限时显式标明。无前端可用的全账户模型枚举或通用 Agent 撤销 RPC。保留默认模型及明确 Provider ID 输入。 |
+| Test Recipe 与 Artifact | 已有测试配方浏览、实际测试证据及工件预览。test_recipe.list/get/publish、artifact.list/get。 | 测试配方表格和修订表单展示 argv、受控 cwd、必需项、超时及资源限制。报告通过节点关联实际退出状态和冻结候选。工件按类型、来源、大小和哈希展示，文件和 JSON 使用有界分页，访问继续由 daemon 校验。 |
+| Diff、Review 与 Gate | 有快照、统一及并排 Diff、行级评论、Reviewer 和人工决定。diff.snapshot/get/list/page/file/untracked、diff.comment.list/add/update、review.start/get/list/decide/decision、gate.get/resolve。 | 项目审查页经任务进入最近批次，已有深链接仍能打开历史。审查页含文件树、Hunk、行号、评论、Findings 和同一候选的实际测试证据。决定携带相关 Snapshot、Execution 和 revision，冲突时保留备注。review.list 按 Execution 取最近 20 条，暂无项目审查索引或全历史游标，不向全部任务扇出查询。 |
+| Git Integration 与选择性重跑 | 冲突节点已有认领、提交、取消，重跑已有文本录入及预览。integration.edit.begin/submit/cancel、task.retry.preview、task.retry。 | 冲突详情显示来源提交、受管目录及操作证据。节点选择器按稳定 ID 选取并映射到后端 key。先预览实际重跑与复用范围，再确认新批次。改动节点或输入需重新预览。候选变化后，旧测试、审查和人工批准不被当作新候选验收结果。 |
+| 周期任务 | 当前无独立 Project 页面。schedule.list/get/create/update/pause/resume/disable 已实现。 | 项目级列表显示状态、工作流修订、UTC 周期和下一次触发。详情编辑适用字段，显示阻塞原因及最近 20 次发生记录，通过历史链接打开触发的 Task/Execution。 |
+| 全局服务与调度 | 现有后台设置、账户命令、服务启停和 Scheduler 控制。service.hello/status/diagnostics/stop、scheduler.status/pause/resume、用户级 systemd 和 wmctermd codex-account。 | 页面将服务状态、专用认证、Codex 路径、现有可信本机 CONNECT 路由、生产准入和调度状态分组。显示实际原因、检查范围和时间。浏览器授权继续使用专用 CODEX_HOME。启用配置、启动服务分别确认，现有 drop-in 及无法安全管理的服务实例沿用运维入口。Launcher 继续裁定正式准入。 |
+
+[项目与服务分派](../crates/wmcterm-daemon/src/service.rs#L120) · [Task 和 Agent](../crates/wmcterm-daemon/src/tasks.rs#L19) · [工作流定义](../crates/wmcterm-daemon/src/workflows.rs#L47) · [Run 与输出](../crates/wmcterm-daemon/src/runner.rs#L965) · [按 Run 查询审批](../crates/wmcterm-daemon/src/requests.rs#L130) · [审查](../crates/wmcterm-daemon/src/review.rs#L44) · [周期任务](../crates/wmcterm-daemon/src/schedules.rs#L19) · [CLI](../src/orchestration_cli.rs)。
+
+## 6. 状态与输入路由
+
+| 类型 | 责任与生命周期 |
+| --- | --- |
+| MainMode | 主窗口持有 Workspace 或 Project。仅显式切换和导航命令改变模式，RPC 回执无权切换。 |
+| WorkspaceUiState | 保留现有 active Workspace/Pane/Surface、终端焦点、查找和侧栏状态。 |
+| ProjectNavigation | 记录项目 ID、页面路由、详情返回栈和侧栏状态。全局设置路由没有项目作用域。切回终端仅暂时隐藏，不丢失导航。 |
+| ListState / DetailState | 保存当前查询、筛选、游标、可见选择、滚动锚点及选项卡。筛选变化重置对应游标。列表更新按对象 ID 恢复选择。目标被删除或归档时清空对应详情并显示原因。 |
+| PageLoad | 首次加载、空、就绪、刷新中、过期只读、失败。刷新失败保留最后成功的内容和时间，明确重试入口。 |
+| RequestTicket / PendingAction | 读取按目标、参数和 generation 关联。写入按动作、实体、revision 和幂等键关联，状态独立于当前选择。 |
+| InputFocus | 终端、项目控件、命令面板、通知和模态确认分别持有焦点。输入法预编辑和鼠标捕获归原所有者。 |
+
+- 模式切换只改变显示和焦点。保留对象 ID、PTY PID、actor、快照和输出持久化。项目模式的滚轮、键盘和文件拖入不会转送给终端。切换不触发创建、关闭、恢复或 resize。实际调整窗口或 DPI 时，终端尺寸沿原 Workspace 布局重新计算。
+- 离开 Workspace 时向原捕获终端发送应有的鼠标释放，结束旧拖拽和 IME 预编辑。回来按稳定 ID 恢复焦点，原目标消失时按当前 Workspace 选择有效 Pane。Esc 优先退出弹窗、搜索和临时菜单，随后在窄屏返回上一级。切换模式使用明确的顶部入口。
+- 交互优先处理现有安全模态和窗口关闭，再按浮层与统一标题栏命中分派，最后交给当前模式。全局命令面板退出后恢复原页面。终端 IPC、Hook 和 Skill 仍走原对象目标和命令契约，外部 IPC 不因当前项目页重写目标。
+
+### 请求、刷新与恢复
+
+1. 读取 ticket 包含路由、对象 ID、查询参数和 generation。仅接受匹配当前路由且仍有效的回执。离开页面可忽略旧读取，刷新时保留现有视图。A 项目迟到的响应不会覆盖 B，也不会从终端重新弹开项目模式。
+2. 在后台 worker 调用现有有界 JSON-RPC 客户端。限制并行读取和排队，合并同一视图刷新，仅让可见页轮询。Run/Review 和活动 DAG 可沿用约 2 秒和 1 秒的既有频率。账户授权和 systemd 等较长操作独立运行并显示等待。离开页面不等于取消已发送的业务请求。
+3. 写操作固定目标、revision、参数和幂等键。重复点击归并。超时后先查询资源、意图或已知回执。同一语义若允许重发，沿用原键。重新编辑参数或确认新 revision 后生成新意图。版本冲突展示服务端值、保留表单，业务状态仍由 daemon 更新。
+4. 重连先握手，daemon 实例变更时废弃有关旧连接的回执，事件流身份变化时重新读取当前资源。首期使用已有读取和游标。现有客户端返回文本错误，保留原诊断，结构化错误可在客户端解析现有 wire 格式，发布协议无需扩展。
+5. 导航和筛选首期保存在窗口内。终端会话格式与恢复流程原样沿用。如后续需要跨启动恢复项目页，单独保存有限的 GUI 导航偏好并校验项目 ID。账户、审批、原始响应和 Transcript 不进入界面偏好文件。
+
+## 7. 源码迁移与渲染
+
+| 路径 | 拟调整 |
+| --- | --- |
+| wmcterm-app/src/lib.rs | 保留窗口生命周期和应用事件循环，加入 MainMode 与独立项目状态，按模式分派窗口输入和场景。 |
+| ui.rs / titlebar.rs | 纯几何、控件 ID、标题栏布局快照及命中。复用已有主题、文本编辑、滚动和可见区域计算。 |
+| project_ui | 页面路由、结构化业务模型、工具栏、列表、详情及投影。按实际复用拆分目录与任务、执行与审查、定义与设置。 |
+| project_ui 的 daemon 适配 | 从 orchestration_browser 提取已有查询、写操作参数和权限条件，让页面消费有字段的投影，绑定稳定 ID。继续复用 wmcterm_orchestration。 |
+| orchestration_browser.rs | 迁移阶段将尚未重做的详情放在 Project 内容区，逐页抽取业务动作、移除 Row 投影。最终命令面板回归全局动作注册表，业务数据在 project_ui 维护一份。 |
+| production_setup.rs | 保留账户与用户服务操作，接入异步设置页。其他运行模式、正式 Launcher、单账户容量、凭据和代理规则由原实现裁定。 |
+| terminal_runtime、session_persistence、wmcterm-session | 保留 PTY/VT actor、快照、持久化路径与格式。终端控制 RPC 继续从原入口分派。 |
+
+项目模式构建当前可见内容，隐藏终端仍持续接收快照及持久化输出。不可见的终端内容变化不用重新准备终端文本，返回时从最新快照绘制。沿用 wgpu、glyphon、现有底层与叠加文本失效、字体和 Glyph Atlas。对稳定对象复用可见行及已有文本布局。大列表有界分页，Diff 和 DAG 只做可见投影，Transcript 用有界窗口与补读游标。尺寸、DPI、字体和主题变化按既有规则失效。以 5,000 条 fixture 任务验证有界分页、队列和渲染。服务端缺少汇总或搜索接口时按实际加载范围展示，不全量扫描补数。
+
+## 8. 分阶段实施
+
+| 阶段 | 可独立验收的结果 |
+| --- | --- |
+| M1 主窗口外壳 | 统一标题栏，建立两模式与焦点路由，保留命令面板。将未迁移业务视图暂时移入独立项目内容区。验收拖窗、状态提示、中英文、宽窄屏及 DPI。 |
+| M2 日常管理 | 完成侧栏、项目注册及设置、Worktree、任务列表和草稿详情。验收预览过期、重复注册、版本冲突、分页和 Worktree 操作保护。 |
+| M3 执行与审查 | 迁移批次、DAG、Run、Transcript、审批、工件、Diff、Review、Gate 和重跑。验收分页恢复、候选一致性及旧批准失效。 |
+| M4 定义与运维 | 完成 Workflow、Agent、测试配方、Schedule 及全局服务设置。核查页面能力与服务契约，清除旧 palette 业务状态。 |
+| M5 集成与性能 | 执行 Release 原生验收、Linux 终端回归和物理 GPU 性能对照，保存截图与采样证据。安装和发布另行确认。 |
+
+## 9. 回归与性能计划
+
+- **几何和输入。** 以 600、900、1280、1920 逻辑像素及极窄模拟覆盖布局。验证中英文、缩放 1.0/1.25/1.5/2.0、跨屏 DPI、鼠标边界命中和通知菜单。用隔离 GUI 测试切换模式中的 IME、滚轮、鼠标报告、按键重复、拖拽和焦点恢复。普通终端、本地 SSH fixture、交互式 Codex/Claude 测试会话保留 Terminal ID 和 PID，切换期间输出与历史完整。
+- **并发与故障。** 以 fixture 注入乱序回执、重复点击、慢响应、断线和 daemon 换实例。验证关命令面板保留项目页，迟到响应不夺焦点，草稿冲突保留输入。复用项目、Worktree、Task、Workflow、审批、工件、Review、计划和 uncertain 协调回归。使用 Fake Provider 和受影响路径的固定版 Codex App Server 加本机 SSE。后台生产派发保持关闭。
+- **工程回归。** 运行 cargo fmt --all -- --check、cargo clippy --workspace --all-targets -- -D warnings、cargo test --workspace，以及 wmcterm 和 wmctermd 两个 Release 构建。运行 [UI](../scripts/ui-smoke.sh)、[Runtime Control](../scripts/runtime-control-smoke.sh)、[Window State](../scripts/window-state-smoke.sh)、[P1/P2 目录](../scripts/orchestration-p1-smoke.py)、[运行](../scripts/orchestration-runtime-smoke.py)、[Diff](../scripts/orchestration-diff-smoke.py) 和 [Workflow](../scripts/orchestration-workflow-smoke.py) 回归。使用临时目录与隔离显示，记录忽略用例及受影响的宿主专项。
+- **物理 GPU。** 沿用 Intel UHD 730、Vulkan、独立 Mutter/Xwayland 后台显示和 Release 条件。保持原有 180 行/秒 PTY 和实际 Diff、DAG、Transcript 负载。终端可见的混合测试继续使用原负载对照。项目模式隐藏同窗终端时，另保留可见终端或原混合 fixture 测输入回执，独立核验隐藏期间输出完整性。统计样本数、暖机 p50/p95/p99、冷窗口最大值、RSS、实际输入回执和输出完整性。
+- **预算判定。** 使用同版本、同环境、同负载、同轮暖机持续输出终端 p95 × 1.20。保留 P2 固定提交 7148912 的 7.421 ms 对照与历史 2.496 ms 失败记录。frame_work 记录 CPU 场景与渲染回调，GPU 执行和实际呈现分开解释。验证报告的验收结果与命令退出码，软件渲染仅用于功能验证。[性能脚本](../scripts/orchestration-gpu-smoke.py) · [现行标准](agent-orchestration-tasks.md#L209)
+
+本设计保持既有 daemon、Scheduler、Runner、安全隔离、Git 写租约、生产默认关闭及 schema 10。全量运行历史索引、全项目审查搜索、通用受管写 Shell 与内建 Git 建仓属于当前接口缺口，可独立立项。当前交付停在源码核查和方案评审阶段。
+
+## 10. M1–M2 实施范围
+
+Workspace 与 Project 已使用独立模式。项目侧栏集中选择项目，领域入口移入右侧标题区。项目数据、表单、查询 ticket 和提交状态位于 project_ui.rs。标题栏几何由 ui.rs 统一计算。终端输入、通知和 IPC 仍由现有应用入口处理。原编排投影仍承载运行、审批、Diff、Review、DAG、工件、重跑和后台设置的兼容详情。打开这些详情使用 Project 内容区，与命令面板开合分开。
+
+当前可从任务进入最近批次及关联详情。完整 Execution 历史分页与结构化执行页面留到 M3。工作流、Agent、测试配方、周期任务和运维页的结构化迁移留到 M4。项目与任务文本搜索覆盖当前页。Worktree 关联只展示有限任务页可查到的记录，Git 操作原因取已有 operation.get 回执。项目注册的原生目录选择器按当前目录列出有界目录项，也支持直接输入绝对路径。
+
+标题栏宽度和状态、项目切换和离线信息、草稿、选择性重跑兼容入口及 Worktree 安全限制属于本阶段。同窗终端可见负载与完整多视图混合验收留到 M5。后台接口和数据库保持原版。
+
+
+### 验收记录（2026-12-09）
+
+| 验证 | 实际结果 |
+| --- | --- |
+| Cargo fmt、Clippy、Workspace Test | 格式与 Clippy 通过。宿主单线程 Workspace 测试 513 通过、0 失败、4 项默认忽略。项目读取乱序、预览失效、写入核对与分数宽度布局均有回归断言。 |
+| Release | wmcterm 和 wmctermd 均构建成功。截图与项目 GUI 验收使用交付 Release、隔离 Xvfb、临时 checkout 及私有 daemon。 |
+| 新项目入口 | 验证模式切换和同一终端 Surface、Shell PID 和输出，独立命令面板、注册、重复注册、真实两行任务说明、任务第二页、旧执行详情入口、Worktree 创建与脏目录拒绝、侧栏收起、服务离线及重新启动后的界面。 |
+| 标题栏与 DPI | 中英文、600×420 窄屏、150% X11 缩放通过。实测发现并修复了 resize 后浮点舍入反转命令框区间的问题。几何测试继续覆盖 1.0、1.25、1.5 和 2.0 坐标换算。跨物理显示器热切换留待宿主组合复验。 |
+| 旧界面、IPC、Hook、Skill | UI、Runtime Control、Window State、P1 GUI、P2 目录和隔离 Agent 集成更新测试通过。Fake Provider 复验真实 daemon 中的慢客户端、Scheduler、Session/Turn 与资源释放。 |
+| 模型和部署 | 使用离线 fixture，生产派发保持默认关闭。保留本机已安装版本，并停在 M1–M2。 |
+
+复现用例：
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace -- --test-threads=1
+cargo build --release -p wmcterm -p wmcterm-daemon --bin wmcterm --bin wmctermd
+xvfb-run -a -s '-screen 0 1440x900x24' python3 -B scripts/project-ui-smoke.py \
+  target/release/wmcterm target/release/wmctermd --shots /tmp/wmcterm-m2-shots
+xvfb-run -a python3 -B scripts/orchestration-p1-smoke.py \
+  target/release/wmctermd target/release/wmcterm --gui --p2-catalog
+cargo build --release -p wmcterm-daemon --features runtime-fixture --example wmctermd-runtime-fixture
+python3 -B scripts/orchestration-runtime-smoke.py --cli target/release/wmcterm \
+  --fixture target/release/examples/wmctermd-runtime-fixture
+scripts/ui-smoke.sh
+scripts/runtime-control-smoke.sh target/release/wmcterm
+scripts/window-state-smoke.sh
+scripts/test-update-agent-integration.sh target/release/wmcterm
+python3 -B scripts/project-mode-gpu-smoke.py target/release/wmcterm --report /tmp/wmcterm-mode-switch.json
+```
+
+交付 Release 的物理 GPU 检查使用 Intel UHD 730、Vulkan、独立 Mutter/Xwayland、900×620 窗口和每秒 180 行负载。连续 Workspace 采样 209 帧，p95 2.925 ms。模式切换采样 215 帧，p95 2.809 ms，p99 3.482 ms，峰值 RSS 110.8 MiB。8 次切换期间 3,600 行 PTY 序列完整，返回终端后的本地输入回执 5.7 ms。持续终端通过固定 P2 7.421 ms 对照。这次模式切换包括终端隐藏时段，以专项诊断使用，同可见负载的 20% 完整混合验收留到 M5。[GPU 原始帧时间](benchmarks/gui-m2-mode-switch.json)
+
+### Release 界面截图
+
+| 界面 | 截图 |
+| --- | --- |
+| 主窗口及独立命令面板 | [Workspace 英文](screenshots/gui-m2/01-workspace-en.png) · [Project 英文](screenshots/gui-m2/02-project-overview-en.png) · [在 Project 中打开命令面板](screenshots/gui-m2/03-project-command-palette-en.png) |
+| 项目导航 | [注册与 Git 预览](screenshots/gui-m2/04-registration-en.png) · [项目设置](screenshots/gui-m2/10-project-settings-en.png) · [收起侧栏](screenshots/gui-m2/08-project-sidebar-collapsed-en.png) |
+| 任务和工作树 | [任务列表](screenshots/gui-m2/05-task-list-en.png) · [草稿表单](screenshots/gui-m2/06-draft-en.png) · [第二页](screenshots/gui-m2/15-task-page-two-en.png) · [Worktree 与详情](screenshots/gui-m2/07-worktrees-en.png) · [移除确认](screenshots/gui-m2/16-worktree-remove-confirm-en.png) · [原有执行详情入口](screenshots/gui-m2/14-task-execution-compatibility-en.png) |
+| 尺寸、语言和服务状态 | [窄窗口](screenshots/gui-m2/09-project-narrow-en.png) · [Workspace 中文](screenshots/gui-m2/11-workspace-zh-CN.png) · [Project 中文](screenshots/gui-m2/12-project-overview-zh-CN.png) · [服务离线](screenshots/gui-m2/13-project-offline-zh-CN.png) · [150% DPI](screenshots/gui-m2/17-project-150-percent-en.png) |

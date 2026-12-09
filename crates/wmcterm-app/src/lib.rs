@@ -11,6 +11,8 @@ mod i18n;
 mod input_regression;
 mod orchestration_browser;
 mod production_setup;
+mod project_ui;
+use project_ui::MainMode;
 mod rpc;
 mod session_persistence;
 mod session_start_guard;
@@ -298,6 +300,7 @@ fn terminal_context_ids(
 #[derive(Debug)]
 enum UserEvent {
     TerminalWake,
+    ProjectUi(project_ui::Reply),
     Rpc(Request, SyncSender<Response>),
     WorkspaceMetadata(Vec<WorkspaceMetadata>),
     OrchestrationBrowser {
@@ -627,7 +630,8 @@ enum NavigationHover {
 #[derive(Clone, Copy)]
 enum TitlebarAction {
     ToggleSidebar,
-    ToggleProjects,
+    WorkspaceMode,
+    ProjectMode,
     ToggleNotifications,
     Minimize,
     ToggleMaximize,
@@ -1089,7 +1093,7 @@ struct WmctermApplication {
     palette_scroll: usize,
     palette_query: TextEditor,
     orchestration_view: Option<orchestration_browser::View>,
-    last_project_view: Option<orchestration_browser::View>,
+    project_ui: project_ui::ProjectUi,
     orchestration_generation: u64,
     orchestration_refresh_in_flight: bool,
     orchestration_rows: Option<Result<Vec<orchestration_browser::Row>, String>>,
@@ -1098,6 +1102,7 @@ struct WmctermApplication {
     orchestration_refresh: Option<(orchestration_browser::View, std::time::Instant)>,
     project_catalog: Option<Result<Vec<wmcterm_orchestration::Project>, String>>,
     project_catalog_loading: bool,
+    project_catalog_generation: u64,
     notifications_visible: bool,
     notification_scroll: usize,
     notification_selection: usize,
@@ -1334,7 +1339,7 @@ impl WmctermApplication {
             palette_scroll: 0,
             palette_query: TextEditor::default(),
             orchestration_view: None,
-            last_project_view: None,
+            project_ui: project_ui::ProjectUi::default(),
             orchestration_generation: 0,
             orchestration_refresh_in_flight: false,
             orchestration_rows: None,
@@ -1343,6 +1348,7 @@ impl WmctermApplication {
             orchestration_refresh: None,
             project_catalog: None,
             project_catalog_loading: false,
+            project_catalog_generation: 0,
             notifications_visible: false,
             notification_scroll: 0,
             notification_selection: 0,
@@ -2444,9 +2450,7 @@ impl WmctermApplication {
                 Key::Named(NamedKey::Escape) => {
                     self.prompt = None;
                     self.agent_input_edit = None;
-                    if self.orchestration_prompt.take().is_some() {
-                        self.palette_visible = self.orchestration_rows.is_some();
-                    }
+                    self.orchestration_prompt = None;
                     self.rebuild_scene();
                 }
                 Key::Named(NamedKey::Enter) => self.submit_prompt(),
@@ -2768,6 +2772,27 @@ impl WmctermApplication {
             }
             return;
         }
+        if self.project_ui.mode == MainMode::Project {
+            let configured = shortcut_for_event(event, self.modifiers)
+                .and_then(|shortcut| self.keybindings.action_for(&shortcut));
+            if !self.project_modal()
+                && (configured == Some("command.palette")
+                    || configured.is_none()
+                        && self.config.ui.legacy_shortcuts
+                        && self.modifiers.control_key()
+                        && self.modifiers.shift_key()
+                        && physical_ascii_character(event.physical_key) == Some('p'))
+            {
+                self.set_command_palette_visible(true);
+            } else if !self.project_modal()
+                && configured == Some("orchestration.diff.toggle_layout")
+            {
+                self.execute_action("orchestration.diff.toggle_layout");
+            } else {
+                self.project_key(event);
+            }
+            return;
+        }
         if self.handle_exited_terminal_key(event) {
             return;
         }
@@ -3078,6 +3103,8 @@ impl WmctermApplication {
             self.palette_scroll = 0;
             self.palette_hover = None;
             self.rebuild_scene();
+        } else if self.project_ui.mode == MainMode::Project {
+            self.project_insert(&text);
         } else if let Some(terminal) = self.active_terminal_id() {
             let notifications_changed = self.mark_terminal_notifications_read(terminal);
             if let Some(runtime) = self.terminals.get(&terminal) {
@@ -3117,6 +3144,8 @@ impl WmctermApplication {
         } else if self.palette_visible {
             self.palette_query.set_preedit(text);
             self.rebuild_scene();
+        } else if self.project_ui.mode == MainMode::Project {
+            self.project_preedit(text);
         }
     }
 
@@ -3137,14 +3166,7 @@ impl WmctermApplication {
     }
 
     fn set_command_palette_visible(&mut self, visible: bool) {
-        // A pending RPC may still finish, but its result belongs to the view
-        // being dismissed and must not reopen it or replace a newer view.
-        self.orchestration_generation = self.orchestration_generation.wrapping_add(1);
-        self.orchestration_loading = false;
-        self.orchestration_refresh_in_flight = false;
-        self.orchestration_refresh = None;
-        self.orchestration_rows = None;
-        self.orchestration_view = None;
+        self.project_catalog_generation = self.project_catalog_generation.wrapping_add(1);
         self.project_catalog_loading = false;
         self.project_catalog = None;
         self.palette_visible = visible;
@@ -3156,9 +3178,7 @@ impl WmctermApplication {
     }
 
     fn palette_actions(&self, registry: &ActionRegistry) -> Vec<(String, String)> {
-        if self.project_catalog_loading
-            || (self.orchestration_loading && !self.orchestration_refresh_in_flight)
-        {
+        if self.project_catalog_loading {
             return vec![(
                 String::new(),
                 orchestration_browser::label(
@@ -3170,19 +3190,6 @@ impl WmctermApplication {
             )];
         }
         let query = self.palette_query.text().to_lowercase();
-        if let Some(rows) = &self.orchestration_rows {
-            return match rows {
-                Ok(rows) => rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, row)| {
-                        query.is_empty() || row.title.to_lowercase().contains(&query)
-                    })
-                    .map(|(index, row)| (format!("orchestration.row:{index}"), row.title.clone()))
-                    .collect(),
-                Err(error) => vec![(String::new(), error.clone())],
-            };
-        }
         if let Some(catalog) = &self.project_catalog {
             return match catalog {
                 Ok(projects) if projects.is_empty() => vec![(
@@ -3225,8 +3232,8 @@ impl WmctermApplication {
             return;
         }
         self.project_catalog_loading = true;
-        self.orchestration_generation = self.orchestration_generation.wrapping_add(1);
-        let generation = self.orchestration_generation;
+        self.project_catalog_generation = self.project_catalog_generation.wrapping_add(1);
+        let generation = self.project_catalog_generation;
         self.palette_visible = true;
         self.palette_scroll = 0;
         self.rebuild_scene();
@@ -3292,10 +3299,7 @@ impl WmctermApplication {
     fn orchestration_action(&mut self, action: orchestration_browser::Action) {
         use orchestration_browser::Action;
         match action {
-            Action::None => {
-                self.palette_visible = self.orchestration_rows.is_some();
-                self.rebuild_scene();
-            }
+            Action::None => {}
             Action::Prompt(prompt) => {
                 let initial = prompt.initial();
                 self.orchestration_prompt = Some(prompt);
@@ -3307,9 +3311,8 @@ impl WmctermApplication {
                 self.rebuild_scene();
             }
             Action::OpenCheckout { name, path } => {
-                if let Ok(cwd) = std::fs::canonicalize(path)
-                    && cwd.is_dir()
-                {
+                if let Some(cwd) = project_ui::ordinary_checkout(std::path::Path::new(&path)) {
+                    self.set_main_mode(MainMode::Workspace);
                     self.set_command_palette_visible(false);
                     self.create_workspace_at(name, cwd);
                 } else {
@@ -3358,8 +3361,8 @@ impl WmctermApplication {
         self.orchestration_generation = self.orchestration_generation.wrapping_add(1);
         let generation = self.orchestration_generation;
         if !refresh {
-            self.palette_visible = true;
-            self.palette_scroll = 0;
+            self.project_compatibility();
+            self.project_reset_legacy_scroll();
             self.rebuild_scene();
         }
         let proxy = self.proxy.clone();
@@ -3400,31 +3403,20 @@ impl WmctermApplication {
     }
 
     fn execute_action(&mut self, action_id: &str) {
-        if let Some(index) = action_id
-            .strip_prefix("orchestration.row:")
-            .and_then(|n| n.parse::<usize>().ok())
-            && let Some(Ok(rows)) = &self.orchestration_rows
-            && let Some(row) = rows.get(index)
-        {
-            self.orchestration_action(row.action.clone());
-            return;
-        }
         if let Some(id) = action_id.strip_prefix("project.open:") {
             if let Some(Ok(projects)) = self.project_catalog.take()
                 && let Some(project) = projects.into_iter().find(|p| p.id.0.to_string() == id)
                 && let Some(path) = project.checkout_path
-                && let Ok(cwd) = std::fs::canonicalize(path)
-                && cwd.is_dir()
+                && let Some(cwd) = project_ui::ordinary_checkout(&path)
             {
+                self.set_main_mode(MainMode::Workspace);
                 self.create_workspace_at(project.name, cwd);
             }
             self.rebuild_scene();
             return;
         }
         match action_id {
-            "orchestration.tasks" => self.orchestration_action(
-                orchestration_browser::Action::Show(orchestration_browser::View::Projects),
-            ),
+            "orchestration.tasks" => self.open_project_page(),
             "orchestration.diff.toggle_layout" => {
                 if let Some(mut view @ orchestration_browser::View::Patch { .. }) =
                     self.orchestration_view.clone()
@@ -3441,15 +3433,7 @@ impl WmctermApplication {
                 false,
             ),
             "project.navigate" => self.request_project_catalog(),
-            "project.register_directory" => {
-                if let Some(workspace) = self.state.active_workspace() {
-                    let view = orchestration_browser::View::RegisterProject {
-                        path: workspace.cwd.to_str().unwrap_or_default().into(),
-                        name: workspace.name.clone(),
-                    };
-                    self.load_orchestration_view(view, None, false);
-                }
-            }
+            "project.register_directory" => self.open_project_registration(true),
             "command.palette" => {
                 self.set_command_palette_visible(!self.palette_visible);
             }
@@ -3509,8 +3493,12 @@ impl WmctermApplication {
             "terminal.font_decrease" => self.adjust_font_size(-1.0),
             "terminal.font_reset" => self.reset_font_size(),
             "sidebar.toggle" => {
-                self.sidebar_visible = !self.sidebar_visible;
-                self.resize_terminals();
+                if self.project_ui.mode == MainMode::Project {
+                    self.project_ui.sidebar = !self.project_ui.sidebar;
+                } else {
+                    self.sidebar_visible = !self.sidebar_visible;
+                    self.resize_terminals();
+                }
                 self.rebuild_scene();
             }
             "notifications.toggle" => {
@@ -3764,56 +3752,36 @@ impl WmctermApplication {
         }
     }
 
-    fn titlebar_command_bounds(&self) -> ui::Bounds {
-        let width = 456.0_f32.min((self.window_size.width as f32 - 420.0).max(180.0));
-        ui::Bounds {
-            x: ((self.window_size.width as f32 - width) / 2.0).max(8.0),
-            y: 5.0,
-            width,
-            height: 30.0,
+    fn mode_labels(&self) -> [&'static str; 2] {
+        if self.language == Language::SimplifiedChinese {
+            ["工作区", "项目"]
+        } else {
+            ["Workspace", "Projects"]
         }
     }
 
+    fn titlebar_layout(&self) -> ui::TitlebarLayout {
+        ui::titlebar_layout(self.window_size.width as f32, self.mode_labels())
+    }
+
+    fn titlebar_command_bounds(&self) -> ui::Bounds {
+        self.titlebar_layout().command
+    }
+
     fn palette_capacity(&self) -> usize {
-        let rows = ((self.window_size.height as f32 - 150.0) / 25.0) as usize;
-        rows.clamp(
-            3,
-            if self.orchestration_rows.is_some() {
-                40
-            } else {
-                12
-            },
-        )
+        (((self.window_size.height as f32 - 150.0) / 25.0) as usize).clamp(3, 12)
     }
 
     fn command_palette_panel(&self, action_count: usize) -> ui::Bounds {
         let visible = action_count.min(self.palette_capacity());
         let command = self.titlebar_command_bounds();
-        if self.orchestration_rows.is_some() {
-            if self
-                .orchestration_view
-                .as_ref()
-                .is_some_and(orchestration_browser::View::is_management)
-            {
-                return ui::Bounds {
-                    x: 0.0,
-                    y: 86.0,
-                    width: self.window_size.width as f32,
-                    height: (self.window_size.height as f32 - 86.0).max(66.0),
-                };
-            }
-            let width = (self.window_size.width as f32 - 48.0).clamp(280.0, 1000.0);
-            return ui::Bounds {
-                x: (self.window_size.width as f32 - width) / 2.0,
-                y: 92.0,
-                width,
-                height: (self.window_size.height as f32 - 116.0).max(66.0),
-            };
-        }
+        let width = command.width.max(300.0).min(self.window_size.width as f32);
         ui::Bounds {
-            x: command.x,
+            x: command
+                .x
+                .min((self.window_size.width as f32 - width).max(0.0)),
             y: 38.0,
-            width: command.width,
+            width,
             height: (visible.max(1) as f32 * 25.0 + 16.0)
                 .max(66.0)
                 .min((self.window_size.height as f32 - 48.0).max(66.0)),
@@ -3821,11 +3789,7 @@ impl WmctermApplication {
     }
 
     fn palette_label(&self) -> &str {
-        if self.palette_visible && self.orchestration_rows.is_some() {
-            orchestration_browser::label(self.language, "Filter tasks and runs", "筛选任务与运行")
-        } else {
-            self.language.command_palette()
-        }
+        self.language.command_palette()
     }
 
     fn prompt_panel(&self) -> ui::Bounds {
@@ -3966,7 +3930,10 @@ impl WmctermApplication {
             (
                 TitlebarAction::ToggleSidebar,
                 "☰".to_owned(),
-                self.sidebar_visible,
+                match self.project_ui.mode {
+                    MainMode::Workspace => self.sidebar_visible,
+                    MainMode::Project => self.project_ui.sidebar,
+                },
             ),
             (
                 TitlebarAction::ToggleNotifications,
@@ -3977,9 +3944,10 @@ impl WmctermApplication {
             (TitlebarAction::ToggleMaximize, "□".to_owned(), false),
             (TitlebarAction::Close, "×".to_owned(), false),
         ];
+        let layout = self.titlebar_layout();
         let mut buttons: Vec<_> = actions
             .into_iter()
-            .zip(ui::titlebar_chrome_layout(self.window_size.width as f32))
+            .zip(layout.chrome)
             .map(|((action, label, active), bounds)| TitlebarButton {
                 action,
                 label,
@@ -3987,18 +3955,27 @@ impl WmctermApplication {
                 active,
             })
             .collect();
-        let command = self.titlebar_command_bounds();
-        if command.x >= 124.0 {
+        for (index, (action, mode)) in [
+            (TitlebarAction::WorkspaceMode, MainMode::Workspace),
+            (TitlebarAction::ProjectMode, MainMode::Project),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bounds = layout.modes[index];
+            let full = self.mode_labels()[index];
+            let label = if bounds.width >= ui::display_width(full) as f32 * 8.4 + 11.0 {
+                full
+            } else if index == 0 {
+                "W"
+            } else {
+                "P"
+            };
             buttons.push(TitlebarButton {
-                action: TitlebarAction::ToggleProjects,
-                label: orchestration_browser::label(self.language, "Projects", "项目").into(),
-                bounds: ui::Bounds {
-                    x: command.x - 84.0,
-                    y: command.y,
-                    width: 72.0,
-                    height: command.height,
-                },
-                active: self.palette_visible && self.orchestration_rows.is_some(),
+                action,
+                label: label.into(),
+                bounds,
+                active: self.project_ui.mode == mode,
             });
         }
         buttons
@@ -4007,19 +3984,8 @@ impl WmctermApplication {
     fn execute_titlebar_action(&mut self, action: TitlebarAction) {
         match action {
             TitlebarAction::ToggleSidebar => self.execute_action("sidebar.toggle"),
-            TitlebarAction::ToggleProjects => {
-                if self.palette_visible
-                    && (self.orchestration_rows.is_some() || self.orchestration_loading)
-                {
-                    self.set_command_palette_visible(false);
-                } else {
-                    let view = self
-                        .last_project_view
-                        .clone()
-                        .unwrap_or(orchestration_browser::View::Projects);
-                    self.load_orchestration_view(view, None, false);
-                }
-            }
+            TitlebarAction::WorkspaceMode => self.set_main_mode(MainMode::Workspace),
+            TitlebarAction::ProjectMode => self.set_main_mode(MainMode::Project),
             TitlebarAction::ToggleNotifications => self.execute_action("notifications.toggle"),
             TitlebarAction::Minimize => {
                 if let Some(renderer) = &self.renderer {
@@ -5801,7 +5767,8 @@ impl WmctermApplication {
             self.execute_titlebar_action(action);
             return true;
         }
-        if self.sidebar_visible && self.workspace_search_bounds().contains(x, y) {
+        let workspace_mode = self.project_ui.mode == MainMode::Workspace;
+        if workspace_mode && self.sidebar_visible && self.workspace_search_bounds().contains(x, y) {
             self.workspace_search_focused = true;
             let bounds = self.workspace_search_bounds();
             let character_width = 14.0 * 0.6;
@@ -5822,19 +5789,24 @@ impl WmctermApplication {
             self.workspace_search_focused = false;
             self.workspace_search.clear_preedit();
         }
-        if self.state.workspaces.is_empty() && self.empty_workspace_button().contains(x, y) {
+        if workspace_mode
+            && self.state.workspaces.is_empty()
+            && self.empty_workspace_button().contains(x, y)
+        {
             self.new_workspace();
             return true;
         }
-        if let Some(pane) = self.pane_rects().into_iter().find_map(|(pane, rect)| {
-            (self
-                .state
-                .panes
-                .get(&pane)
-                .is_some_and(|pane| pane.surfaces.is_empty())
-                && empty_pane_button(rect).contains(x, y))
-            .then_some(pane)
-        }) {
+        if workspace_mode
+            && let Some(pane) = self.pane_rects().into_iter().find_map(|(pane, rect)| {
+                (self
+                    .state
+                    .panes
+                    .get(&pane)
+                    .is_some_and(|pane| pane.surfaces.is_empty())
+                    && empty_pane_button(rect).contains(x, y))
+                .then_some(pane)
+            })
+        {
             let _ = self
                 .state
                 .execute(AppCommand::Pane(PaneCommand::Focus { id: pane }));
@@ -5900,6 +5872,9 @@ impl WmctermApplication {
                 }
                 return true;
             }
+        }
+        if !workspace_mode {
+            return false;
         }
         if self.sidebar_visible && x < self.sidebar_width() {
             let layout = self.sidebar_layout();
@@ -6027,6 +6002,7 @@ impl WmctermApplication {
         let Some(destination) = notification_destination(&self.state, notification) else {
             return;
         };
+        self.set_main_mode(MainMode::Workspace);
         self.state.active_workspace = destination.workspace_index;
         if let Some((pane_id, surface_index)) = destination.pane {
             if let Some(workspace) = self.state.workspaces.get_mut(destination.workspace_index) {
@@ -6575,6 +6551,18 @@ impl WmctermApplication {
             }
             return;
         }
+        if self.project_ui.mode == MainMode::Project {
+            let (x, y) = self.cursor_position;
+            if y >= 40.0 || self.project_modal() {
+                self.project_click(x, y);
+                return;
+            }
+            if self.focus_at_cursor() {
+                return;
+            }
+            self.drag_titlebar_at(x, y);
+            return;
+        }
         self.mouse_pressed = true;
         let (x, y) = self.cursor_position;
         if self.sidebar_resize_hit(x, y) {
@@ -6613,24 +6601,8 @@ impl WmctermApplication {
             }
             return;
         }
-        if y < 40.0 {
-            if let Some(renderer) = &self.renderer {
-                let now = std::time::Instant::now();
-                if self
-                    .last_titlebar_click
-                    .is_some_and(|(previous, position)| {
-                        titlebar_double_click(previous, position, now, (x, y))
-                    })
-                {
-                    let window = renderer.window();
-                    window.set_maximized(!window.is_maximized());
-                    self.last_titlebar_click = None;
-                } else {
-                    self.last_titlebar_click = Some((now, (x, y)));
-                    let _ = renderer.window().drag_window();
-                }
-            }
-            self.mouse_pressed = false;
+        if self.titlebar_layout().draggable(x, y) {
+            self.drag_titlebar_at(x, y);
             return;
         }
         if let Some((_, terminal)) = self.terminal_at_cursor()
@@ -6713,6 +6685,28 @@ impl WmctermApplication {
 
     /// Resolve only the row under the pointer. Ordinary rendering and pointer
     /// movement never scan the viewport or scrollback for plain-text links.
+    fn drag_titlebar_at(&mut self, x: f32, y: f32) {
+        if self.titlebar_layout().draggable(x, y) {
+            if let Some(renderer) = &self.renderer {
+                let now = std::time::Instant::now();
+                if self
+                    .last_titlebar_click
+                    .is_some_and(|(previous, position)| {
+                        titlebar_double_click(previous, position, now, (x, y))
+                    })
+                {
+                    let window = renderer.window();
+                    window.set_maximized(!window.is_maximized());
+                    self.last_titlebar_click = None;
+                } else {
+                    self.last_titlebar_click = Some((now, (x, y)));
+                    let _ = renderer.window().drag_window();
+                }
+            }
+            self.mouse_pressed = false;
+        }
+    }
+
     fn terminal_open_target_at_cursor(&self) -> Option<TerminalOpenTarget> {
         const MAX_LINK_ROW_CELLS: usize = 4_096;
 
@@ -7078,12 +7072,20 @@ impl WmctermApplication {
             return true;
         }
         if self.palette_visible {
-            if self.titlebar_buttons().iter().any(|button| {
-                matches!(button.action, TitlebarAction::ToggleProjects)
-                    && button.bounds.contains(x, y)
-            }) {
-                self.execute_titlebar_action(TitlebarAction::ToggleProjects);
+            let (x, y) = self.cursor_position;
+            if let Some(action) = self
+                .titlebar_buttons()
+                .iter()
+                .find(|button| button.bounds.contains(x, y))
+                .map(|button| button.action)
+            {
+                self.set_command_palette_visible(false);
+                self.execute_titlebar_action(action);
                 return true;
+            }
+            if self.titlebar_layout().draggable(x, y) {
+                self.set_command_palette_visible(false);
+                return false;
             }
             let registry = ActionRegistry::default();
             let actions = self.palette_actions(&registry);
@@ -7109,9 +7111,7 @@ impl WmctermApplication {
                 return true;
             }
             if !panel.contains(x, y) {
-                if self.orchestration_rows.is_none() && !self.orchestration_loading {
-                    self.set_command_palette_visible(false);
-                }
+                self.set_command_palette_visible(false);
                 return true;
             }
             if panel.contains(x, y)
@@ -7331,7 +7331,18 @@ impl WmctermApplication {
             ui::menu_row_at(panel, x, y, 30.0, 1)?;
             return Some(NavigationHover::ContextAction(0));
         }
-        if self.prompt.is_some() || self.palette_visible {
+        if self.prompt.is_none()
+            && let Some(index) = self
+                .titlebar_buttons()
+                .iter()
+                .position(|button| button.bounds.contains(x, y))
+        {
+            return Some(NavigationHover::TitlebarButton(index));
+        }
+        if self.prompt.is_some()
+            || self.palette_visible
+            || self.project_ui.mode == MainMode::Project
+        {
             return None;
         }
         if self.sidebar_resize_hit(x, y) && !self.pointer_over_overlay() {
@@ -7339,13 +7350,6 @@ impl WmctermApplication {
         }
         if self.sidebar_scrollbar_at_cursor().is_some() {
             return Some(NavigationHover::SidebarScrollbar);
-        }
-        if let Some(index) = self
-            .titlebar_buttons()
-            .iter()
-            .position(|button| button.bounds.contains(x, y))
-        {
-            return Some(NavigationHover::TitlebarButton(index));
         }
         if self.state.workspaces.is_empty() && self.empty_workspace_button().contains(x, y) {
             return Some(NavigationHover::EmptyWorkspaceNew);
@@ -7505,7 +7509,16 @@ impl WmctermApplication {
                 ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::NeswResize,
                 ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::NwseResize,
             }
-        } else if self.sidebar_drag || self.sidebar_resize_hit(x, y) {
+        } else if self.project_ui.mode == MainMode::Project
+            && y >= 40.0
+            && !self.palette_visible
+            && self.prompt.is_none()
+            && !self.notifications_visible
+        {
+            self.project_cursor(x, y)
+        } else if self.project_ui.mode == MainMode::Workspace
+            && (self.sidebar_drag || self.sidebar_resize_hit(x, y))
+        {
             CursorIcon::ColResize
         } else if let Some(drag) = &self.split_drag {
             match drag.axis {
@@ -7524,7 +7537,10 @@ impl WmctermApplication {
             } else {
                 CursorIcon::Pointer
             }
-        } else if self.sidebar_visible && self.workspace_search_bounds().contains(x, y) {
+        } else if self.project_ui.mode == MainMode::Workspace
+            && self.sidebar_visible
+            && self.workspace_search_bounds().contains(x, y)
+        {
             CursorIcon::Text
         } else if self.prompt.is_some() {
             let input = self.prompt_input_bounds();
@@ -7664,6 +7680,11 @@ impl WmctermApplication {
                 10.0,
                 25.0,
             )
+        } else if self.project_ui.mode == MainMode::Project {
+            let Some(area) = self.project_ime_bounds() else {
+                return;
+            };
+            (area.x + 8.0, area.y + 4.0, 20.0)
         } else if let Some((rect, cursor)) = self.active_terminal_id().and_then(|active| {
             self.pane_rects().into_iter().find_map(|(pane, rect)| {
                 let terminal = self.terminal_in_pane(pane)?.1;
@@ -7695,6 +7716,9 @@ impl WmctermApplication {
     }
 
     fn pointer_over_overlay(&self) -> bool {
+        if self.project_ui.mode == MainMode::Project {
+            return true;
+        }
         if self.close_confirmation.is_some() || self.codex_trust_confirmation.is_some() {
             return true;
         }
@@ -8485,7 +8509,8 @@ impl WmctermApplication {
     }
 
     fn terminal_accepts_keyboard(&self) -> bool {
-        self.window_focused
+        self.project_ui.mode == MainMode::Workspace
+            && self.window_focused
             && !self.text_editor_active()
             && !self.notifications_visible
             && !self.keyboard_overlay_active()
@@ -8609,14 +8634,24 @@ impl WmctermApplication {
         let theme_green = theme_rgba(self.config.theme.success);
         let theme_yellow = theme_rgba(self.config.theme.warning);
         let theme_red = theme_rgba(self.config.theme.error);
+        let workspace_mode = self.project_ui.mode == MainMode::Workspace;
         let sidebar_layout = self.sidebar_layout();
-        self.sidebar_scroll = sidebar_layout.scroll;
-        let workspace = self.state.active_workspace();
+        if workspace_mode {
+            self.sidebar_scroll = sidebar_layout.scroll;
+        }
         let mut blocks = Vec::new();
         let mut rectangles = Vec::new();
         let mut overlay_blocks = Vec::new();
         let mut overlay_rectangles = Vec::new();
-        if self.sidebar_visible {
+        if !workspace_mode {
+            self.paint_projects(&mut blocks, &mut rectangles);
+        }
+        let workspace = if workspace_mode {
+            self.state.active_workspace()
+        } else {
+            None
+        };
+        if workspace_mode && self.sidebar_visible {
             rectangles.push(RectBlock {
                 left: 0.0,
                 top: 0.0,
@@ -8951,7 +8986,7 @@ impl WmctermApplication {
                 line_height: 21.0,
             });
         }
-        if workspace.is_none() {
+        if workspace_mode && workspace.is_none() {
             let button = self.empty_workspace_button();
             let hovered = self.navigation_hover == Some(NavigationHover::EmptyWorkspaceNew);
             let message = self.language.empty_workspace();
@@ -8995,8 +9030,13 @@ impl WmctermApplication {
                 line_height: 20.0,
             });
         }
+        let pane_rects = if workspace_mode {
+            self.pane_rects()
+        } else {
+            Vec::new()
+        };
         let panes = FramePhase::new("scene_panes");
-        for (pane_id, rect) in self.pane_rects() {
+        for (pane_id, rect) in pane_rects {
             let active = workspace.is_some_and(|w| w.active_pane == pane_id);
             let surface = self
                 .state
@@ -9727,7 +9767,7 @@ impl WmctermApplication {
                 });
             }
         }
-        if self.sidebar_visible && self.sidebar_width() > 0.0 {
+        if workspace_mode && self.sidebar_visible && self.sidebar_width() > 0.0 {
             let highlighted = self.sidebar_drag
                 || (!self.pointer_over_overlay()
                     && self.sidebar_resize_hit(self.cursor_position.0, self.cursor_position.1));
@@ -10170,68 +10210,14 @@ impl WmctermApplication {
         if self.palette_visible {
             let _palette = FramePhase::new("scene_palette");
             let capacity = self.palette_capacity();
-            let all_actions;
-            let rows = self
-                .orchestration_rows
-                .as_ref()
-                .and_then(|rows| rows.as_ref().ok())
-                .filter(|_| self.palette_query.text().is_empty());
-            let (count, visible, actions): (_, _, Vec<(&str, &str)>) = if let Some(rows) = rows {
-                let visible = ui::scrolled_range(rows.len(), self.palette_scroll, capacity);
-                let items = rows[visible.clone()]
-                    .iter()
-                    .map(|row| ("", row.title.as_str()))
-                    .collect();
-                (rows.len(), visible, items)
-            } else {
-                all_actions = self.palette_actions(&ActionRegistry::default());
-                let visible = ui::scrolled_range(all_actions.len(), self.palette_scroll, capacity);
-                let items = all_actions[visible.clone()]
-                    .iter()
-                    .map(|(id, title)| (id.as_str(), title.as_str()))
-                    .collect();
-                (all_actions.len(), visible, items)
-            };
+            let all_actions = self.palette_actions(&ActionRegistry::default());
+            let count = all_actions.len();
+            let visible = ui::scrolled_range(count, self.palette_scroll, capacity);
+            let actions: Vec<_> = all_actions[visible.clone()]
+                .iter()
+                .map(|(id, title)| (id.as_str(), title.as_str()))
+                .collect();
             let panel = self.command_palette_panel(count);
-            if self.orchestration_rows.is_some()
-                && let Some(view) = &self.orchestration_view
-            {
-                let title = view.title(self.language);
-                overlay_rectangles.push(RectBlock {
-                    left: panel.x,
-                    top: panel.y - 46.0,
-                    width: panel.width,
-                    height: 46.0,
-                    color: theme_surface,
-                });
-                overlay_blocks.push(TextBlock {
-                    text: title.into(),
-                    spans: vec![],
-                    left: panel.x + 18.0,
-                    top: panel.y - 38.0,
-                    width: panel.width - 160.0,
-                    height: 36.0,
-                    color: theme_text,
-                    font_size: 21.0,
-                    line_height: 30.0,
-                });
-                overlay_blocks.push(TextBlock {
-                    text: orchestration_browser::label(
-                        self.language,
-                        "Esc  Back to terminal",
-                        "Esc  返回终端",
-                    )
-                    .into(),
-                    spans: vec![],
-                    left: panel.x + panel.width - 158.0,
-                    top: panel.y - 36.0,
-                    width: 150.0,
-                    height: 28.0,
-                    color: theme_subtext,
-                    font_size: 13.0,
-                    line_height: 24.0,
-                });
-            }
             overlay_rectangles.push(RectBlock {
                 left: panel.x,
                 top: panel.y,
@@ -10903,12 +10889,16 @@ impl WmctermApplication {
             blocks.push(TextBlock {
                 text: button.label.clone(),
                 spans: vec![],
-                left: ui::centered_text_left(button.bounds, &button.label, 16.0),
+                left: ui::centered_text_left(button.bounds, &button.label, 14.0)
+                    .max(button.bounds.x),
                 top: button.bounds.y + 10.0,
-                width: 16.0,
+                width: (button.bounds.x + button.bounds.width
+                    - ui::centered_text_left(button.bounds, &button.label, 14.0)
+                        .max(button.bounds.x))
+                .max(1.0),
                 height: 22.0,
                 color: theme_text,
-                font_size: 16.0,
+                font_size: 14.0,
                 line_height: 19.0,
             });
         }
@@ -11978,7 +11968,8 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
         if let Some(blink_wait) = self.update_cursor_blink(now) {
             wait = wait.min(blink_wait);
         }
-        if self.palette_visible
+        if self.project_ui.mode == MainMode::Project
+            && self.project_wants_compatibility()
             && self.orchestration_rows.is_some()
             && self.prompt.is_none()
             && let Some((view, next)) = &self.orchestration_refresh
@@ -11998,6 +11989,7 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::TerminalWake => self.drain_terminal_events(event_loop),
+            UserEvent::ProjectUi(reply) => self.project_reply(reply),
             UserEvent::Rpc(request, response) => {
                 let _ = response.send(self.handle_rpc(request));
             }
@@ -12012,7 +12004,9 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 }
                 self.orchestration_loading = false;
                 self.orchestration_refresh_in_flight = false;
-                if refresh && (!self.palette_visible || self.orchestration_rows.is_none()) {
+                if !self.project_wants_compatibility()
+                    || refresh && self.orchestration_rows.is_none()
+                {
                     return;
                 }
                 if self.frame_metrics && result.is_ok() && !refresh {
@@ -12026,9 +12020,6 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 }
                 self.orchestration_view = Some(view.clone());
                 use orchestration_browser::View;
-                if !matches!(view, View::CodexSetup(_) | View::RegisterProject { .. }) {
-                    self.last_project_view = Some(view.clone());
-                }
                 let interval = match view {
                     View::Run { follow: true, .. } | View::Review { .. } => Some(2),
                     View::WorkflowDag { .. } | View::WorkflowNode { .. } => Some(1),
@@ -12050,22 +12041,13 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 }
                 self.project_catalog = None;
                 self.orchestration_rows = Some(result);
-                self.palette_visible = true;
-                if !refresh {
-                    self.palette_query.clear();
-                    self.palette_index = 0;
-                    self.palette_scroll = 0;
-                    self.palette_hover = None;
-                }
                 self.rebuild_scene();
             }
             UserEvent::ProjectCatalog { generation, result } => {
-                if generation != self.orchestration_generation {
+                if generation != self.project_catalog_generation {
                     return;
                 }
                 self.project_catalog_loading = false;
-                self.orchestration_rows = None;
-                self.orchestration_view = None;
                 self.project_catalog = Some(result);
                 self.palette_visible = true;
                 self.palette_query.clear();
@@ -12168,7 +12150,10 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 self.cursor_position = (position.x as f32, position.y as f32);
                 self.update_palette_hover();
                 self.update_navigation_hover();
-                if self.mouse_pressed {
+                if self.project_ui.resizing {
+                    self.project_ui.sidebar_width = self.cursor_position.0.clamp(145.0, 400.0);
+                    self.rebuild_scene();
+                } else if self.mouse_pressed {
                     self.update_mouse_action();
                 } else if let Some((_, _, button)) = self.terminal_mouse_capture {
                     self.send_captured_terminal_mouse(MouseActionInput::Motion, Some(button));
@@ -12192,7 +12177,10 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
-            } => self.finish_mouse_action(),
+            } => {
+                self.project_ui.resizing = false;
+                self.finish_mouse_action();
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Right,
@@ -12203,8 +12191,14 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                     return;
                 }
                 self.dismiss_notifications_outside_cursor();
-                if self.open_notification_context_menu()
-                    || self.open_workspace_context_menu()
+                if self.open_notification_context_menu() {
+                    return;
+                }
+                if self.project_ui.mode == MainMode::Project {
+                    self.project_context_at_cursor();
+                    return;
+                }
+                if self.open_workspace_context_menu()
                     || self.open_sidebar_context_menu()
                     || self.open_tab_context_menu()
                     || self.pointer_over_overlay()
@@ -12356,6 +12350,12 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                         return;
                     }
                 }
+                if self.project_ui.mode == MainMode::Project {
+                    if !self.palette_visible && self.prompt.is_none() && lines != 0 {
+                        self.project_scroll(lines);
+                    }
+                    return;
+                }
                 if self.pointer_over_overlay() {
                     return;
                 }
@@ -12410,7 +12410,11 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 self.resize_terminals();
                 self.rebuild_scene();
             }
-            WindowEvent::DroppedFile(path) => self.drop_file_into_terminal(&path),
+            WindowEvent::DroppedFile(path) => {
+                if self.project_ui.mode == MainMode::Workspace {
+                    self.drop_file_into_terminal(&path);
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if should_suppress_recent_focus_tab(
                     event.state,

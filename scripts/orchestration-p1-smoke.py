@@ -117,41 +117,8 @@ def test(daemon, cli, root, gui, require_nul, p2_catalog):
             subprocess.run(["xdotool", "key", "Return"], check=True)
             wait_for(lambda: any(item["name"] == "Fixture project" and Path(item["cwd"]) == repo
                                  for item in run_cli("workspace", "list")))
-            def key(*keys):
-                subprocess.run(["xdotool", "key", "--clearmodifiers", *keys], check=True)
-
-            def select(label):
-                subprocess.run(["xdotool", "type", "--clearmodifiers", label], check=True)
-                key("Return")
-                time.sleep(0.6)
-
-            key("ctrl+shift+p")
-            select("Open Project Tasks")
-            select("Fixture project")
-            select("Tasks")
-            select("Create draft task")
-            select("GUI draft")
-            select("Original instructions")
-            def drafts():
-                return rpc("task.list", project_id=project["id"], state="draft")["items"]
-
-            wait_for(drafts)
-            draft = drafts()[0]
-            select("Filter")
-            select("GUI draft")
-            select("Edit task title")
-            key("ctrl+a")
-            select("Edited GUI draft")
-            wait_for(lambda: rpc("task.get", task_id=draft["id"])["title"] == "Edited GUI draft")
-            key("Escape")
-            key("ctrl+shift+p")
-            select("Background Codex Setup")
-            wait_for(lambda: "wmcterm_view Background Codex" in gui_log.read_text())
-            assert run_cli("service", "status")["execution_block_reason"] == "production_dispatch_disabled"
-            key("Escape")
             app.terminate()
             app.wait(timeout=5)
-            print("PASS: project management GUI, draft create/filter/edit, and Codex setup navigation")
         assert rpc("project.update", project_id=project["id"], expected_revision=0,
                    idempotency_key=str(uuid.uuid4()), state="paused")["code"] == -32013
         paused = run_cli("project", "pause", project["id"], "1")

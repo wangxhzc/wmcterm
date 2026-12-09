@@ -45,6 +45,90 @@ pub(crate) fn titlebar_chrome_layout(window_width: f32) -> Vec<Bounds> {
     bounds
 }
 
+#[derive(Debug)]
+pub(crate) struct TitlebarLayout {
+    pub chrome: Vec<Bounds>,
+    pub modes: [Bounds; 2],
+    pub command: Bounds,
+}
+
+impl TitlebarLayout {
+    pub fn draggable(&self, x: f32, y: f32) -> bool {
+        (0.0..40.0).contains(&y)
+            && x >= 0.0
+            && self
+                .chrome
+                .last()
+                .is_some_and(|last| x < last.x + last.width)
+            && !self
+                .chrome
+                .iter()
+                .chain(&self.modes)
+                .chain([&self.command])
+                .any(|area| area.contains(x, y))
+    }
+}
+
+pub(crate) fn titlebar_layout(width: f32, labels: [&str; 2]) -> TitlebarLayout {
+    let chrome = if width >= 360.0 {
+        titlebar_chrome_layout(width)
+    } else {
+        (0..5)
+            .map(|i| Bounds {
+                x: if i == 0 {
+                    0.0
+                } else {
+                    width - (5 - i) as f32 * width / 9.0
+                },
+                y: 0.0,
+                width: width / 9.0,
+                height: 40.0,
+            })
+            .collect()
+    };
+    let right = chrome[1].x;
+    let left = chrome[0].width;
+    let mut x = left;
+    let available = (right - left).max(0.0);
+    let desired = labels.map(|label| display_width(label) as f32 * 8.4 + 24.0);
+    let mode_budget = (available - 30.0).max(available * 0.55);
+    let scale = (mode_budget / desired.iter().sum::<f32>()).min(1.0);
+    let modes = desired.map(|desired| {
+        let width = desired * scale;
+        let bounds = Bounds {
+            x,
+            y: 0.0,
+            width,
+            height: 40.0,
+        };
+        x += width;
+        bounds
+    });
+    let gap = ((right - x) / 6.0).clamp(0.0, 20.0);
+    let command_min_x = x + gap;
+    let command_max_x = (right - gap).max(command_min_x);
+    let width_available = command_max_x - command_min_x;
+    let command_width = if width_available < 138.0 {
+        width_available.min(42.0)
+    } else {
+        width_available.min(456.0)
+    };
+    let command = Bounds {
+        x: ((width - command_width) / 2.0).clamp(
+            command_min_x,
+            (command_max_x - command_width).max(command_min_x),
+        ),
+        y: 5.0,
+        width: command_width,
+        height: 30.0,
+    };
+    TitlebarLayout {
+        chrome,
+        modes,
+        command,
+    }
+}
+
 /// Center an odd-width stroke on the boundary pixel, below the titlebar.
 /// Render after pane backgrounds so its terminal-side pixels stay continuous.
 pub(crate) fn sidebar_edge_bounds(width: f32, height: f32, thickness: f32) -> Bounds {
@@ -1949,5 +2033,45 @@ mod tests {
             )
             .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod titlebar_tests {
+    use super::*;
+
+    #[test]
+    fn titlebar_targets_and_drag_area_stay_disjoint_across_widths_and_locales() {
+        for labels in [["Workspace", "Projects"], ["工作区", "项目"]] {
+            for width in 180..2200 {
+                let layout = titlebar_layout(width as f32 + 0.25, labels);
+                assert!(layout.command.width.is_finite());
+                assert!(layout.command.x >= 0.0);
+            }
+            for width in [220.0, 360.0, 600.0, 900.0, 1280.0, 1920.0] {
+                let layout = titlebar_layout(width, labels);
+                let regions: Vec<_> = layout
+                    .chrome
+                    .iter()
+                    .chain(&layout.modes)
+                    .chain([&layout.command])
+                    .collect();
+                for (i, region) in regions.iter().enumerate() {
+                    assert!(region.x >= 0.0 && region.x + region.width <= width + 0.001);
+                    for other in &regions[i + 1..] {
+                        assert!(
+                            region.x + region.width <= other.x + 0.001
+                                || other.x + other.width <= region.x + 0.001
+                        );
+                    }
+                    for scale in [1.0, 1.25, 1.5, 2.0] {
+                        let x = ((region.x + region.width / 2.0) * scale).round() / scale;
+                        let y = (20.0_f32 * scale).round() / scale;
+                        assert!(region.contains(x, y));
+                        assert!(!layout.draggable(x, y));
+                    }
+                }
+            }
+        }
     }
 }

@@ -130,6 +130,18 @@ impl TextEditor {
         self.preedit.clear();
     }
 
+    pub(crate) fn insert_multiline(&mut self, value: &str) {
+        let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
+        let value: String = normalized
+            .chars()
+            .filter(|ch| *ch == '\n' || *ch == '\t' || !ch.is_control())
+            .collect();
+        self.delete_selection();
+        self.text.insert_str(self.cursor, &value);
+        self.cursor += value.len();
+        self.preedit.clear();
+    }
+
     pub(crate) fn set_preedit(&mut self, value: &str) {
         self.preedit = single_line(value);
     }
