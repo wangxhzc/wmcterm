@@ -5,14 +5,6 @@ use serde_json::{Value, json};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum View {
-    Projects,
-    Project(String),
-    Tasks(String),
-    TaskPage {
-        project: String,
-        state: Option<&'static str>,
-        page: Option<String>,
-    },
     RetryPreview(Value),
     Task(String),
     History {
@@ -94,23 +86,6 @@ pub(crate) enum View {
 }
 
 impl View {
-    pub(crate) fn native_execution(&self) -> bool {
-        matches!(
-            self,
-            Self::History { .. }
-                | Self::RetryPreview(_)
-                | Self::WorkflowDag { .. }
-                | Self::WorkflowNode { .. }
-                | Self::Artifact { .. }
-                | Self::Run { .. }
-                | Self::Snapshots { .. }
-                | Self::Diff { .. }
-                | Self::Reviews { .. }
-                | Self::Review { .. }
-                | Self::Patch { .. }
-        )
-    }
-
     pub(crate) fn history(project: String, task: String) -> Self {
         Self::History {
             project,
@@ -123,10 +98,7 @@ impl View {
 
     pub(crate) fn title(&self, language: Language) -> &'static str {
         let title = match self {
-            Self::Projects => ("Project tasks", "项目任务"),
-            Self::Project(_) => ("Project overview", "项目概览"),
             Self::RetryPreview(_) => ("Selective retry preview", "选择性重跑预览"),
-            Self::Tasks(_) | Self::TaskPage { .. } => ("Tasks", "任务"),
             Self::Task(_) => ("Task and execution", "任务与执行批次"),
             Self::History { .. } => ("Execution history", "执行批次历史"),
             Self::Agents { .. } => ("Select an Agent revision", "选择 Agent 修订版"),
@@ -155,27 +127,17 @@ pub(crate) enum Action {
         view: View,
     },
     Prompt(Prompt),
-    OpenCheckout {
-        name: String,
-        path: String,
+    OpenTaskList(String),
+    OpenDraft {
+        project: String,
+        task: String,
     },
     OpenRuntime,
-    OpenRecipes(String),
     None,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Prompt {
-    TaskTitle(String),
-    TaskSpec(String, String),
-    EditTask {
-        id: String,
-        revision: i64,
-        title: String,
-        spec: String,
-        priority: i64,
-        field: &'static str,
-    },
     RetryNodes {
         task: String,
         revision: i64,
@@ -219,13 +181,6 @@ pub(crate) enum Prompt {
 impl Prompt {
     pub(crate) fn label(&self, lang: Language) -> &'static str {
         match self {
-            Self::TaskTitle(_) => label(lang, "Task title", "任务标题"),
-            Self::TaskSpec(..) => label(lang, "Task instructions", "任务说明"),
-            Self::EditTask { field: "title", .. } => label(lang, "Task title", "任务标题"),
-            Self::EditTask {
-                field: "priority", ..
-            } => label(lang, "Priority (1–5)", "优先级（1–5）"),
-            Self::EditTask { .. } => label(lang, "Task instructions", "任务说明"),
             Self::RetryNodes { .. } => label(
                 lang,
                 "Node keys, separated by spaces",
@@ -260,50 +215,8 @@ impl Prompt {
         }
     }
 
-    pub(crate) fn initial(&self) -> String {
-        match self {
-            Self::EditTask {
-                field: "title",
-                title,
-                ..
-            } => title.clone(),
-            Self::EditTask {
-                field: "priority",
-                priority,
-                ..
-            } => priority.to_string(),
-            Self::EditTask { spec, .. } => spec.clone(),
-            _ => String::new(),
-        }
-    }
-
     pub(crate) fn submit(self, input: String) -> Action {
         match self {
-            Self::EditTask {
-                id,
-                revision,
-                field,
-                ..
-            } => {
-                let mut params = json!({"task_id":id,"expected_revision":revision});
-                params[field] = if field == "priority" {
-                    input
-                        .trim()
-                        .parse::<i64>()
-                        .ok()
-                        .map_or(Value::Null, |priority| json!(priority))
-                } else {
-                    json!(input)
-                };
-                command("task.update", params, View::Task(id))
-            }
-            Self::TaskTitle(project) => Action::Prompt(Self::TaskSpec(project, input)),
-            Self::TaskSpec(project, title) => command(
-                "task.create",
-                json!({"project_id":project,
-                 "title":title,"spec":input}),
-                View::Tasks(project),
-            ),
             Self::RetryNodes {
                 task,
                 revision,
@@ -438,9 +351,7 @@ fn item(title: impl Into<String>, action: Action) -> Row {
         action,
     }
 }
-pub(crate) fn prepend_error(rows: &mut Vec<Row>, error: String) {
-    rows.insert(0, item(error, Action::None));
-}
+
 fn show(title: impl Into<String>, view: View) -> Row {
     item(title, Action::Show(view))
 }
@@ -506,111 +417,6 @@ fn dispatch_reason<'a>(status: &Value, lang: Language) -> &'a str {
         }
         _ => label(lang, "Background dispatch unavailable", "后台派发不可用"),
     }
-}
-
-fn load_tasks(
-    project: &str,
-    state: Option<&'static str>,
-    page: Option<&str>,
-    lang: Language,
-) -> Result<Vec<Row>, String> {
-    let t = |en, zh| label(lang, en, zh);
-    let view = View::TaskPage {
-        project: project.into(),
-        state,
-        page: page.map(str::to_owned),
-    };
-    let project_info = rpc("project.get", json!({"project_id":project}))?;
-    let mut rows = vec![
-        item(text(&project_info, "name"), Action::None),
-        show(
-            t("Project overview", "项目概览"),
-            View::Project(project.into()),
-        ),
-        item(
-            t("Create draft task", "创建任务草稿"),
-            Action::Prompt(Prompt::TaskTitle(project.into())),
-        ),
-        show(t("Refresh", "刷新"), view),
-    ];
-    if state.is_some() {
-        rows.push(show(
-            t("Clear task status filter", "清除任务状态筛选"),
-            View::Tasks(project.into()),
-        ));
-    } else {
-        for state in [
-            "draft",
-            "queued",
-            "running",
-            "awaiting_review",
-            "blocked",
-            "failed",
-            "succeeded",
-            "cancelled",
-        ] {
-            rows.push(show(
-                format!("{} · {}", t("Filter", "筛选"), state_label(state, lang)),
-                View::TaskPage {
-                    project: project.into(),
-                    state: Some(state),
-                    page: None,
-                },
-            ));
-        }
-    }
-    let tasks = rpc(
-        "task.list",
-        json!({"project_id":project,"state":state,"page_token":page,"limit":40}),
-    )?;
-    for task in items(&tasks) {
-        let task_state = text(task, "state");
-        let mut title = format!(
-            "{} · {} · P{}",
-            text(task, "title"),
-            state_label(&task_state, lang),
-            number(task, "priority")
-        );
-        if let Some(execution_no) = task["execution_no"].as_i64() {
-            let execution_state = text(task, "execution_state");
-            title.push_str(&format!(
-                " · {} #{execution_no} {}",
-                t("Execution", "批次"),
-                state_label(&execution_state, lang)
-            ));
-        }
-        if let Some(worktree) = task["worktree_id"].as_str() {
-            title.push_str(&format!(
-                " · Worktree {}",
-                worktree.chars().take(8).collect::<String>()
-            ));
-        }
-        rows.push(show(title, View::Task(text(task, "id"))));
-    }
-    if items(&tasks).next().is_none() {
-        rows.push(item(t("No matching tasks", "没有匹配的任务"), Action::None));
-    }
-    if let Some(token) = tasks["next_page_token"].as_str() {
-        rows.push(show(
-            t("Next page", "下一页"),
-            View::TaskPage {
-                project: project.into(),
-                state,
-                page: Some(token.into()),
-            },
-        ));
-    }
-    if page.is_some() {
-        rows.push(show(
-            t("First page", "返回第一页"),
-            View::TaskPage {
-                project: project.into(),
-                state,
-                page: None,
-            },
-        ));
-    }
-    Ok(rows)
 }
 
 #[derive(Debug, PartialEq)]
@@ -704,132 +510,6 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Projection, String> {
     let mut rows = vec![show(t("Refresh", "刷新"), view.clone())];
     let mut content = Content::None;
     match view {
-        View::Projects => {
-            rows.push(item(t("Runtime Control", "运行控制"), Action::OpenRuntime));
-            if let Ok(status) = rpc("scheduler.status", json!({}))
-                && status["dispatch_enabled"] == false
-            {
-                rows.push(item(dispatch_reason(&status, lang), Action::None));
-            }
-            if let Ok(page) = rpc("project.list", json!({"limit":100})) {
-                for project in items(&page) {
-                    rows.push(show(
-                        format!(
-                            "{} · {} · {}",
-                            text(project, "name"),
-                            state_label(&text(project, "state"), lang),
-                            text(project, "checkout_label")
-                        ),
-                        View::Project(text(project, "id")),
-                    ));
-                }
-                if items(&page).next().is_none() {
-                    rows.push(item(
-                        t(
-                            "Register a workspace from the command palette",
-                            "从命令面板注册当前工作区",
-                        ),
-                        Action::None,
-                    ));
-                }
-            }
-        }
-        View::Project(id) => {
-            let project = rpc("project.get", json!({"project_id":id}))?;
-            let name = text(&project, "name");
-            rows.insert(
-                0,
-                item(
-                    format!("{} · {}", name, state_label(&text(&project, "state"), lang)),
-                    Action::None,
-                ),
-            );
-            rows.push(show(t("All projects", "项目列表"), View::Projects));
-            rows.push(show(t("Tasks", "任务列表"), View::Tasks(id.clone())));
-            rows.push(item(
-                t("Test recipes", "测试配方"),
-                Action::OpenRecipes(id.clone()),
-            ));
-            rows.push(item(
-                format!(
-                    "{} · {}",
-                    t("Checkout", "检出目录"),
-                    text(&project, "checkout_label")
-                ),
-                Action::None,
-            ));
-            rows.push(item(
-                format!(
-                    "{} · {}",
-                    t("Base ref", "基准引用"),
-                    text(&project, "base_ref")
-                ),
-                Action::None,
-            ));
-            if let Some(path) = project["checkout_path"].as_str() {
-                rows.push(item(
-                    t("Open project terminal", "打开项目终端"),
-                    Action::OpenCheckout {
-                        name,
-                        path: path.into(),
-                    },
-                ));
-            }
-            if let Ok(status) = rpc("scheduler.status", json!({})) {
-                rows.push(item(dispatch_reason(&status, lang), Action::OpenRuntime));
-            }
-            if project["state"] != "archived" {
-                let paused = project["state"] == "paused";
-                rows.push(item(
-                    if paused {
-                        t("Resume this project", "恢复此项目")
-                    } else {
-                        t("Pause this project", "暂停此项目")
-                    },
-                    command(
-                        "project.update",
-                        json!({"project_id":id,"expected_revision":project["revision"],
-                        "state": if paused { "enabled" } else { "paused" }}),
-                        view.clone(),
-                    ),
-                ));
-                rows.push(item(
-                    t("Create managed Worktree", "创建受管 Worktree"),
-                    command(
-                        "worktree.create",
-                        json!({"project_id":id,"expected_revision":project["revision"]}),
-                        view.clone(),
-                    ),
-                ));
-            }
-            let worktrees = rpc("worktree.list", json!({"project_id":id,"limit":100}))?;
-            rows.push(item(t("Managed Worktrees", "受管 Worktree"), Action::None));
-            for tree in items(&worktrees) {
-                rows.push(item(
-                    format!(
-                        "{} · {} · {}",
-                        text(tree, "branch_ref"),
-                        state_label(&text(tree, "state"), lang),
-                        text(tree, "path_label")
-                    ),
-                    Action::None,
-                ));
-            }
-            if items(&worktrees).next().is_none() {
-                rows.push(item(
-                    t("No managed Worktrees", "暂无受管 Worktree"),
-                    Action::None,
-                ));
-            }
-        }
-        View::Tasks(project) => rows = load_tasks(project, None, None, lang)?,
-        View::TaskPage {
-            project,
-            state,
-            page,
-        } => {
-            rows = load_tasks(project, *state, page.as_deref(), lang)?;
-        }
         View::History {
             project,
             task,
@@ -870,9 +550,9 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Projection, String> {
                     Action::None,
                 ),
             );
-            rows.push(show(
+            rows.push(item(
                 t("All project tasks", "项目任务列表"),
-                View::Tasks(project.clone()),
+                Action::OpenTaskList(project.clone()),
             ));
             let priority = number(&task, "priority");
             rows.push(item(
@@ -913,23 +593,13 @@ pub(crate) fn load(view: &View, lang: Language) -> Result<Projection, String> {
                 ));
             }
             if state == "draft" {
-                for (field, title) in [
-                    ("title", t("Edit task title", "编辑标题")),
-                    ("spec", t("Edit task instructions", "编辑任务说明")),
-                    ("priority", t("Edit priority", "编辑优先级")),
-                ] {
-                    rows.push(item(
-                        title,
-                        Action::Prompt(Prompt::EditTask {
-                            id: id.clone(),
-                            revision: number(&task, "revision"),
-                            title: text(&task, "title"),
-                            spec: spec.clone(),
-                            priority,
-                            field,
-                        }),
-                    ));
-                }
+                rows.push(item(
+                    t("Edit draft", "编辑草稿"),
+                    Action::OpenDraft {
+                        project: project.clone(),
+                        task: id.clone(),
+                    },
+                ));
             }
             rows.push(show(
                 t("Execution history", "执行批次历史"),

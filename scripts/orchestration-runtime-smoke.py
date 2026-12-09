@@ -454,6 +454,19 @@ print("WMCTERM_PROBE=" + json.dumps(report))
                         "gpu_smoke", Path(__file__).with_name("orchestration-gpu-smoke.py"))
                     gpu = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(gpu)
+                    def restart_fixture_daemon():
+                        nonlocal proc
+                        prior = cli("service", "status")["instance_id"]
+                        cli("service", "stop")
+                        assert proc.wait(timeout=8) == 0
+                        proc = subprocess.Popen(daemon, env=env, stdout=log, stderr=log)
+                        wait_for(lambda: (data / "daemon.sock").is_socket(), 10)
+                        current = cli("service", "status")["instance_id"]
+                        assert prior != current
+                        return proc.pid
+
+                    args.fixture_restart = restart_fixture_daemon
+                    args.fixture_daemon_pid = proc.pid
                     gpu.exercise(args, root, env, cli, project, snapshot, done, server)
                 cli("service","stop")
                 assert proc.wait(timeout=6)==0

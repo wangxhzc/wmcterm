@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 const LINE: f32 = 24.0;
 
 fn show(view: View) -> Action {
-    Action::Compatibility(browser::Action::Show(view))
+    Action::ExecutionControl(browser::Action::Show(view))
 }
 
 fn short(input: &str) -> String {
@@ -75,7 +75,12 @@ pub(super) fn paint(
         Action::BrowserBack,
         false,
     );
-    if !wide {
+    if !wide
+        && !matches!(
+            view,
+            View::Agents { .. } | View::ReviewAgents { .. } | View::WorkflowCatalog { .. }
+        )
+    {
         let label = if p.state.execution_actions {
             t("Content", "内容")
         } else {
@@ -122,6 +127,13 @@ pub(super) fn paint(
         );
         body.y += 48.0;
         body.height = (body.height - 48.0).max(0.0);
+    }
+    if matches!(
+        view,
+        View::Agents { .. } | View::ReviewAgents { .. } | View::WorkflowCatalog { .. }
+    ) {
+        revision_picker(p, lang, body, projection);
+        return;
     }
     let content = if wide {
         let width = (body.width * 0.26).clamp(205.0, 280.0);
@@ -180,6 +192,65 @@ pub(super) fn paint(
     }
 }
 
+fn revision_picker(p: &mut Paint<'_>, lang: Language, area: ui::Bounds, projection: &Projection) {
+    let t = |en, zh| browser::label(lang, en, zh);
+    let entries = projection
+        .rows
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.action,
+                browser::Action::Command { .. } | browser::Action::Prompt(_)
+            )
+        })
+        .collect::<Vec<_>>();
+    let head = rect(area.x, area.y, area.width, LINE);
+    p.columns(head, &[(t("Available revisions", "可用修订版"), 1.0)], true);
+    let capacity = ((area.height - 70.0) / ROW).max(0.0) as usize;
+    let visible = ui::scrolled_range(entries.len(), p.state.execution_scroll, capacity);
+    if entries.is_empty() {
+        line(
+            p,
+            area,
+            2,
+            t("No eligible revisions", "没有符合条件的修订版"),
+        );
+    }
+    for (i, row) in entries[visible].iter().enumerate() {
+        let cell = rect(
+            area.x,
+            area.y + LINE + i as f32 * ROW,
+            area.width,
+            ROW - 2.0,
+        );
+        p.button(
+            cell,
+            &row.title,
+            Action::ExecutionControl(row.action.clone()),
+            false,
+        );
+    }
+    let nav = projection.rows.iter().filter(|row| {
+        matches!(
+            row.action,
+            browser::Action::Show(View::WorkflowCatalog { page: Some(_), .. })
+        )
+    });
+    for row in nav {
+        p.button(
+            rect(
+                area.x,
+                area.y + area.height - 29.0,
+                area.width.min(220.0),
+                27.0,
+            ),
+            &row.title,
+            Action::ExecutionControl(row.action.clone()),
+            false,
+        );
+    }
+}
+
 fn action_panel(
     p: &mut Paint<'_>,
     lang: Language,
@@ -221,7 +292,7 @@ fn action_panel(
                 27.0,
             ),
             &row.title,
-            Action::Compatibility(row.action.clone()),
+            Action::ExecutionControl(row.action.clone()),
             false,
         );
     }
@@ -243,7 +314,7 @@ fn data_rows(p: &mut Paint<'_>, area: ui::Bounds, projection: &Projection) {
                     )
         })
         .collect::<Vec<_>>();
-    let visible = ui::scrolled_range(rows.len(), p.state.legacy_scroll, capacity(area, LINE));
+    let visible = ui::scrolled_range(rows.len(), p.state.execution_scroll, capacity(area, LINE));
     for (index, row) in rows[visible].iter().enumerate() {
         if matches!(row.action, browser::Action::None) {
             line(p, area, index, &row.title);
@@ -251,7 +322,7 @@ fn data_rows(p: &mut Paint<'_>, area: ui::Bounds, projection: &Projection) {
             p.button(
                 rect(area.x, area.y + index as f32 * LINE, area.width, LINE - 2.0),
                 &row.title,
-                Action::Compatibility(row.action.clone()),
+                Action::ExecutionControl(row.action.clone()),
                 false,
             );
         }
@@ -356,7 +427,7 @@ fn history(
     }
     let visible = ui::scrolled_range(
         rows.len(),
-        p.state.legacy_scroll,
+        p.state.execution_scroll,
         capacity(table, LINE).saturating_sub(1),
     );
     for (index, entry) in rows[visible].iter().enumerate() {
@@ -487,7 +558,7 @@ fn graph_view(p: &mut Paint<'_>, lang: Language, area: ui::Bounds, view: &View, 
     });
     let visible = ui::scrolled_range(
         ordered.len(),
-        p.state.legacy_scroll,
+        p.state.execution_scroll,
         capacity(table, 36.0).saturating_sub(1),
     );
     for (index, node) in ordered[visible].iter().enumerate() {
@@ -633,7 +704,7 @@ fn node_view(
         let lines = output.lines().take(100).collect::<Vec<_>>();
         let visible = ui::scrolled_range(
             lines.len(),
-            p.state.legacy_scroll,
+            p.state.execution_scroll,
             capacity(panel, LINE).saturating_sub(1),
         );
         for (index, row) in lines[visible].iter().enumerate() {
@@ -749,7 +820,7 @@ fn run_view(
     }
     let visible = ui::scrolled_range(
         entries.len(),
-        p.state.legacy_scroll,
+        p.state.execution_scroll,
         capacity(panel, LINE).saturating_sub(1),
     );
     for (index, row) in entries[visible].iter().enumerate() {
@@ -805,7 +876,7 @@ fn files(
         .collect::<Vec<_>>();
     let visible = ui::scrolled_range(
         entries.len(),
-        p.state.legacy_scroll,
+        p.state.execution_scroll,
         capacity(area, LINE).saturating_sub(2),
     );
     for (index, row) in entries[visible].iter().enumerate() {
@@ -817,7 +888,7 @@ fn files(
                 LINE - 2.0,
             ),
             &row.title,
-            Action::Compatibility(row.action.clone()),
+            Action::ExecutionControl(row.action.clone()),
             false,
         );
     }
@@ -886,7 +957,7 @@ fn patch(p: &mut Paint<'_>, lang: Language, area: ui::Bounds, view: &View, data:
         return;
     };
     let table = rect(area.x, area.y + 46.0, area.width, area.height - 46.0);
-    let visible = ui::scrolled_range(lines.len(), p.state.legacy_scroll, capacity(table, LINE));
+    let visible = ui::scrolled_range(lines.len(), p.state.execution_scroll, capacity(table, LINE));
     for (index, item) in lines[visible].iter().enumerate() {
         let y = table.y + index as f32 * LINE;
         let code = safe(value(item, "text")).replace('\t', "    ");
@@ -921,7 +992,7 @@ fn patch(p: &mut Paint<'_>, lang: Language, area: ui::Bounds, view: &View, data:
                 color,
             );
             if let Some(line) = b.or(a) {
-                p.hits.push((bounds,Action::Compatibility(browser::Action::Prompt(browser::Prompt::DiffComment {
+                p.hits.push((bounds,Action::ExecutionControl(browser::Action::Prompt(browser::Prompt::DiffComment {
                     params:json!({"snapshot_id":snapshot,"file_id":file,"side":if old_column || b.is_none(){"old"}else{"new"},"line":line}),
                     view:view.clone(),editing:false,
                 }))));
@@ -1018,7 +1089,7 @@ fn review_view(p: &mut Paint<'_>, lang: Language, area: ui::Bounds, review: &Val
     caption(p, panel, t("Decisions and findings", "决定与审查发现"));
     let visible = ui::scrolled_range(
         list.len(),
-        p.state.legacy_scroll,
+        p.state.execution_scroll,
         capacity(panel, LINE).saturating_sub(1),
     );
     for (index, row) in list[visible].iter().enumerate() {

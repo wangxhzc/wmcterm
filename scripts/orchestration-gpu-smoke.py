@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager
+import hashlib
 import json
 import math
 import os
@@ -167,7 +168,7 @@ def virtual_display(root):
 
 
 @contextmanager
-def window(binary, root, base_env, label, position):
+def window(binary, root, base_env, label, position, location=None, size=(900, 620)):
     folder = root / label
     folder.mkdir()
     env = dict(base_env, WGPU_BACKEND="vulkan",
@@ -178,6 +179,10 @@ def window(binary, root, base_env, label, position):
         path = folder / variable
         path.mkdir(mode=0o700)
         env[variable] = str(path)
+    if location:
+        checkpoint = Path(env["XDG_DATA_HOME"]) / "wmcterm" / "project-execution-location.json"
+        checkpoint.parent.mkdir(mode=0o700)
+        checkpoint.write_text(json.dumps({"version": 1, **location}))
     output = folder / "frames.log"
     with output.open("w") as log, subprocess.Popen(
         [binary, "gui"], env=env, cwd=root, stdout=log, stderr=log
@@ -190,7 +195,7 @@ def window(binary, root, base_env, label, position):
 
             xid = until(created, 15)[-1]
             key(env, "windowmove", xid, *position)
-            key(env, "windowsize", xid, 900, 620)
+            key(env, "windowsize", xid, *size)
             def focus():
                 key(env, "windowraise", xid)
                 key(env, "windowfocus", "--sync", xid)
@@ -364,7 +369,7 @@ def measure(name, primary, windows, stimulus, seconds=5):
 
 def exercise(args, root, env, cli, project, shot, review, server):
     with virtual_display(root) as desktop:
-        run = workflow_desktop if os.environ.get("WMCTERM_WORKFLOW_GPU") == "1" else exercise_desktop
+        run = workflow_desktop if os.environ.get("WMCTERM_WORKFLOW_GPU") == "1" or os.environ.get("WMCTERM_M5_GPU") == "1" else exercise_desktop
         run(args, root, dict(env, DISPLAY=desktop["DISPLAY"], XAUTHORITY=desktop["XAUTHORITY"]),
             cli, project, shot, review, server, desktop)
 
@@ -591,9 +596,12 @@ def exercise_desktop(args, root, env, cli, project, shot, review, server, deskto
 
 def workflow_desktop(args, root, env, cli, project, shot, review, server, desktop):
     """Physical load for the parallel DAG and two contemporaneous Codex streams."""
+    m5 = os.environ.get("WMCTERM_M5_GPU") == "1"
+    soak_seconds = int(os.environ.get("WMCTERM_M5_SOAK_SECONDS", "0")) if m5 else 0
     terminal_load = root / "workflow-pty.py"
     progress = root / "workflow-pty-progress"
-    write_terminal_load(terminal_load, progress, lines=27000)
+    line_count = (soak_seconds + 115) * TERMINAL_LINES_PER_SECOND if m5 else 27000
+    write_terminal_load(terminal_load, progress, lines=line_count)
     profile = root / "workflow-benchmark-agent.json"
     profile.write_text(json.dumps({"key":"graphics-workflow","name":"Graphics Workflow",
         "definition":{"provider":"codex","role":"implementer","model":"default","instructions":"",
@@ -630,9 +638,23 @@ needs = ["left", "right"]
     tree = cli("worktree","create",project["id"],cli("project","get",project["id"])["revision"])["worktree_id"]
     task = cli("task","create",project["id"],tree,"GPU parallel DAG","temporary test")
     with ExitStack() as stack:
-        terminal_gui = stack.enter_context(window(args.cli, root, env, "p4-terminal",(20,40)))
+        def click(gui, x, y):
+            key(gui[2], "mousemove", "--window", gui[3], x, y)
+            key(gui[2], "click", 1)
+
+        def open_m5(label, route, expected=None):
+            gui = stack.enter_context(window(args.cli, root, env, label, (908, 20),
+                location={"project": project["id"], **route}, size=(760, 620)))
+            click(gui, 173, 20)
+            if expected:
+                verify_view(gui, expected)
+            return gui
+
+        terminal_gui = stack.enter_context(window(args.cli, root, env, "p4-terminal",(0,40)))
         send = terminal_sender(args.cli,terminal_gui,root)
-        send(f"/usr/bin/python3 -u {shlex.quote(str(terminal_load))} &")
+        complete_output = root / "m5-pty-lines"
+        stdout = f" | tee {shlex.quote(str(complete_output))}" if m5 else ""
+        send(f"/usr/bin/python3 -u {shlex.quote(str(terminal_load))}{stdout} &")
         until(progress.exists,8)
         time.sleep(WARMUP_SECONDS)
         result = []
@@ -673,13 +695,25 @@ needs = ["left", "right"]
             return row
 
         terminal = [sample(f"workflow_terminal_{index}",[terminal_gui],lambda _:None) for index in (1,2)]
-        diff = stack.enter_context(window(args.cli,root,env,"p4-diff",(680,30)))
-        file_view(diff,shot["id"],"zz-bulk-01.txt")
-        reviewer = stack.enter_context(window(args.cli,root,env,"p4-review",(750,335)))
-        task_view(reviewer,"Runtime fixture")
-        choose(reviewer,"Review history")
-        choose(reviewer,review["id"][:8])
-        verify_view(reviewer,"Snapshot review")
+        if m5:
+            page = cli("diff", "page", shot["id"])
+            item = next(item for item in page["items"] if item["path"] == "zz-bulk-01.txt")
+            candidate = cli("execution", "get", review["execution_id"])
+            diff = open_m5("m5-diff", {"view": "patch", "task": candidate["task_id"],
+                "execution": review["execution_id"], "snapshot": shot["id"],
+                "file": item["file_id"]}, "File diff")
+            reviewer = open_m5("m5-review", {"view": "review", "task": candidate["task_id"],
+                "execution": review["execution_id"], "review": review["id"]}, "Snapshot review")
+            runtime = open_m5("m5-runtime", {"view": "runtime"})
+            definitions = open_m5("m5-definitions", {"view": "definitions", "kind": "workflow"})
+        else:
+            diff = stack.enter_context(window(args.cli,root,env,"p4-diff",(680,30)))
+            file_view(diff,shot["id"],"zz-bulk-01.txt")
+            reviewer = stack.enter_context(window(args.cli,root,env,"p4-review",(750,335)))
+            task_view(reviewer,"Runtime fixture")
+            choose(reviewer,"Review history")
+            choose(reviewer,review["id"][:8])
+            verify_view(reviewer,"Snapshot review")
         cold = {}
         for name,gui in (("terminal",terminal_gui),("diff",diff),("review",reviewer)):
             values=[int(line.split()[2])/1000 for line in gui[1].read_text().splitlines()
@@ -690,10 +724,14 @@ needs = ["left", "right"]
         execution = cli("workflow","enqueue",task["id"],task["revision"],wf["id"],inputs)["execution_id"]
         def graph():
             return cli("execution","get",execution)
-        dag = stack.enter_context(window(args.cli,root,env,"p4-dag",(370,370)))
-        task_view(dag,task["title"])
-        choose(dag,"Workflow dependencies")
-        verify_view(dag,"Workflow dependencies")
+        if m5:
+            dag = open_m5("m5-dag", {"view": "execution", "task": task["id"],
+                          "execution": execution}, "Workflow dependencies")
+        else:
+            dag = stack.enter_context(window(args.cli,root,env,"p4-dag",(370,370)))
+            task_view(dag,task["title"])
+            choose(dag,"Workflow dependencies")
+            verify_view(dag,"Workflow dependencies")
         cli("scheduler","resume",hold["revision"])
         until(lambda: "wmcterm_workflow_projection_changed" in dag[1].read_text(),12)
         pubs = []
@@ -702,15 +740,18 @@ needs = ["left", "right"]
             node = next(item for item in graph()["nodes"] if item["key"] == side)
             run = until(lambda: cli("run","list",node["id"])["items"],12)[0]
             pubs.append(run["id"])
-            view = stack.enter_context(window(args.cli,root,env,"p4-run-"+side,position))
-            task_view(view,task["title"])
-            choose(view,"Workflow dependencies")
-            # The gate row also matches the branch key through its dependency label.
-            key(view[2],"type","--clearmodifiers",side)
-            key(view[2],"key","Down","Return")
-            verify_view(view,"Workflow node")
-            choose(view,f"Run {run['generation']}")
-            verify_view(view,"Run and transcript")
+            if m5:
+                view = open_m5("m5-run-"+side, {"view": "run", "task": task["id"],
+                               "run": run["id"], "follow": True}, "Run and transcript")
+            else:
+                view = stack.enter_context(window(args.cli,root,env,"p4-run-"+side,position))
+                task_view(view,task["title"])
+                choose(view,"Workflow dependencies")
+                key(view[2],"type","--clearmodifiers",side)
+                key(view[2],"key","Down","Return")
+                verify_view(view,"Workflow node")
+                choose(view,f"Run {run['generation']}")
+                verify_view(view,"Run and transcript")
             chunks.append(view)
 
         def counts():
@@ -721,12 +762,15 @@ needs = ["left", "right"]
         diff[4]()
         samples = []
         windows = [terminal_gui,diff,reviewer,dag,*chunks]
+        if m5:
+            windows.extend((runtime, definitions))
+        mode_switches = 0
         review_receipt = []
         transitions = 0
         for number in (1,2):
             before = counts()
             def action(index):
-                nonlocal transitions
+                nonlocal transitions, mode_switches
                 if index % 8 == 2:
                     gate = next(item for item in graph()["nodes"] if item["key"] == "gate")
                     verb = "resume" if gate["paused"] else "pause"
@@ -740,7 +784,23 @@ needs = ["left", "right"]
                         "expected_revision":review["revision"],"expected_execution_revision":observed["revision"],
                         "idempotency_key":str(uuid.uuid4()),
                     }))
-                key(diff[2],"key","Down" if index % 16 < 8 else "Up")
+                if m5:
+                    if index % 8 == 0:
+                        diff[4]()
+                        key(diff[2],"mousemove","--window",diff[3],500,400)
+                        key(diff[2],"click",5 if index % 16 < 8 else 4)
+                    if index % 12 == 4:
+                        runtime[4]()
+                        click(runtime, 264, 163)
+                    if index % 12 == 8:
+                        definitions[4]()
+                        click(definitions, 350 if index % 24 == 8 else 260, 162)
+                    if index % 24 in (10, 14):
+                        dag[4]()
+                        click(dag, 80 if index % 24 == 10 else 173, 20)
+                        mode_switches += 1
+                else:
+                    key(diff[2],"key","Down" if index % 16 < 8 else "Up")
             row = sample(f"workflow_mixed_{number}",windows,action)
             after = counts()
             row["transcript_events_before"] = before
@@ -761,7 +821,118 @@ needs = ["left", "right"]
             "transcript_deltas_per_second_per_run":30,"transcript_persisted_by_run":counts(),
             "dag_projection_changes":changes,"node_control_transitions":transitions,"review_decision":"approved","frame_work_metric":"CPU scene build and render callback",
             "scenarios":result,"cold_first_50_frames":cold,"acceptance":acceptance}
-        write_acceptance_report(args.gpu_report,document)
+        if m5:
+            document.update({
+                "binary_sha256": hashlib.sha256(Path(args.cli).read_bytes()).hexdigest(),
+                "source_commit": os.environ.get("WMCTERM_M5_COMMIT"),
+                "primary_visible": True, "primary_window_px": [900,620],
+                "secondary_window_px": [760,620], "dpi_scale": 1,
+                "font_and_theme": "isolated application defaults",
+                "warmup_seconds": WARMUP_SECONDS, "target_sample_seconds": PAIR_SECONDS,
+                "secondary_mode_switches": mode_switches,
+            })
+            # Save the paired samples even when the subsequent soak or a threshold fails.
+            try:
+                write_acceptance_report(args.gpu_report,document)
+            finally:
+                if soak_seconds:
+                    m5_soak(args, root, cli, windows, terminal_gui, dag, diff, reviewer,
+                            runtime, definitions, task, execution, graph, progress, complete_output,
+                            line_count, soak_seconds, click, send, project, wf, inputs, counts, pubs)
+        else:
+            write_acceptance_report(args.gpu_report,document)
+
+
+def m5_soak(args, root, cli, windows, terminal, dag, diff, review, runtime, definitions,
+            task, execution, graph, progress, output, line_count, seconds, click, send,
+            project, workflow, inputs, counts, runs):
+    """Sample a bounded, isolated Release desktop without changing the pair thresholds."""
+    report = Path(args.gpu_report).with_name("m5-soak.json")
+    started = time.monotonic()
+    samples = []
+    daemon = args.fixture_daemon_pid
+    restarts = 0
+    exercises = Counter()
+    spawned = []
+    initial_lines = int(progress.read_text())
+
+    def metrics(pid):
+        rss, cpu, gpu = counters(pid)
+        status = Path(f"/proc/{pid}/status").read_text()
+        return {"rss_kib": rss, "cpu_seconds": cpu,
+                "threads": int(re.search(r"^Threads:\s+(\d+)", status, re.M)[1]),
+                "file_descriptors": len(list(Path(f"/proc/{pid}/fd").iterdir())),
+                "drm_engine_nanoseconds": sum(gpu.values())}
+
+    def save(state, **extra):
+        data = {"status": state, "commit": os.environ.get("WMCTERM_M5_COMMIT"),
+                "seconds_requested": seconds, "seconds_observed": round(time.monotonic()-started, 2),
+                "pty_rate": TERMINAL_LINES_PER_SECOND, "samples": samples,
+                "daemon_restarts": restarts, "exercises": exercises, "additional_executions": spawned,
+                **extra}
+        staged = report.with_suffix(".tmp")
+        staged.write_text(json.dumps(data, indent=2)+"\n")
+        staged.replace(report)
+
+    def operations(cycle):
+        nonlocal daemon, restarts
+        dag[4]()
+        click(dag, 80, 20)
+        click(dag, 173, 20)
+        exercises["workspace_project_mode_switches"] += 2
+        diff[4]()
+        key(diff[2], "mousemove", "--window", diff[3], 500, 410)
+        key(diff[2], "click", 5 if cycle % 2 else 4)
+        exercises["diff_scroll"] += 1
+        review[4]()
+        exercises["review_activation"] += 1
+        runtime[4]()
+        click(runtime, 264, 163)
+        exercises["runtime_refresh_clicked"] += 1
+        definitions[4]()
+        click(definitions, 350 if cycle % 2 else 260, 162)
+        exercises["definition_switch_clicked"] += 1
+        w, h = (725, 590) if cycle % 2 else (760, 620)
+        key(dag[2], "windowsize", dag[3], w, h)
+        exercises["window_resize"] += 1
+        if cycle == 4:
+            daemon = args.fixture_restart()
+            restarts += 1
+            assert cli("execution", "get", execution)["task_id"] == task["id"]
+        if cycle in (2, 14, 26, 38, 50, 62, 74, 86, 98, 110):
+            tree = cli("worktree", "create", project["id"], cli("project", "get", project["id"])["revision"])["worktree_id"]
+            entry = cli("task", "create", project["id"], tree, f"M5 soak {cycle}", "synthetic fixture")
+            spawned.append(cli("workflow", "enqueue", entry["id"], entry["revision"], workflow["id"], inputs)["execution_id"])
+        terminal[4]()
+
+    try:
+        cycle = 0
+        while time.monotonic()-started < seconds:
+            operations(cycle)
+            samples.append({"elapsed_seconds": round(time.monotonic()-started, 2),
+                "gui": {gui[1].parent.name: metrics(gui[0]) for gui in windows},
+                "daemon": metrics(daemon), "daemon_pid": daemon,
+                "pty_progress": int(progress.read_text()),
+                "review_projection_changes": len([line for line in review[1].read_text().splitlines()
+                                                   if "wmcterm_view" in line]),
+                "initial_transcript_events": counts(),
+            })
+            save("running")
+            cycle += 1
+            time.sleep(max(0, min(started+seconds, started+cycle*30)-time.monotonic()))
+        end_lines = int(progress.read_text())
+        until(lambda: output.stat().st_size >= line_count * 148, 123)
+        with output.open() as lines:
+            total = 0
+            for total, line in enumerate(lines, 1):
+                assert int(line[:6]) == total-1, (total, line[:40])
+        assert total == line_count
+        assert end_lines-initial_lines >= max(0, seconds-3)*TERMINAL_LINES_PER_SECOND
+        save("completed", terminal_lines_verified=total,
+             initial_runs=[cli("run", "get", run)["state"] for run in runs])
+    except Exception as error:
+        save("failed", reason=str(error))
+        raise
 
 
 if __name__ == "__main__":

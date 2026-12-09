@@ -37,7 +37,6 @@ enum Page {
     Reviews,
     Settings,
     Register,
-    Compatibility,
     Execution,
 }
 
@@ -222,7 +221,7 @@ enum Action {
     Copy(String),
     CheckOperation(String),
     RemoveTree(Value),
-    Compatibility(orchestration_browser::Action),
+    ExecutionControl(orchestration_browser::Action),
     Confirm(Mutation, &'static str, &'static str),
     Submit(Mutation),
     ClearConfirmation,
@@ -288,7 +287,7 @@ pub(super) struct ProjectUi {
     hits: Vec<(ui::Bounds, Action)>,
     editor_bounds: Option<ui::Bounds>,
     scroll: usize,
-    legacy_scroll: usize,
+    execution_scroll: usize,
     execution_actions: bool,
     execution_stack: Vec<(orchestration_browser::View, usize, usize)>,
     restore_execution_scroll: Option<(usize, usize)>,
@@ -341,7 +340,7 @@ impl Default for ProjectUi {
             hits: Vec::new(),
             editor_bounds: None,
             scroll: 0,
-            legacy_scroll: 0,
+            execution_scroll: 0,
             execution_actions: false,
             execution_stack: Vec::new(),
             restore_execution_scroll: None,
@@ -819,6 +818,17 @@ impl WmctermApplication {
         self.rebuild_scene();
     }
 
+    pub(super) fn open_project_tasks(&mut self, project: String) {
+        self.set_main_mode(MainMode::Project);
+        self.apply_project_action(Action::Select(project));
+        self.apply_project_action(Action::Page(Page::Tasks));
+    }
+
+    pub(super) fn open_project_draft(&mut self, project: String, task: String) {
+        self.open_project_tasks(project);
+        self.apply_project_action(Action::SelectTask(task));
+    }
+
     pub(super) fn open_project_registration(&mut self, from_workspace: bool) {
         self.set_main_mode(MainMode::Project);
         self.apply_project_action(Action::StartRegister);
@@ -830,11 +840,7 @@ impl WmctermApplication {
     pub(super) fn project_browser_destination(&mut self, view: &orchestration_browser::View) {
         self.set_main_mode(MainMode::Project);
         let state = &mut self.project_ui;
-        let destination = if view.native_execution() {
-            Page::Execution
-        } else {
-            Page::Compatibility
-        };
+        let destination = Page::Execution;
         if state.page != destination || self.orchestration_view.as_ref() != Some(view) {
             if state.page == Page::Execution
                 && state.restore_execution_scroll.is_none()
@@ -845,7 +851,7 @@ impl WmctermApplication {
                 }
                 state
                     .execution_stack
-                    .push((parent, state.legacy_scroll, state.action_scroll));
+                    .push((parent, state.execution_scroll, state.action_scroll));
             }
             self.orchestration_rows = None;
             self.orchestration_view = Some(view.clone());
@@ -1298,7 +1304,7 @@ impl WmctermApplication {
             Action::Manage(input) => {
                 self.apply_management(input);
             }
-            Action::Compatibility(action) => {
+            Action::ExecutionControl(action) => {
                 self.orchestration_action(action);
                 return;
             }
@@ -1913,63 +1919,11 @@ impl WmctermApplication {
                         p.button(
                             rect(x + width - 195.0, y + 1.0, 188.0, 29.0),
                             t("Recheck original page", "核对原页面"),
-                            Action::Compatibility(orchestration_browser::Action::Show(
+                            Action::ExecutionControl(orchestration_browser::Action::Show(
                                 write.view.clone(),
                             )),
                             false,
                         );
-                    }
-                }
-            }
-            Page::Compatibility => {
-                if let Some(view) = &self.orchestration_view {
-                    p.text(
-                        rect(x, top, width, 27.0),
-                        view.title(lang),
-                        18.0,
-                        p.foreground,
-                    );
-                }
-                top += 34.0;
-                if self.orchestration_loading && !self.orchestration_refresh_in_flight {
-                    p.text(
-                        rect(x, top, width, 28.0),
-                        t("Loading…", "正在加载…"),
-                        14.0,
-                        p.muted,
-                    );
-                } else if let Some(result) = &self.orchestration_rows {
-                    match result {
-                        Ok(projection) => {
-                            let rows = &projection.rows;
-                            let capacity = ((h - top - 10.0) / ROW).max(1.0) as usize;
-                            let visible =
-                                ui::scrolled_range(rows.len(), p.state.legacy_scroll, capacity);
-                            for (index, row) in rows[visible].iter().enumerate() {
-                                let bounds = rect(x, top + index as f32 * ROW, width, ROW - 2.0);
-                                if matches!(row.action, orchestration_browser::Action::None) {
-                                    p.text(
-                                        rect(
-                                            x + 8.0,
-                                            bounds.y + 4.0,
-                                            width - 16.0,
-                                            bounds.height - 4.0,
-                                        ),
-                                        &row.title,
-                                        13.0,
-                                        p.muted,
-                                    );
-                                } else {
-                                    p.button(
-                                        bounds,
-                                        &row.title,
-                                        Action::Compatibility(row.action.clone()),
-                                        false,
-                                    );
-                                }
-                            }
-                        }
-                        Err(error) => p.text(rect(x, top, width, 27.0), error, 13.0, p.warning),
                     }
                 }
             }
@@ -2137,14 +2091,7 @@ impl WmctermApplication {
                 {
                     (&mut p.action_scroll, 250)
                 }
-                Page::Execution => (&mut p.legacy_scroll, 260),
-                Page::Compatibility => (
-                    &mut p.legacy_scroll,
-                    self.orchestration_rows
-                        .as_ref()
-                        .and_then(|result| result.as_ref().ok())
-                        .map_or(0, |projection| projection.rows.len().saturating_sub(1)),
-                ),
+                Page::Execution => (&mut p.execution_scroll, 260),
                 Page::Tasks | Page::Reviews => {
                     (&mut p.tasks.scroll, p.tasks.items.len().saturating_sub(1))
                 }
@@ -2659,7 +2606,7 @@ fn paint_tasks(p: &mut Paint<'_>, lang: Language, area: ui::Bounds) {
         p.hits.push((
             row,
             if p.state.page == Page::Reviews {
-                Action::Compatibility(orchestration_browser::Action::Show(
+                Action::ExecutionControl(orchestration_browser::Action::Show(
                     orchestration_browser::View::Task(id),
                 ))
             } else {
@@ -2734,7 +2681,7 @@ fn paint_task_detail(p: &mut Paint<'_>, lang: Language, area: ui::Bounds) {
             p.button(
                 rect(x + 128.0, bar, w - 128.0, 28.0),
                 t("Agent / Workflow", "选择 Agent / 工作流"),
-                Action::Compatibility(orchestration_browser::Action::Show(
+                Action::ExecutionControl(orchestration_browser::Action::Show(
                     orchestration_browser::View::Task(id.into()),
                 )),
                 false,
@@ -2756,7 +2703,7 @@ fn paint_task_detail(p: &mut Paint<'_>, lang: Language, area: ui::Bounds) {
         p.button(
             rect(x, y + 153.0, w.min(250.0), 29.0),
             t("Execution history", "执行批次历史"),
-            Action::Compatibility(orchestration_browser::Action::Show(
+            Action::ExecutionControl(orchestration_browser::Action::Show(
                 orchestration_browser::View::history(
                     value(&p.state.task, "project_id").into(),
                     id.into(),
@@ -2923,14 +2870,14 @@ impl WmctermApplication {
         }
     }
 
-    pub(super) fn project_wants_compatibility(&self) -> bool {
-        matches!(self.project_ui.page, Page::Compatibility | Page::Execution)
+    pub(super) fn project_execution_visible(&self) -> bool {
+        self.project_ui.page == Page::Execution
     }
 
-    pub(super) fn project_reset_legacy_scroll(&mut self) {
+    pub(super) fn project_restore_execution_scroll(&mut self) {
         let state = &mut self.project_ui;
         let (scroll, actions) = state.restore_execution_scroll.take().unwrap_or((0, 0));
-        state.legacy_scroll = scroll;
+        state.execution_scroll = scroll;
         state.action_scroll = actions;
     }
 }

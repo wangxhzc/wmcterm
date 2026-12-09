@@ -113,8 +113,9 @@ def test(daemon, cli, root, gui, require_nul, p2_catalog):
             subprocess.run(["xdotool", "type", "project.navigate"], check=True)
             subprocess.run(["xdotool", "key", "Return"], check=True)
             time.sleep(1)
-            subprocess.run(["xdotool", "type", "Fixture project"], check=True)
-            subprocess.run(["xdotool", "key", "Return"], check=True)
+            xid = window().splitlines()[0]
+            subprocess.run(["xdotool", "windowsize", xid, "1000", "720"], check=True)
+            subprocess.run(["xdotool", "mousemove", "--window", xid, "283", "313", "click", "1"], check=True)
             wait_for(lambda: any(item["name"] == "Fixture project" and Path(item["cwd"]) == repo
                                  for item in run_cli("workspace", "list")))
             app.terminate()

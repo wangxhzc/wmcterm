@@ -388,14 +388,6 @@ impl WmctermApplication {
         self.apply_project_action(Action::Page(Page::Runtime));
     }
 
-    pub(crate) fn open_test_recipes(&mut self, project: String) {
-        self.set_main_mode(MainMode::Project);
-        if self.project_ui.project.as_deref() != Some(project.as_str()) {
-            self.apply_project_action(Action::Select(project));
-        }
-        self.apply_project_action(Action::Manage(Input::Kind(Kind::Recipe)));
-    }
-
     pub(super) fn apply_management(&mut self, input: Input) {
         if matches!(input, Input::Refresh) && self.project_ui.unknown {
             self.apply_project_action(Action::Refresh);
