@@ -1,0 +1,88 @@
+Source 96be04f489b2; Ubuntu 22.04; official native Codex 0.175.0 with loopback SSE.
+
+cargo fmt --all -- --check: exit 0
+cargo clippy --workspace --all-targets --all-features -- -D warnings: exit 0
+cargo test --workspace: 518 passed, 0 failed, 4 ignored
+Release wmcterm and wmctermd: exit 0
+
+Runtime and approval
+PASS: partial requests from slow clients do not block a separate IPC connection
+PASS: real Codex tool, file and model/tool network separation, process exit and lease release
+PASS: M3 native Run restored pending Codex approval after GUI restart and declined it
+PASS: real Codex approval through daemon persisted request, M3 GUI decline, provider resolution
+PASS: real Codex received a bounded approval; subsequent tool still isolated and outside grant denied
+PASS: positive approval expiring before wire send becomes a denial
+PASS: real Codex structured input, persisted CLI answer and stale reply rejection
+PASS: real Codex approval deadline sends a persisted decline and resolves
+PASS: approval confirmation storage failure retains uncertain request and lease even with a clean Worktree
+PASS: failure before durable approval send does not dispatch the response
+PASS: real Codex continued in one Session and finished through daemon RPC
+PASS: actual Codex cumulative usage accounts two Turns without double counting
+PASS: daemon interrupted a specific active Codex Turn
+PASS: active real Codex task cancellation persists and settles
+PASS: real stalled Codex honors the Run deadline and clears the cgroup
+PASS: Codex Turn completed and budget overshoot persisted independently; no second Turn
+PASS: abrupt App Server loss quarantines the real Run and preserves its lease
+PASS: real runner spawn evidence failure clears the process scope before any Turn and retains the lease
+PASS: failure before durable Turn creation does not reach the model and keeps the lease
+PASS: dirty evidence blocks reconciliation; verified clean baseline and explicit decision allow a new Execution
+PASS: real tool effect persists after injected SQLite completion failure; lease remains held
+PASS: separate release-daemon unit proved scope cleanup, preserved history and explicitly released the lease
+PASS: SIGKILL of daemon with real Codex in active Turn, scope cleanup, uncertain lease retained
+Finished with result: success
+
+Workflow
+PASS: TOML validation, published revisions, diagnostics, immutable Agent pins, revocation and service restart
+PASS: trusted Integration produced a fixed-OID candidate without changing source refs
+PASS: branch writers receive separate provisioned Worktrees on the formal scheduler
+PASS: restart preserves paused branch reservations; cancelling settles them without dispatching Git
+PASS: Release daemon, four real Codex Runs including two simultaneous writers, scoped tools, durable gate across restart and local SSE
+PASS: conflicting Git changes block the gate and preserve both source commits and Integration checkout
+PASS: operator conflict lease survives SIGKILL, rejects stale revision and symlink, and publishes fresh resolved candidate
+PASS: explicit selective retry reuses the attested plan and reruns candidate validation
+PASS: serial_review validates the plan, executes a Git check and runs real Codex review on the same candidate
+PASS: explicit selective retry reuses the attested plan and reruns candidate validation
+PASS: parallel_review validates the plan, executes a Git check and runs real Codex review on the same candidate
+PASS: isolated project recipes, required and optional results, timeout, binary file transfer and candidate-bound approval
+PASS: SIGKILL after mounted output write leaves no published file artifact and blocks retry
+PASS: file settlement SQL abort rolls back the report, node completion, artifact and downstream dispatch
+PASS: daemon SIGKILL during a real Workflow Turn preserves uncertainty and lease, blocks downstream and retry
+PASS: real parallel partial SIGKILL preserves successful commit artifact, uncertain sibling lease and pending Integration
+PASS: daemon SIGKILL with two active Codex scopes retains both write leases
+Finished with result: success
+
+Reviewer
+PASS: partial requests from slow clients do not block a separate IPC connection
+PASS: real Codex tool, file and model/tool network separation, process exit and lease release
+PASS: Release daemon, real Codex inline review, readonly mounted frozen commit and validated finding
+Finished with result: success
+
+Pinned 0.174.0 and 0.175.0 stdio
+codex-cli 0.174.0
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 62 filtered out; finished in 1.41s
+Finished with result: success
+codex-cli 0.175.0
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 62 filtered out; finished in 1.13s
+Finished with result: success
+
+Installed binary, local fixture
+PASS: partial requests from slow clients do not block a separate IPC connection
+PASS: real Codex tool, file and model/tool network separation, process exit and lease release
+PASS: Release daemon, real Codex inline review, readonly mounted frozen commit and validated finding
+Finished with result: success
+
+Installed binary, native GUI
+PASS real daemon response reordered across two Project selections
+PASS duplicate click and mode switching do not resubmit a committed draft
+PASS a competing task revision preserves local draft text and the accepted daemon state
+PASS fixed 150% X11 scale: titlebar hits and terminal input
+PASS fixed 100% X11 scale: titlebar hits and terminal input
+PASS fixed 125% X11 scale: titlebar hits and terminal input
+PASS fixed 200% X11 scale: titlebar hits and terminal input
+PASS native modes, terminal identity and output, independent palette, project registration, draft, Worktree navigation, locale and offline terminal
+
+System dpkg -i: exit 0. dpkg --audit and dpkg -V wmcterm: no discrepancies.
+Installed files compared byte for byte to the candidate. Kernel-sealed Bubblewrap 0.13.1 passed the tool-isolation fixture.
+Direct PrivateUsers fixture on the packaged root-owned runtime reported sandbox_runtime_unsafe_identity. The same bytes were mapped read-only under the fixture UID for the passing repeat. The real host check passed the installed runtime probe.
+Service remains inactive with default ExecStart and no dispatch drop-in. No production dispatch or model endpoint used.
+Existing database and offline backup integrity_check: ok. Project, Task, Execution and Run counts agree.

@@ -480,3 +480,9 @@ M1–M4 已获阶段验收。M5 代码收口、本地候选构建、工程回归
 后台 Codex 的新验收基线为 0.175.0，保留 0.174.0。账户命令和 Launcher 探测原生可执行文件的实际版本，App Server `initialize` 的版本必须与探测相同。未经验证的版本和探测后版本漂移会被拒绝。0.175.0 生成的 Schema 更新了默认审批路由的说明，可能为符合条件的 OpenAI 会话选择 `auto_review`。wmcterm 已显式请求并核验 `approvalsReviewer: user`，继续检查命名权限、网络和工作区范围。`thread/resume` 和 `turn/start` 的相关环境选择描述也发生变化，本实现沿用既有单工作区配置。其余新增 API 如 thread sample 文本增量不用于 wmcterm 后台编排。[生成 Schema 差异](benchmarks/gui-m5-codex-0.175.0-schema.txt)。
 
 正式 Release daemon 使用与生产共享的隔离启动路径，在临时委托单元中用真实 0.175.0 和本机 SSE 验证单 Agent 工具与改文件、受限审批和输入、中断与继续、Token 与 Transcript、双 Implementer、只读 Reviewer、候选绑定 Test Recipe、异常退出与不确定写租约。生产认证及 HTTPS 路由沿用历史验收，本轮验证使用隔离的合成认证和回环模型响应。Bubblewrap 0.13.1 的身份校验与密封执行保持生效。SQLite schema 10、生产后台派发默认关闭和每专用 ChatGPT 账户一个活动 App Server 的限制保持不变。
+
+#### 实测与本机安装
+
+构建 `96be04f489b2` 的两个 Release 二进制并校验 tar.gz、DEB。fmt、全功能 Clippy 和 Workspace 回归通过，Workspace 为 518 通过、0 失败、4 个默认忽略。两个真实 Codex 协议用例各在 0.174.0 和 0.175.0 运行，覆盖 stdio、独立进程恢复线程和只读 Reviewer。其余两项默认忽略用例沿用既有 cgroup 专项实测。GUI 与渲染源文件保持原版，沿用既有物理 GPU 配对证据。[实测记录](benchmarks/gui-m5-codex-0.175.0-regression.txt)。
+
+2026-12-09 完成系统 Debian 同版覆盖安装。安装前验证原 DEB 与三个现用二进制逐字节相同，通过正式离线备份接口备份 Schema 10。安装后 `dpkg --audit` 与 `dpkg -V wmcterm` 均无差异，验证 `/usr/bin` 的实际二进制、桌面入口及服务定义。使用实际安装程序完成原生 Project、终端、乱序响应、重复提交与草稿冲突回归。正式安装的 daemon 在专用回环 SSE 单元通过 Runner 和只读 Reviewer。该单元的 `PrivateUsers` 会把系统 root 文件映射为未映射用户，测试将逐字节相同的 Bubblewrap 只读挂载为测试用户所有。普通宿主环境直接验证系统安装的密封运行时，生产诊断保持关闭。原用户 daemon 保持停止，用户数据与凭据保留。备份和回滚位置记录在本机私有目录。
