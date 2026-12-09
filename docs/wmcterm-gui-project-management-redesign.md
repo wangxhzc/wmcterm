@@ -393,7 +393,7 @@ M1/M2 `04d4aa9`、M3 `2daa298` 和 M4 `b5d775d` 为本轮基线，M5 候选产�
 | M4 运维与 Codex | 独立 Runtime Control 和 Codex Connection | 保留全局运维导航。测试针对临时服务检查生产状态、Scheduler 暂停和恢复、离线状态、配置保存和 GUI 重开。 |
 | M5 回归与候选构建 | 全部正式页签、原生命令、局部对话框 | 清理项目业务与命令面板显示状态的耦合。保留执行投影中的共用业务动作及短表单。保留本地候选、实机采样、截图及下列验收记录。 |
 
-M5 没有新增或改名 RPC，也没有新增数据库迁移。最小后端契约仍为 [M3 执行历史](agent-orchestration-api.md#project-gui-m3-执行历史)和 [M4 定义与运行管理](agent-orchestration-api.md#project-gui-m4-定义与运行管理)。`project.navigate` 的动作标识保留；行为为跳转到项目概览。Execution 明细、选项与提交继续复用 `orchestration_browser` 的 RPC 构建。已提交写操作持续追踪原目标、参数、revision 和幂等键。读取以 generation 过滤，实测在代理中延迟 A 项目的真实 `project.get` 回执，B 项目的回执先到达，A 回执到达后界面仍显示 B。Run 自动跟随的真实 `run.transcript` 读请求在 Workspace 隐藏期间停发，返回 Project 后恢复。
+M5 没有新增或改名 RPC，也没有新增数据库迁移。最小后端契约仍为 [M3 执行历史](agent-orchestration-api.md#project-gui-m3-执行历史)和 [M4 定义与运行管理](agent-orchestration-api.md#project-gui-m4-定义与运行管理)。`project.navigate` 的动作标识保留；行为为跳转到项目概览。Execution 明细、选项与提交继续复用 `orchestration_browser` 的 RPC 构建。已提交写操作持续追踪原目标、参数、revision 和幂等键。读取以 generation 过滤，实测在代理中延迟 A 项目的真实 `project.get` 回执，B 项目的回执先到达，A 回执到达后界面仍显示 B。另扣留已提交 `task.create` 的真实回执，重复点击并切换模式只向 daemon 提交一次。用另一客户端更新同一草稿后，旧 revision 提交被拒绝，GUI 保留未提交标题和冲突原因。Run 自动跟随的真实 `run.transcript` 读请求在 Workspace 隐藏期间停发，返回 Project 后恢复。
 
 ### 工程回归与证据
 
@@ -421,6 +421,24 @@ M5 没有新增或改名 RPC，也没有新增数据库迁移。最小后端契�
 
 M2 的 2.925/2.809 ms、M3 的 +20.95%、M4 的 1.416/2.320/1.138/1.421 ms 均继续保留。M2–M4 的模式切换包含终端隐藏时段，M4 定义目录及 Runtime 是单窗口专项。它们仍用于诊断，不参与 M5 两轮数值计算。固定 P2 `7148912` 的 7.421 ms 对照继续适用，P3 原 2.496 ms 门槛历次失败记录保持原样。[M2 原始数据](benchmarks/gui-m2-mode-switch.json) · [M3 原始数据](benchmarks/gui-m3-execution.json) · [M4 原始数据](benchmarks/gui-m4-management.json) · [M5 原始帧及配对数据](benchmarks/gui-m5-paired.json) · [M5 定义和 Runtime 诊断](benchmarks/gui-m5-management-diagnostic.json)。
 
+### 长期稳定性专项
+
+Release GUI 与独立 Release daemon 完成 60 分钟有界混合运行，采集 120 组资源样本。8 个窗口持续接收终端和编排状态，驱动 240 次模式切换和 120 次缩放。每轮循环驱动 Diff 滚动、Review 激活、Runtime 刷新和定义目录切换。在第 4 个周期重启隔离 daemon，确认实例 ID 变更后仍能读取原 Execution。额外启动 10 个双节点工作流，20 个 Codex Runner 中 18 个完成。末批两条 Run 在启动阶段进入 `uncertain`，原因码为 `runner_start_unverified`。20 条均有空作用域证据，两条异常 Run 的写租约继续保留至隔离环境清理。
+
+| 观测项 | 结果 |
+| --- | --- |
+| PTY 输出 | 每秒 180 行。含前后测量缓冲期在内，逐行校验 668,700 行序列完整。Project 隐藏时的实际 VT 输出已通过单独交互回归。 |
+| Transcript | 初始两路各 1,500 条，9 个成功进入执行的额外工作流共 27,000 条输出事件持久化；两条启动失败的 Run 均为 0 条输出。独立真实 RPC 计数验证隐藏 Run 时自动跟随停发，显示后恢复。 |
+| GUI 累计 RSS | 首次 865.2 MiB，峰值 1005.9 MiB，末 10 样本中位 983.8 MiB，末次 983.8 MiB。 |
+| GUI 线程及 FD | 线程首次／末次／峰值 113／113／116，FD 首次／末次／峰值 200／200／205，以 8 个进程合计。 |
+| daemon RSS、线程及 FD | RSS 范围 10.1–15.0 MiB。线程峰值 12、末次 4，FD 峰值 14、末次 8。 |
+| 进程组采样占用 | 8 个 GUI 合计约 23.1% 单核 CPU 与 2.6% DRM engine。daemon 约 7.1% 单核 CPU，按重启前后两个 PID 分段统计。 |
+| 收尾 | 测试专用 unit 退出，临时 daemon 及 GUI 生命周期结束，隔离数据和 Socket 随测试目录回收。 |
+
+最初执行的 Codex 版本为 0.174.0，宿主安装路径在长测中更新为 0.175.0。在全新临时项目中使用已更新路径复验时，Runner 启动故障再次出现。两个长测失败的持久记录各含退出码 1、157 字节 stderr 长度、空作用域及租约保留证据。原始 stderr 文本未落库，失败保留在验收结果中。将 SHA-256 为 `3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f` 的 Codex 0.174.0 副本只读映射到独立测试单元后，并行 Runner、固定 OID 汇合、Reviewer 和故障恢复的本机 SSE 复验通过。系统安装路径保持现状。[启动故障原始记录](benchmarks/gui-m5-soak-startup-failures.json)。
+
+GUI RSS 在暖机期增长，末段样本趋稳，线程及 FD 随任务波动后回落。资源结论限定为本次有界负载。仪表记录驱动动作和实际观察到的输出，Run 隐藏轮询使用独立请求计数回归。[资源原始采样](benchmarks/gui-m5-soak.json) · [附加工作流输出计数](benchmarks/gui-m5-soak-transcript.json) · [资源汇总](benchmarks/gui-m5-soak-summary.json)。
+
 ### DPI、截图及候选安装
 
 当前 Ubuntu 桌面只启用了 `HDMI-1`。内核同时探测到 HDMI 与 DP 连接。固定 X11 100%、125%、150%、200% 的标题栏点击和终端回执已实测，150% 另覆盖执行、Gate、定义和运维页面。通过 `project-ui-smoke.py --live-x11-dpi physical`，在独立 Mutter/Xwayland 和实际 Intel Vulkan Adapter 上改变运行中 X11 的 `Xft.dpi`，验证窗口宽度按 800→1200→800 变化，切回 Workspace 后 Surface ID 和终端输入保持。Xvfb 上也复验相同变化。独立 Xwayland 内使用临时 Openbox 验证拖动与双击最大化、还原。真实跨两个不同缩放比例的物理输出移动窗口仍待补验。双屏复验应检查热切换后的命中、IME、Diff、DAG、字符网格与捕获释放。
@@ -436,16 +454,21 @@ M2 的 2.925/2.809 ms、M3 的 +20.95%、M4 的 1.416/2.320/1.138/1.421 ms 均�
 
 ### 复验命令
 
-性能二进制旁放置已校验的产品用 `wmcterm-bwrap`。在具备物理 GPU、Mutter/Xwayland 和用户级 CPU、Memory、PIDs 委派的 Ubuntu 22.04 上，用以下命令启动专用单元。`CODEX_0174_BIN` 指向原生 Codex 0.174.0 可执行文件。仅使用脚本生成的临时仓库和本机 SSE。
+性能二进制旁放置已校验的产品用 `wmcterm-bwrap`。在具备物理 GPU、Mutter/Xwayland 和用户级 CPU、Memory、PIDs 委派的 Ubuntu 22.04 上，用以下命令启动专用单元。`CODEX_INSTALLED_BIN` 指向 Launcher 认可的 `/usr` 下安装路径，`CODEX_0174_FIXTURE` 指向预先校验版本及摘要的独立文件。私有挂载命名空间将固定附件只读映射到测试单元的安装路径。模型通信使用脚本生成的临时仓库和本机 SSE。
 
 ```bash
 unit=wmcterm-verify-m5-$(date +%s).service
 systemd-run --user --slice=-.slice --wait --pipe --collect --unit="$unit" \
   -p 'Delegate=cpu memory pids' -p PrivateUsers=yes -p PrivateNetwork=yes \
   -p KillMode=control-group -p RuntimeMaxSec=3900s \
+  -p "BindReadOnlyPaths=$CODEX_0174_FIXTURE:$CODEX_INSTALLED_BIN" \
   --setenv=WMCTERM_M5_GPU=1 --setenv=WMCTERM_M5_SOAK_SECONDS=3600 \
   --setenv=WMCTERM_M5_COMMIT="$(git rev-parse HEAD)" \
   python3 -Bu "$PWD/scripts/orchestration-runtime-smoke.py" \
   --cli "$WMCTERM_RELEASE_BIN" --daemon "$WMCTERMD_RELEASE_BIN" \
-  --codex "$CODEX_0174_BIN" --unit "$unit" --gpu-report /tmp/wmcterm-m5-paired.json
+  --codex "$CODEX_INSTALLED_BIN" --unit "$unit" --gpu-report /tmp/wmcterm-m5-paired.json
 ```
+
+### 结项状态
+
+M1–M4 已获阶段验收。M5 代码收口、本地候选构建、工程回归、物理 GPU 配对、60 分钟 GUI 有界运行及单显示器实时 DPI 验证已完成。长测末批因宿主 Codex 安装版本漂移出现启动失败，完整无中断长测仍需在固定的 Codex 0.174.0 路径复验。当前物理桌面只有一个启用的显示输出，跨两个不同 DPI 物理显示器的热切换待验收或由用户确认例外。M1–M5 全部验收尚未签结。

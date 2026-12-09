@@ -164,7 +164,7 @@ def exercise(args, root, desktop=None):
             proxy.daemon_threads = True
             proxy.upstream = socket
             proxy.observe = observe
-            proxy.delayed_project = None
+            proxy.should_hold = lambda request: False
             threading.Thread(target=proxy.serve_forever, daemon=True).start()
         project = cli("project", "register", root / "repo", "Execution fixture")
         other = cli("project", "register", root / "repo-other", "Other project")

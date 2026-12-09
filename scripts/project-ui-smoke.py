@@ -39,9 +39,7 @@ class DelayedReply(socketserver.StreamRequestHandler):
                         reply = upstream.readline()
                         request = json.loads(frame)
                         self.server.observe(request["method"])
-                        if (request["method"] == "project.get"
-                                and request["params"].get("project_id") == self.server.delayed_project
-                                and not self.server.held.is_set()):
+                        if self.server.should_hold(request) and not self.server.held.is_set():
                             self.server.held.set()
                             if self.server.release.wait(15):
                                 self.wfile.write(reply)
@@ -149,7 +147,7 @@ def exercise(root, args):
             proxy.daemon_threads = True
             proxy.upstream = root / "daemon/daemon.sock"
             proxy.observe = lambda method: None
-            proxy.delayed_project = None
+            proxy.should_hold = lambda request: False
             proxy.held, proxy.release, proxy.delivered = (threading.Event() for _ in range(3))
             threading.Thread(target=proxy.serve_forever, daemon=True).start()
             gui_env["WMCTERMD_DATA_DIR"] = str(proxy_dir)
@@ -228,7 +226,8 @@ def exercise(root, args):
                                                text=True, stderr=subprocess.DEVNULL)
                 return "External checkout" in text
 
-            proxy.delayed_project = project["id"]
+            proxy.should_hold = lambda request: (request["method"] == "project.get"
+                                                 and request["params"].get("project_id") == project["id"])
             click(70, own_y)
             assert proxy.held.wait(7), "fixture did not intercept original project detail"
             click(70, external_y)
@@ -251,14 +250,60 @@ def exercise(root, args):
         enter("Second line")
         time.sleep(0.3)
         capture("06-draft-en")
-        click(827, 396)
+        if proxy:
+            calls = []
+            proxy.observe = calls.append
+            proxy.should_hold = lambda request: (request["method"] == "task.create"
+                                                 and request["params"].get("title") == "GUI draft")
+            for event in (proxy.held, proxy.release, proxy.delivered):
+                event.clear()
+            click(827, 396)
+            assert proxy.held.wait(7), "fixture did not hold the committed draft response"
+            click(827, 396)
+            click(79, 20)
+            click(172, 20)
+            assert calls.count("task.create") == 1, calls
+            proxy.release.set()
+            assert proxy.delivered.wait(7), "fixture did not return the committed draft response"
+            print("PASS duplicate click and mode switching do not resubmit a committed draft")
+        else:
+            click(827, 396)
 
         def drafts():
             return rpc("task.list", project_id=project["id"], state="draft")["items"]
         until(lambda: any(item["title"] == "GUI draft" for item in drafts()))
+        assert sum(item["title"] == "GUI draft" for item in drafts()) == 1
         draft = next(item for item in drafts() if item["title"] == "GUI draft")
         assert rpc("task.get", task_id=draft["id"])["spec"] == "First line\nSecond line"
-        click(966, 396)
+        if args.reply_reordering:
+            time.sleep(.5)
+            click(880, 221)
+            keys("ctrl+a")
+            enter("Unsaved local title")
+            external_update = mutate("task.update", task_id=draft["id"], expected_revision=draft["revision"],
+                                     title="Saved in second client", spec="First line\nSecond line", priority=3)
+            click(827, 396)
+            draft_image = root / "draft-conflict.png"
+
+            def draft_conflict_visible():
+                subprocess.run(["import", "-window", window, draft_image], env=gui_env, check=True)
+                image = subprocess.check_output(["convert", draft_image, "-negate", "-auto-level",
+                                                 "-resize", "200%", "png:-"])
+                words = subprocess.check_output(["tesseract", "stdin", "stdout", "--psm", "11"],
+                                                input=image, stderr=subprocess.DEVNULL).decode().casefold()
+                return "unsaved local title" in words and "revision_conflict" in words
+
+            try:
+                until(draft_conflict_visible)
+            except AssertionError:
+                capture("failed-draft-conflict")
+                raise
+            read_back = rpc("task.get", task_id=draft["id"])
+            assert read_back["revision"] == external_update["revision"]
+            assert read_back["title"] == "Saved in second client"
+            capture("22-task-draft-revision-conflict-en")
+            print("PASS a competing task revision preserves local draft text and the accepted daemon state")
+        click(966, 456 if args.reply_reordering else 396)
         until(lambda: "wmcterm_view Task and execution" in logs.read_text())
         capture("14-task-execution-compatibility-en")
         click(390, 119)

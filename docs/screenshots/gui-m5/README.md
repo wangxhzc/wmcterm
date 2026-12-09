@@ -7,7 +7,7 @@
 | 页面 | 截图 |
 | --- | --- |
 | 主窗口和 Project | [Workspace](project/01-workspace-en.png) · [概览](project/02-project-overview-en.png) · [独立命令面板](project/03-project-command-palette-en.png) · [中文 Project](project/12-project-overview-zh-CN.png) |
-| 日常管理 | [注册](project/04-registration-en.png) · [设置](project/10-project-settings-en.png) · [任务](project/05-task-list-en.png) · [草稿](project/06-draft-en.png) · [Worktree](project/07-worktrees-en.png) |
+| 日常管理 | [注册](project/04-registration-en.png) · [设置](project/10-project-settings-en.png) · [任务](project/05-task-list-en.png) · [草稿](project/06-draft-en.png) · [修订冲突](project/22-task-draft-revision-conflict-en.png) · [Worktree](project/07-worktrees-en.png) |
 | 执行 | [历史](execution/01-execution-history.png) · [DAG](execution/02-workflow-dag.png) · [节点](execution/03-workflow-node.png) · [Run 与 Transcript](execution/04-run-transcript.png) · [测试报告](execution/15-candidate-test-artifact.png) · [二进制文件工件](execution/17-binary-file-artifact.png) · [Codex 待审批](execution/16-codex-pending-approval.png) |
 | 审查 | [Unified](execution/09-unified-patch.png) · [Side-by-side](execution/10-side-by-side-patch.png) · [Review](execution/07-review.png) · [Gate](execution/06-human-gate.png) · [选择性重跑](execution/11-selective-retry-preview.png) |
 | 定义与运维 | [Agent](management/01-agent-effective-preview.png) · [Workflow](management/03-workflow-compiled-dag.png) · [Test Recipe](management/05-test-recipe-preview.png) · [Schedule](management/07-schedule-preview.png) · [Runtime](management/12-runtime-control-restored.png) · [Codex 连接](management/11-codex-connection.png) |

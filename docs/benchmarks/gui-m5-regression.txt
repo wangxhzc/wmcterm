@@ -159,3 +159,13 @@ PASS drag, double-click maximize/restore, and live DPI on Intel UHD 730 Vulkan i
 Release native input: input-protocol-smoke.py --compose --clipboard
 PASS custom X11 Compose commits CJK to the active PTY, system clipboard receives actual terminal selection, and bracketed paste preserves UTF-8.
 PASS terminal mouse reports and release, focus restore, and suppression of terminal input in Project.
+
+Additional Release Project write observations:
+PASS a delayed committed task.create followed by repeat click and mode switches produces exactly one forwarded write and one visible draft.
+PASS a competing Task revision returns revision_conflict and preserves the user's unsubmitted draft title and the accepted daemon state.
+
+Long-run startup investigation:
+The installed native Codex path used at startup reported 0.174.0. The file for that same path was replaced during the run and reported 0.175.0 afterward. A fresh isolated workflow on the replaced path failed to dispatch its first Run.
+Pinned Codex 0.174.0 native binary SHA-256: 3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f.
+The exact binary was extracted from the npm cache with digest verification. The test user unit used BindReadOnlyPaths so the normal acceptance Launcher still used its trusted /usr path within the private namespace. The installed file was unchanged by the recheck.
+PASS fresh fixture with mapped 0.174.0: independent parallel runners, fixed-OID Integration, real local SSE Review, test recipes and binary artifacts, and cross-process failure scenarios.
