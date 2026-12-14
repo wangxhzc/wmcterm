@@ -197,7 +197,7 @@ impl PtySession {
         })
     }
 
-    #[allow(deprecated)] // Keep fetch_update available on Rust 1.90.
+    #[allow(deprecated)] // Keep fetch_update available on Rust 1.95.
     pub fn send(&self, command: PtyCommand) -> Result<(), flume::SendError<PtyCommand>> {
         if matches!(command, PtyCommand::Shutdown) {
             self.stopped.store(true, Ordering::Release);

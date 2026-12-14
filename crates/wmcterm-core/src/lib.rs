@@ -1122,31 +1122,6 @@ impl Default for ActionRegistry {
         Self {
             actions: vec![
                 BuiltinAction {
-                    id: "orchestration.tasks",
-                    title: "Open Project Tasks",
-                    command: || AppCommand::App(AppAction::CommandPalette),
-                },
-                BuiltinAction {
-                    id: "orchestration.codex_setup",
-                    title: "Background Codex Setup",
-                    command: || AppCommand::App(AppAction::CommandPalette),
-                },
-                BuiltinAction {
-                    id: "orchestration.diff.toggle_layout",
-                    title: "Toggle Diff Layout",
-                    command: || AppCommand::App(AppAction::CommandPalette),
-                },
-                BuiltinAction {
-                    id: "project.navigate",
-                    title: "Open Registered Project",
-                    command: || AppCommand::App(AppAction::CommandPalette),
-                },
-                BuiltinAction {
-                    id: "project.register_directory",
-                    title: "Register Current Workspace as Project",
-                    command: || AppCommand::App(AppAction::CommandPalette),
-                },
-                BuiltinAction {
                     id: "workspace.new",
                     title: "New Workspace",
                     command: || {
@@ -1353,7 +1328,12 @@ impl Default for ActionRegistry {
                 },
                 BuiltinAction {
                     id: "settings.open",
-                    title: "Open Settings",
+                    title: "Application Settings",
+                    command: || AppCommand::App(AppAction::CommandPalette),
+                },
+                BuiltinAction {
+                    id: "settings.edit_file",
+                    title: "Edit config.toml",
                     command: || AppCommand::App(AppAction::CommandPalette),
                 },
                 BuiltinAction {

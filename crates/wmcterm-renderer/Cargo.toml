@@ -6,6 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+egui.workspace = true
+egui-wgpu.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
 glyphon.workspace = true

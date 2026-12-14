@@ -32,23 +32,24 @@ pub(crate) fn titlebar_button_layout(window_width: f32, count: usize) -> Vec<Bou
         .collect()
 }
 
-/// Sidebar control at the leading edge, window and notification controls at
-/// the trailing edge. The returned order matches the titlebar action order.
-pub(crate) fn titlebar_chrome_layout(window_width: f32) -> Vec<Bounds> {
-    let mut bounds = vec![Bounds {
-        x: 0.0,
-        y: 0.0,
-        width: 40.0,
-        height: 40.0,
-    }];
-    bounds.extend(titlebar_button_layout(window_width, 4));
+fn titlebar_chrome_layout(width: f32, trailing: usize) -> Vec<Bounds> {
+    let size = (width / (trailing + 5) as f32).min(40.0);
+    let mut bounds = Vec::with_capacity(trailing);
+    for i in (1..=trailing).rev() {
+        bounds.push(Bounds {
+            x: width - size * i as f32,
+            y: 0.,
+            width: size,
+            height: 40.,
+        });
+    }
     bounds
 }
 
 #[derive(Debug)]
 pub(crate) struct TitlebarLayout {
     pub chrome: Vec<Bounds>,
-    pub modes: [Bounds; 2],
+    pub workspace: Bounds,
     pub command: Bounds,
 }
 
@@ -63,56 +64,27 @@ impl TitlebarLayout {
             && !self
                 .chrome
                 .iter()
-                .chain(&self.modes)
+                .chain([&self.workspace])
                 .chain([&self.command])
                 .any(|area| area.contains(x, y))
     }
 }
 
-pub(crate) fn titlebar_layout(width: f32, labels: [&str; 2]) -> TitlebarLayout {
-    let chrome = if width >= 360.0 {
-        titlebar_chrome_layout(width)
-    } else {
-        (0..5)
-            .map(|i| Bounds {
-                x: if i == 0 {
-                    0.0
-                } else {
-                    width - (5 - i) as f32 * width / 9.0
-                },
-                y: 0.0,
-                width: width / 9.0,
-                height: 40.0,
-            })
-            .collect()
+pub(crate) fn titlebar_layout(width: f32, trailing: usize) -> TitlebarLayout {
+    let chrome = titlebar_chrome_layout(width, trailing);
+    let right = chrome.first().map_or(width, |b| b.x);
+    let x = chrome.first().map_or(width.min(40.), |button| button.width);
+    let workspace = Bounds {
+        x: 0.,
+        y: 0.,
+        width: x,
+        height: 40.,
     };
-    let right = chrome[1].x;
-    let left = chrome[0].width;
-    let mut x = left;
-    let available = (right - left).max(0.0);
-    let desired = labels.map(|label| display_width(label) as f32 * 8.4 + 24.0);
-    let mode_budget = (available - 30.0).max(available * 0.55);
-    let scale = (mode_budget / desired.iter().sum::<f32>()).min(1.0);
-    let modes = desired.map(|desired| {
-        let width = desired * scale;
-        let bounds = Bounds {
-            x,
-            y: 0.0,
-            width,
-            height: 40.0,
-        };
-        x += width;
-        bounds
-    });
     let gap = ((right - x) / 6.0).clamp(0.0, 20.0);
     let command_min_x = x + gap;
     let command_max_x = (right - gap).max(command_min_x);
     let width_available = command_max_x - command_min_x;
-    let command_width = if width_available < 138.0 {
-        width_available.min(42.0)
-    } else {
-        width_available.min(456.0)
-    };
+    let command_width = width_available.min(456.0);
     let command = Bounds {
         x: ((width - command_width) / 2.0).clamp(
             command_min_x,
@@ -124,7 +96,7 @@ pub(crate) fn titlebar_layout(width: f32, labels: [&str; 2]) -> TitlebarLayout {
     };
     TitlebarLayout {
         chrome,
-        modes,
+        workspace,
         command,
     }
 }
@@ -144,26 +116,6 @@ pub(crate) fn sidebar_edge_bounds(width: f32, height: f32, thickness: f32) -> Bo
         width: thickness,
         height: (height - top).max(0.0),
     }
-}
-
-pub(crate) fn centered_text_left(bounds: Bounds, text: &str, font_size: f32) -> f32 {
-    let text_width = display_width(text) as f32 * font_size * 0.6;
-    bounds.x + ((bounds.width - text_width) / 2.0).max(0.0)
-}
-
-pub(crate) fn centered_truncated_text_left(
-    bounds: Bounds,
-    text: &str,
-    font_size: f32,
-) -> (String, f32) {
-    if font_size <= 0.0 {
-        return (text.to_owned(), centered_text_left(bounds, text, 1.0));
-    }
-    let inner_width = (bounds.width - 8.0).max(font_size * 0.6);
-    let max_columns = (inner_width / (font_size * 0.6)).floor().max(1.0) as usize;
-    let visible = truncate_display_width(text, max_columns);
-    let left = centered_text_left(bounds, &visible, font_size);
-    (visible, left)
 }
 
 pub(crate) fn scroll_selection(index: usize, len: usize, delta: isize) -> usize {
@@ -450,7 +402,7 @@ pub(crate) fn notification_row_at(
 
 /// Position a compact pointer-anchored menu without allowing it to escape the
 /// window. The same bounds are used for drawing and hit testing.
-/// Match the 15px monospace menu text and its 14px horizontal insets.
+/// Reserve padding on both sides of the longest localized caption.
 pub(crate) fn context_menu_width(labels: &[&str]) -> f32 {
     let columns = labels
         .iter()
@@ -610,30 +562,6 @@ pub(crate) fn truncate_display_width(text: &str, max_columns: usize) -> String {
     result
 }
 
-pub(crate) fn truncate_display_width_start(text: &str, max_columns: usize) -> String {
-    if UnicodeWidthStr::width(text) <= max_columns {
-        return text.to_owned();
-    }
-    if max_columns == 0 {
-        return String::new();
-    }
-    if max_columns == 1 {
-        return "…".into();
-    }
-    let mut suffix = Vec::new();
-    let mut width = 1;
-    for character in text.chars().rev() {
-        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
-        if width + character_width > max_columns {
-            break;
-        }
-        suffix.push(character);
-        width += character_width;
-    }
-    suffix.reverse();
-    format!("…{}", suffix.into_iter().collect::<String>())
-}
-
 pub(crate) fn display_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
@@ -689,13 +617,6 @@ pub(crate) fn notification_preview(
     visible
 }
 
-/// Build the exact monospace label rendered in a surface tab. Titles are
-/// bounded by display columns so CJK and Latin labels consume equal geometry.
-#[cfg(test)]
-fn surface_tab_label(title: &str, index: usize, agent: bool) -> String {
-    format!("{} {}", surface_tab_title(title, agent), index + 1)
-}
-
 /// Keep an Agent's transient braille spinner in a fixed two-column slot. The
 /// slot remains reserved between frames (and while idle), so OSC title changes
 /// do not resize the tab or displace the stable title.
@@ -707,36 +628,6 @@ pub(crate) fn surface_tab_title(title: &str, agent: bool) -> String {
     } else {
         stable.to_owned()
     }
-}
-
-/// Fit the title to the tab's current text bounds before it reaches the text
-/// shaper. This prevents a squeezed trailing word from wrapping onto a clipped
-/// second line and leaving the visible first line mostly empty.
-pub(crate) fn surface_tab_visible_title(
-    title: &str,
-    agent: bool,
-    available_width: f32,
-    cell_width: f32,
-) -> String {
-    // Widths are assembled from the same fractional cell width used here, but
-    // f32 round-off can leave an exact fit infinitesimally below an integer.
-    // Keep a tiny column-space tolerance so a complete final character is not
-    // unnecessarily replaced by an ellipsis.
-    let max_columns = (available_width / cell_width.max(1.0) + 0.001)
-        .floor()
-        .max(1.0) as usize;
-    truncate_display_width(&surface_tab_title(title, agent), max_columns)
-}
-
-/// Preserve the visible spacing while preventing a title's final word from
-/// wrapping onto a clipped second line in glyphon's bounded text buffer.
-pub(crate) fn surface_tab_render_title(
-    title: &str,
-    agent: bool,
-    available_width: f32,
-    cell_width: f32,
-) -> String {
-    surface_tab_visible_title(title, agent, available_width, cell_width).replace(' ', "\u{a0}")
 }
 
 fn split_agent_spinner(title: &str) -> (Option<char>, &str) {
@@ -819,11 +710,21 @@ pub(crate) struct SidebarRow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SidebarLayout {
+    pub viewport: Bounds,
     pub rows: Vec<SidebarRow>,
     pub scrollbar: Option<(Bounds, Bounds)>,
     pub new_workspace: Bounds,
     pub scroll: usize,
     pub max_scroll: usize,
+}
+
+impl SidebarLayout {
+    pub fn row_at(&self, x: f32, y: f32) -> Option<&SidebarRow> {
+        if !self.viewport.contains(x, y) {
+            return None;
+        }
+        self.rows.iter().find(|row| row.bounds.contains(x, y))
+    }
 }
 
 /// Lay out the scrollable workspace rows and the fixed creation affordance.
@@ -839,16 +740,8 @@ pub(crate) fn sidebar_layout(
     // footer. The rail and intermediate workspace rows use the full viewport.
     let trailing_space = 32.0;
     let available = (height - rows_top).max(1.0);
-    let mut max_scroll = row_heights.len();
-    let mut tail_height = trailing_space;
-    while max_scroll > 0 {
-        let candidate = row_heights[max_scroll - 1].max(1.0);
-        if max_scroll < row_heights.len() && tail_height + candidate > available {
-            break;
-        }
-        max_scroll -= 1;
-        tail_height += candidate;
-    }
+    let total_height = row_heights.iter().map(|h| h.max(1.)).sum::<f32>() + trailing_space;
+    let max_scroll = (total_height - available).ceil().max(0.) as usize;
     let scroll = requested_scroll.min(max_scroll);
     // Keep the rail separate from both the row content and the outer 5px
     // sidebar resize target. The search/header stays unobstructed.
@@ -859,11 +752,6 @@ pub(crate) fn sidebar_layout(
             width: 8.0,
             height: available,
         };
-        let total_height: f32 = row_heights
-            .iter()
-            .map(|height| height.max(1.0))
-            .sum::<f32>()
-            + trailing_space;
         let thumb_height = (available * available / total_height)
             .max(24.0)
             .min(available);
@@ -880,12 +768,22 @@ pub(crate) fn sidebar_layout(
         width
     };
 
-    let mut top = rows_top;
+    let viewport = Bounds {
+        x: 0.,
+        y: rows_top,
+        width: row_width,
+        height: available,
+    };
+    let mut top = rows_top - scroll as f32;
     let mut rows = Vec::new();
-    for (index, height) in row_heights.iter().copied().enumerate().skip(scroll) {
-        let height = height.max(1.0);
-        if top + height > rows_top + available {
+    for (index, height) in row_heights.iter().copied().enumerate() {
+        if top >= rows_top + available || available <= 24. {
             break;
+        }
+        let height = height.max(1.0);
+        if top + height <= rows_top {
+            top += height;
+            continue;
         }
         rows.push(SidebarRow {
             index,
@@ -899,6 +797,7 @@ pub(crate) fn sidebar_layout(
         top += height;
     }
     SidebarLayout {
+        viewport,
         rows,
         scrollbar,
         new_workspace: Bounds {
@@ -1113,7 +1012,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn titlebar_buttons_and_centered_labels_share_the_same_geometry() {
+    fn titlebar_buttons_are_contiguous_and_right_aligned() {
         let buttons = titlebar_button_layout(1000.0, 5);
         assert_eq!(buttons.first().unwrap().x, 800.0);
         assert_eq!(
@@ -1121,29 +1020,15 @@ mod tests {
             1000.0
         );
         assert!(buttons.windows(2).all(|pair| pair[0].x + 40.0 == pair[1].x));
-        assert!((centered_text_left(buttons[0], "×", 16.0) - 815.2).abs() < 0.01);
     }
 
     #[test]
-    fn centered_truncated_text_left_honors_bounds_and_keeps_ellipsis() {
-        let bounds = Bounds {
-            x: 100.0,
-            y: 12.0,
-            width: 44.0,
-            height: 20.0,
-        };
-        let (truncated, left) = centered_truncated_text_left(bounds, "Trust Rule", 12.0);
-        assert!(truncated.ends_with('…'));
-        assert!(display_width(&truncated) <= 6);
-        assert!((left - bounds.x).abs() < 20.0);
-    }
-
-    #[test]
-    fn titlebar_sidebar_is_left_while_window_controls_stay_right() {
-        let buttons = titlebar_chrome_layout(1000.0);
-        assert_eq!(buttons[0].x, 0.0);
-        assert_eq!(buttons[1].x, 840.0);
-        assert_eq!(buttons.last().unwrap().x + 40.0, 1000.0);
+    fn titlebar_workspace_starts_at_left_and_window_controls_stay_right() {
+        let layout = titlebar_layout(1000.0, 4);
+        assert_eq!(layout.workspace.x, 0.0);
+        assert_eq!(layout.workspace.width, layout.chrome[0].width);
+        assert_eq!(layout.chrome[0].x, 840.0);
+        assert_eq!(layout.chrome.last().unwrap().x + 40.0, 1000.0);
     }
 
     #[test]
@@ -1537,10 +1422,6 @@ mod tests {
             UnicodeWidthStr::width(truncate_display_width("中文名", 5).as_str()),
             5
         );
-        assert_eq!(
-            truncate_display_width_start("/very/long/project/path", 12),
-            "…roject/path"
-        );
     }
 
     #[test]
@@ -1552,10 +1433,6 @@ mod tests {
         assert_eq!(surface_tab_title("⠙ 中文终端标题", true), "⠙ 中文终端标题");
         assert_eq!(surface_tab_title("wmcterm", true), "  wmcterm");
         assert_eq!(surface_tab_title("⠋braille-title", false), "⠋braille-title");
-        assert_eq!(
-            surface_tab_label("⠹ fixing tests", 2, true),
-            "⠹ fixing tests 3"
-        );
         assert_eq!(
             surface_tab_width_at("wmcterm", 0, 8.0, true),
             surface_tab_width_at("⠼ wmcterm", 0, 8.0, true)
@@ -1584,10 +1461,6 @@ mod tests {
             ..close
         };
         let (title, _) = surface_tab_text_bounds(tab, Some(close), 0, 7.2);
-        assert_eq!(
-            surface_tab_visible_title(claude_title, true, title.width, 7.2),
-            surface_tab_title(claude_title, true)
-        );
         assert!(
             title.width
                 >= display_width(&surface_tab_title(claude_title, true)) as f32 * 7.2
@@ -1629,7 +1502,6 @@ mod tests {
         );
         let equally_visible = surface_tab_width_at("a title that …", 0, 8.0, false);
         assert!(long > equally_visible);
-        assert_eq!(surface_tab_label("terminal", 0, false), "terminal 1");
         assert_eq!(surface_tab_width_at("tab", 0, 8.0, false), 79.0);
         assert_eq!(
             surface_tab_width_at("终端", 0, 8.0, false),
@@ -1645,31 +1517,6 @@ mod tests {
     }
 
     #[test]
-    fn squeezed_tab_title_is_truncated_before_word_wrapping() {
-        assert_eq!(
-            surface_tab_visible_title("terminal workspace", false, 8.0 * 8.0, 8.0),
-            "termina…"
-        );
-        assert_eq!(
-            display_width(&surface_tab_visible_title(
-                "中文 terminal",
-                false,
-                6.0 * 8.0,
-                8.0,
-            )),
-            6
-        );
-        assert_eq!(
-            surface_tab_visible_title("terminal workspace", false, 24.0 * 8.0, 8.0),
-            "terminal workspace"
-        );
-        let rendered = surface_tab_render_title("* Claude Code", true, 15.0 * 8.0, 8.0);
-        assert_eq!(rendered, "\u{a0}\u{a0}*\u{a0}Claude\u{a0}Code");
-        assert!(!rendered.contains(' '));
-        assert_eq!(display_width(&rendered), 15);
-    }
-
-    #[test]
     fn tab_titles_discard_trailing_terminal_padding() {
         assert_eq!(
             surface_tab_title("Claude Code        ", false),
@@ -1682,10 +1529,6 @@ mod tests {
         assert_eq!(
             surface_tab_title("Claude Code        ", true),
             "  Claude Code"
-        );
-        assert_eq!(
-            surface_tab_visible_title("Claude Code        ", false, 8.0 * 8.0, 8.0),
-            "Claude …"
         );
     }
 
@@ -1781,7 +1624,7 @@ mod tests {
 
     #[test]
     fn sidebar_scroll_clamps_and_uses_the_same_row_rects_for_hits() {
-        let layout = sidebar_layout(240.0, 320.0, &[46.0; 10], 99);
+        let layout = sidebar_layout(240.0, 320.0, &[46.0; 10], usize::MAX);
         assert_eq!(layout.scroll, layout.max_scroll);
         assert_eq!(layout.rows.last().unwrap().index, 9);
         for row in &layout.rows {
@@ -1795,6 +1638,19 @@ mod tests {
         );
         assert_eq!(layout.new_workspace.y, 49.0);
         assert_eq!(layout.new_workspace.x, 200.0);
+    }
+
+    #[test]
+    fn sidebar_clips_partial_rows_and_hit_tests_to_the_viewport() {
+        let layout = sidebar_layout(240., 200., &[48., 67., 86.], 14);
+        assert_eq!(layout.max_scroll, 121);
+        assert_eq!(layout.rows[0].bounds.y, 74.);
+        assert_eq!(layout.rows[2].bounds.y, 189.);
+        assert!(layout.row_at(30., 87.).is_none());
+        assert_eq!(layout.row_at(30., 88.).unwrap().index, 0);
+        assert_eq!(layout.row_at(30., 122.).unwrap().index, 1);
+        assert_eq!(layout.row_at(30., 199.).unwrap().index, 2);
+        assert!(layout.row_at(30., 200.).is_none());
     }
 
     #[test]
@@ -2041,19 +1897,19 @@ mod titlebar_tests {
     use super::*;
 
     #[test]
-    fn titlebar_targets_and_drag_area_stay_disjoint_across_widths_and_locales() {
-        for labels in [["Workspace", "Projects"], ["工作区", "项目"]] {
+    fn titlebar_targets_and_drag_area_stay_disjoint_across_widths_and_button_counts() {
+        for count in [1, 4, 5, 7] {
             for width in 180..2200 {
-                let layout = titlebar_layout(width as f32 + 0.25, labels);
+                let layout = titlebar_layout(width as f32 + 0.25, count);
                 assert!(layout.command.width.is_finite());
                 assert!(layout.command.x >= 0.0);
             }
             for width in [220.0, 360.0, 600.0, 900.0, 1280.0, 1920.0] {
-                let layout = titlebar_layout(width, labels);
+                let layout = titlebar_layout(width, count);
                 let regions: Vec<_> = layout
                     .chrome
                     .iter()
-                    .chain(&layout.modes)
+                    .chain([&layout.workspace])
                     .chain([&layout.command])
                     .collect();
                 for (i, region) in regions.iter().enumerate() {

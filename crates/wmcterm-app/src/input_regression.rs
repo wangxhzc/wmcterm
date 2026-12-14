@@ -100,13 +100,27 @@ pub(super) fn check(app: &mut WmctermApplication, terminal: TerminalId, surface:
     assert_eq!(app.agent_input_edit.as_ref().unwrap().1, 0);
     submit(app, "3");
     assert_eq!(app.agent_input_edit.as_ref().unwrap().1, 1);
-    // Exercise the same preedit/commit handlers as winit IME events.
-    app.update_ime_preedit("zhongwen");
+    // Drive real egui frames without a display, clipboard, or renderer.
+    let ctx = egui::Context::default();
+    editor_frame(&ctx, app, vec![]);
+    let composing = editor_frame(
+        &ctx,
+        app,
+        vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "zhongwen".into(),
+            active_range_chars: None,
+        })],
+    );
+    assert!(composing.platform_output.ime.is_some());
     assert_eq!(app.prompt.as_ref().unwrap().editor.text(), "");
-    assert!(app.prompt.as_ref().unwrap().editor.has_preedit());
-    app.commit_ime_text("中文🙂e\u{301}".into());
+    editor_frame(
+        &ctx,
+        app,
+        vec![egui::Event::Ime(egui::ImeEvent::Commit(
+            "中文🙂e\u{301}".into(),
+        ))],
+    );
     assert_eq!(app.prompt.as_ref().unwrap().editor.text(), "中文🙂e\u{301}");
-    assert!(!app.prompt.as_ref().unwrap().editor.has_preedit());
     app.submit_prompt();
     submit(app, "not-a-boolean");
     assert!(app.prompt.as_ref().unwrap().error.is_some());
@@ -277,4 +291,109 @@ fn check_layout(app: &mut WmctermApplication, surface: SurfaceId) {
     app.agent_input_edit = None;
     app.resolve_agent_request_from_ui(id, AgentApprovalAction::Deny);
     app.scale_factor = 1.0;
+}
+
+pub(super) fn editor_frame(
+    ctx: &egui::Context,
+    app: &mut WmctermApplication,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    let input = egui::RawInput {
+        events,
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        if app.keyboard_overlay_active() {
+            ui.disable();
+        }
+        app.paint_gui_editors(ui);
+    });
+    output.textures_delta.clear();
+    output
+}
+
+#[test]
+fn editor_focus_preserves_unicode_queries_and_isolates_palette_edits() {
+    let mut state = AppState::default();
+    state.workspaces.clear();
+    state.panes.clear();
+    state.surfaces.clear();
+    let mut app = WmctermApplication::new_configured(
+        AppEventProxy::Headless,
+        Config::default(),
+        Some(state),
+        HashMap::new(),
+        HashMap::new(),
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        false,
+    )
+    .unwrap();
+    let ctx = egui::Context::default();
+    editor_frame(&ctx, &mut app, vec![]);
+    app.workspace_search_focused = true;
+    let original = "中文e\u{301}👩‍💻".repeat(50);
+    let output = editor_frame(&ctx, &mut app, vec![egui::Event::Paste(original.clone())]);
+    let ime = output.platform_output.ime.unwrap();
+    assert!(ime.rect.expand(1.).contains(ime.cursor_rect.center()));
+    assert_eq!(app.workspace_search.text(), original);
+
+    app.set_command_palette_visible(true);
+    app.palette_index = 2;
+    editor_frame(&ctx, &mut app, vec![egui::Event::Text("workspace".into())]);
+    assert_eq!(app.palette_query.text(), "workspace");
+    assert_eq!(app.palette_index, 0);
+    assert_eq!(app.workspace_search.text(), original);
+    app.set_command_palette_visible(false);
+    editor_frame(&ctx, &mut app, vec![]);
+
+    let select_all = egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    editor_frame(
+        &ctx,
+        &mut app,
+        vec![select_all, egui::Event::Paste("测试".into())],
+    );
+    assert_eq!(app.workspace_search.text(), "测试");
+    let id = ctx.memory(|m| m.focused()).unwrap();
+    let button = |pos, button, pressed| egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let left = ime.rect.left_center() + egui::vec2(1., 0.);
+    let right = ime.rect.right_center() - egui::vec2(1., 0.);
+    let first = egui::PointerButton::Primary;
+    let second = egui::PointerButton::Secondary;
+    editor_frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::PointerMoved(left), button(left, first, true)],
+    );
+    editor_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(right)]);
+    editor_frame(&ctx, &mut app, vec![button(right, first, false)]);
+    let selected = || {
+        let range = egui::TextEdit::load_state(&ctx, id)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap();
+        range.slice_str("测试")
+    };
+    assert_eq!(selected(), "测试");
+    editor_frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::PointerMoved(left), button(left, second, true)],
+    );
+    editor_frame(&ctx, &mut app, vec![button(left, second, false)]);
+    assert!(egui::Popup::is_any_open(&ctx));
+    assert_eq!(selected(), "测试");
 }

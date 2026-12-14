@@ -1,6 +1,6 @@
 # wmcterm
 
-基于 `libghostty-vt`、`winit`、`wgpu` 和 `glyphon` 构建的 Rust 原生 GPU
+基于 `libghostty-vt`、`winit`、`wgpu`、`glyphon` 和 `egui` 构建的 Rust 原生 GPU
 终端工作区。每个终端表面拥有独立的 PTY/VT actor；UI 接收不可变的渲染快照，
 并合并重绘唤醒。
 
@@ -20,7 +20,7 @@
 - Linux 或 macOS，并已安装 `winit`/`wgpu` 所需的原生依赖。
 - Windows 10 版本 1809（内部版本 17763）或更高版本，包括 Windows 11。
   必须支持 ConPTY；Windows 安装程序和可执行文件都会拒绝更早的系统版本。
-- 从源码构建时需要 Rust 1.90 或更高版本。
+- 从源码构建时需要 Rust 1.95 或更高版本。
 
 在 Windows 上，默认 shell 优先使用已安装的 PowerShell 7（`pwsh.exe`），
 找不到时回退到系统自带的 Windows PowerShell 5.1（`powershell.exe`）。
@@ -54,13 +54,15 @@ cargo run
 - `Ctrl+Shift+W`：关闭活动窗格
 - `Ctrl+Alt+Arrow`：聚焦对应方向的窗格；单独的 `Alt+Arrow` 传给终端程序
 - `Ctrl+1` … `Ctrl+9`：直接切换到指定工作区
-- `Ctrl+Shift+B`：显示或隐藏工作区侧边栏
+- 单击标题栏左侧的侧栏图标或按 `Ctrl+Shift+B` 展开或收起侧栏。
 - `Ctrl+Shift+P`：命令面板（`Up`、`Down`、`Enter`、`Esc`）
 - `Ctrl+Shift+N`：通知中心
 - 在通知中心上滚动鼠标滚轮：浏览更早/更新的通知
 - `Mark all read` / `全部已读`：清除普通未读标记，但不删除通知，也不处理待定的
   Agent 授权请求
 - `Ctrl+Alt+F`：搜索全部终端回滚历史（使用 `Enter`/`Shift+Enter` 导航）；`Ctrl+Alt+G` 查找下一处
+- 工作区搜索、终端搜索、命令面板和重命名输入框支持单击定位、拖动选中和双击选词。
+  右键菜单提供剪切、复制、粘贴和全选。长文本随光标水平滚动。
 - 搜索栏打开时，点击终端可恢复终端输入并保留搜索高亮；点击搜索栏可继续编辑。
   在其他窗格的标签栏上滚动只切换其标签，不转移当前键盘焦点。通知、审批面板和菜单
   占用键盘时，输入法提交不会写入底层终端。
@@ -76,7 +78,7 @@ cargo run
 - `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown`：调整活动工作区顺序
 - `Ctrl+Shift+U`：跳转到最新未读通知
 - `Alt+1` … `Alt+9`：直接切换到活动窗格中的指定表面
-- `Ctrl+,`：在系统编辑器中创建或打开用户配置
+- `Ctrl+,`：打开应用设置，也可单击标题栏的齿轮
 - `Ctrl+Shift+C` / `Ctrl+Shift+V`：复制终端选区/粘贴
 - 单击鼠标：聚焦工作区/窗格，或激活表面标签页
 - 标签页在空间充足时等宽扩展；空间不足时，单击标签栏中的 `⋯N` 可从完整标题列表
@@ -93,7 +95,7 @@ cargo run
 - 右键单击表面标签页：关闭该标签页、关闭其他标签页或新建终端标签页
 - 右键单击工作区行：新建终端标签页、重命名、编辑描述、更改目录、固定/取消固定，
   或关闭工作区
-- 悬停命令面板条目：预览单击后将执行的项目
+- 悬停命令面板条目：预览单击后将执行的操作
 - 单击 Prompt/Search 文本：移动支持 Unicode 的插入光标
 - 鼠标滚轮：滚动终端回滚历史
 - 将文件拖放到终端：把经过安全 shell 引用的路径插入指针所在终端
@@ -106,7 +108,8 @@ cargo run
 突发期间，回复字节和待处理回复批次均有上限，因此显示不受信任的二进制数据时，不会
 积累无限输入积压并在 shell 提示符返回后注入。输出流静默 250 ms 后，回复预算会自动恢复。
 
-侧边栏工作区列表超出可见范围时显示滚动条，支持滚轮、拖动滑块和点击轨道定位；
+侧边栏工作区列表支持平滑滚轮滚动和触控板像素滚动，搜索框保持固定。
+列表超出可见范围时显示滚动条，可拖动滑块或点击轨道定位。
 滚动条独占右侧留白，不覆盖文字，也不占用侧边栏宽度调整边界。
 轨道延伸到侧边栏底部；用于右键新建工作区的 32px 留白位于列表末尾，随列表滚动。
 侧边栏中的 `+ New Workspace` 条目可以点击。相同命令也可从命令面板使用。
@@ -520,9 +523,9 @@ Codex 和 Claude Hook 计划中的每个事件。Debian 维护脚本有意不写
 发布版可执行文件名为 `wmcterm`。原始 RPC 仍可通过
 `wmcterm rpc METHOD PARAMS_JSON` 使用。
 
-## 配置和项目
+## 应用配置
 
-### 用户配置与项目配置
+### 用户配置与工作目录
 
 用户配置从平台配置目录下的 `wmcterm/config.toml` 加载。
 
@@ -537,17 +540,6 @@ default-cwd = "~/code"
 当 `inherit-cwd` 为 true 且存在活动工作区时，新工作区会继承该目录。否则使用
 `default-cwd`，再回退到 wmcterm 进程目录。配置的路径必须是现有目录。
 
-项目通过 `.wmcterm.toml` 定义名称和启动命令：
-
-```toml
-[workspace]
-name = "wmcterm"
-
-[[command]]
-name = "Tests"
-command = "cargo test"
-```
-
 ### 会话持久化与恢复
 
 工作区布局、表面、终端命令和受支持的 Agent 会话 ID 会从平台数据目录恢复。可见的
@@ -561,7 +553,7 @@ resume 标识符会按启动来源恢复。由 wmcterm Agent 入口启动并已�
 退出 Agent 后回到 Shell，Surface、滚动历史和终端会话不会随 Agent 一同退出。
 新版本会保存托管 Codex 的线程 ID、权限模式、权限配置、工作目录与 Teams 父子关系。
 普通交互、自动审查和危险全权限均按原模式恢复，重建私有 app-server 和审批桥。
-危险全权限沿用首次 GUI 确认；确认文案明确说明此会话重启后仍按该模式恢复。
+危险全权限需要在 GUI 核对工作目录，点击“以完全访问启动”或按 `Ctrl+Enter`。确认文案明确说明此会话重启后仍按该模式恢复。
 CLI/RPC 仍不能直接选择危险全权限。子窗格连接新服务，不复用旧端口，不重复创建，
 其权限和工作目录保持独立；缺少父会话的子窗格停留在 Shell 并显示原因。
 旧会话没有托管恢复记录时仍按普通 provider resume 恢复，旧 Teams 子窗格降级为
@@ -576,7 +568,23 @@ Codex 自动会话恢复在保存和加载时检查当前 `CODEX_HOME`（默认 
 的会话记录。已取得会话 ID 但尚未落盘的空会话恢复为普通 Shell，并清除对应的旧
 Agent 状态，保留工作区布局和终端历史。
 
-### 配置重载与界面选项
+### 应用设置与配置重载
+
+单击标题栏齿轮或在命令面板选择“应用设置”。在常规、外观、布局、终端和通知五个
+页面中，使用左右按钮调节选项。外观页提供背景色、活动边框和字号预览。
+`Tab` / `Shift+Tab` 切换页面，上下键选择设置，左右键调节，`Enter` 保存，
+`Esc` 取消。“本页默认值”重置当前页的草稿，保存后生效。保存前会检查配置文件
+是否已被外部修改。遇到冲突时重新打开设置，基于最新配置调整。
+
+通过“编辑配置文件”或命令面板的 `settings.edit_file` 编辑快捷键、字体族、
+工作目录和完整主题。字体族在重启后生效，历史容量和行数用于新终端。
+窗口装饰默认由应用绘制。设置 `window.decorations = true` 可使用系统窗口控件。
+工作区侧栏支持 `sidebar.position = "left"` 或 `"right"`。
+配置有误时，标题栏会提示“配置错误”。运行中保留上一份有效配置，首次启动时
+使用默认值。修正并保存配置后自动应用。
+
+`[keybindings]` 表显式定义时会替代默认绑定表。设置 `ui.legacy_shortcuts = false`
+可关闭额外的内置快捷键。启动、配置重载和 `config show` 使用相同的解析规则。
 
 可使用 `wmcterm config init`、`config show`、`config validate` 或
 `config import-ghostty [PATH]`。UI 每秒重新加载一次有效的配置变更。支持主题颜色、
@@ -596,11 +604,12 @@ language = "zh-CN" # 也可设为 "en" 或 "auto"
 legacy_shortcuts = true
 
 [navigation]
-# 设为 false 可隐藏可点击的导航栏。位置可设为 "top" 或 "bottom"。
+# 工作区导航按钮默认集成在顶部。可隐藏或通过 "bottom" 移至底部。
 visible = true
-position = "bottom"
-# 可重新排序或移除：sidebar、new-workspace、command-palette、notifications。
-items = ["sidebar", "notifications"]
+position = "top"
+# 可按需排列 new-workspace、command-palette、notifications。
+# 旧配置中的 sidebar 由标题栏左侧的侧栏图标接管。
+items = ["notifications"]
 
 [terminal]
 # 终端的普通 BEL 事件："never"、"background" 或 "always"。
@@ -620,8 +629,10 @@ Codex、Claude 等 TUI 开启鼠标协议时，滚轮、悬停和鼠标按钮优
 托管 Codex 以及已接入 Hook 且仍有 Agent 元数据的终端使用显式通知，不再为 BEL
 额外生成“终端响铃”通知，避免一次任务完成出现两条提醒。
 
-内置默认字体为 `Maple Mono Normal NF`，复制自 `MapleMonoNormal-NF-unhinted`
-发行版；字体资产中包含其 OFL 许可证。
+界面正文和普通输入框优先使用 Inter，缺少时使用系统无衬线字体，Windows 优先使用 Segoe UI。
+中文使用内置的 Noto Sans CJK SC，无需安装中文语言包。命令、JSON 和配置
+使用内置的 Maple Mono Normal NF。终端默认使用同款字体，保留已有的
+`terminal.font-family` 配置。两款内置字体的 OFL 许可证位于 `assets/fonts`。
 
 应用程序/窗口图标位于 `assets/icons`，基于同级 wmcssh 项目的图标调整了圆角边框和
 透明外区。PNG 在运行时由 winit 加载，多分辨率 ICO 则嵌入 Windows 构建。
@@ -635,7 +646,7 @@ Codex、Claude 等 TUI 开启鼠标协议时，滚轮、悬停和鼠标按钮优
 - `wmcterm-core`：Workspace、Pane tree、Surface、action 和 notification
 - `wmcterm-pty`：可移植 PTY/ConPTY actor
 - `wmcterm-terminal`：Ghostty VT owner actor 和渲染快照
-- `wmcterm-renderer`：wgpu 矩形及 glyphon 字体/图集渲染
+- `wmcterm-renderer`：wgpu、glyphon 终端渲染与 egui 界面合成
 - `wmcterm-app`：winit UI、帧调度和命令路由
 - `wmcterm-ipc`：JSON-RPC 本地传输
 - `wmcterm-agent`：OSC 和 Agent 状态转换
@@ -667,13 +678,11 @@ cargo check --workspace --target x86_64-pc-windows-gnu
 安装程序）：
 
 ```bash
-WMCTERM_BWRAP_SOURCE_ARCHIVE=/path/to/bubblewrap-0.13.1.tar.xz scripts/package-release.sh --linux
+scripts/package-release.sh --linux
 scripts/package-release.sh --windows
 ```
 
-Linux 打包使用 Meson、Ninja、C 编译器、libcap 和 libselinux 开发文件。
-打包校验上游归档 SHA-256，再把构建产物的摘要编入 daemon。
-固定源码和上游发布入口见发行审计。产物写入 `target/dist/`。打包需要 `dpkg-deb`、`x86_64-w64-mingw32-gcc`、
+Linux 打包需要 `dpkg-deb`，生成用户安装归档、Debian 软件包和校验文件。安装和升级步骤见 [Linux 发行说明](packaging/linux/RELEASE-NOTES.md)。产物写入 `target/dist/`。Windows 打包需要 `x86_64-w64-mingw32-gcc`、
 `x86_64-w64-mingw32-strip` 和 `makensis`。Windows 安装程序要求 Windows 10
 1809 或更高版本（支持 Windows 11），会将 `wmcterm.exe` 安装到 Program Files，
 注册 App Paths，并将安装目录添加到系统 `PATH`。Shell 和桌面快捷方式使用 GUI
@@ -711,409 +720,3 @@ WMCTERM_TEST_BASH=/path/to/bash-4.2.46/bash xvfb-run -a python3 scripts/ssh-smok
 生成的截图写入 `target/ui-smoke-en.png` 和 `target/ui-smoke-zh-CN.png`。运行时控制
 smoke test 会通过 winit 向 shell 发送真实的键盘空格事件，通过本地 IPC socket 创建
 窗格，并验证子终端是否收到 wmcterm 控制环境变量。
-
-## Orchestration P1 (Linux)
-
-Build the terminal and the independent service with
-`cargo build -p wmcterm -p wmcterm-daemon`. With both binaries installed in the
-same directory or on PATH, start the service with `wmcterm service start`, or
-run `wmctermd run` in the foreground. `wmcterm service status` reports
-availability. `wmcterm service stop` requests a graceful stop. The service
-stores its SQLite database and managed worktrees in the local application data
-directory. An absolute `WMCTERMD_DATA_DIR` selects a separate private directory.
-
-```sh
-wmcterm project register /absolute/path/to/checkout
-wmcterm project list
-wmcterm worktree create PROJECT_UUID PROJECT_REVISION
-wmcterm worktree list PROJECT_UUID
-wmcterm worktree remove WORKTREE_UUID WORKTREE_REVISION
-```
-
-The command palette offers **Register Current Workspace as Project** and
-**Open Registered Project**. Opening a project creates a terminal Workspace at
-its checkout. Use `project pause|resume|archive PROJECT_UUID REVISION` for
-project state changes. Managed worktree removal preserves its branch and
-refuses dirty, locked, or unrecognized directories. Uncertain results remain
-available through `wmcterm operation get OPERATION_UUID`. Background Agent
-execution requires the later execution safety gate.
-
-### Linux task catalog and Runtime previews
-
-Use **Workspace** and **Projects** in the title bar to switch between the
-terminal and project management. Each mode has its own collapsible sidebar.
-The command palette opens separately in either mode. Returning to **Workspace**
-preserves terminal sessions. Returning to **Projects** keeps the selected page.
-
-Use the **+** in the project sidebar to browse for a local Git checkout or enter
-its absolute path. **Register Current Workspace as Project** preselects the
-current directory. Review the Git root, branch and HEAD before confirming
-registration. Existing projects can be opened from the preview.
-
-Choose a project in the sidebar, then use its header tabs for **Overview**,
-**Tasks**, **Worktrees**, **Workflows**, **Code review**, and **Settings**. Task
-lists show status, priority, target Worktree, and latest execution. They support
-status filters, pagination, and search within the current page. A draft form
-edits the title, instructions, and priority. **Execution history** opens a
-paginated list with a state filter. Choose a batch to see its nodes and
-dependencies, then open a Run, transcript, artifact, Diff, Review, or Human
-Gate. Project mode reloads the saved execution route when the GUI reopens.
-**Open Registered Project** in the command palette opens the Projects overview.
-Select a project and choose **Open terminal** for its normal checkout. Managed
-Worktree creation and removal use the daemon's Git checks.
-
-Open **Workflows** in a project to manage Workflow TOML, Agent policies, Test
-Recipes, and UTC Schedules. **Validate** checks a draft with the daemon and
-previews the result. Editing an Agent, Workflow, or Test Recipe publishes a new
-revision. Schedules retain their occurrence history. Archive or remove unused
-definitions from the detail page.
-
-Open **Runtime Control** from the project sidebar or use **Background Codex
-Setup** in the command palette on Linux. Enter the supported native Codex
-executable and the port of an existing trusted loopback CONNECT proxy.
-**Save connection** retains the validated path and port for this GUI. The
-service uses its own effective settings. Drain the user service before changing
-the dedicated account or dispatch settings. Browser authorization uses the dedicated daemon
-account. The GUI writes a single user service override after explicit
-confirmation, and starting the service is a separate confirmed action. The service
-still checks its production admission conditions on startup. Units with existing
-overrides can continue to be configured using the documented CLI procedure.
-
-Use `wmcterm execution list TASK_UUID --state succeeded` to find completed
-batches. Reuse `next_before` as `--before EXECUTION_NO` with the same filter
-to fetch the next page. Use `wmcterm execution get EXECUTION_UUID`,
-`wmcterm run list NODE_UUID`, and `wmcterm run transcript RUN_UUID` to follow
-the batch into its nodes and output. Scheduler and project pause controls are
-persistent.
-
-The regular service reports the production execution gate in `wmcterm service
-status`. The release daemon also supports local Codex acceptance in a disposable
-user service with a private network namespace and a temporary data directory.
-The separate runtime fixture supports Fake Provider tests. See the verification record in
-[Orchestration tasks](docs/agent-orchestration-tasks.md).
-
-Run `wmctermd check-host` from the intended Linux service cgroup to inspect
-CPU, Memory and PIDs delegation. `wmctermd check-production` reports the current
-production gate, including delegation and the metadata of the dedicated
-`codex-home` under the daemon data directory. It does not open authentication
-files. `packaging/linux/wmctermd.service` is a user-unit template for an existing
-installation at `$HOME/.local/bin/wmctermd`. Its logs use the systemd journal and
-follow the host's existing retention and rotation settings.
-
-### Linux release installation and administration
-
-Use the Linux x86_64 release archive on Ubuntu 22.04. Download it with its
-matching checksum and verify it from the same directory. The archive's
-`manage.sh` installs the desktop entry, both binaries, and the bundled skill
-source for the current user.
-
-```bash
-sha256sum --check wmcterm-BUILD-linux-x86_64.tar.gz.sha256
-tar -xzf wmcterm-BUILD-linux-x86_64.tar.gz
-cd wmcterm-BUILD
-./manage.sh install
-export PATH="$HOME/.local/bin:$PATH"
-wmcterm --version
-wmctermd --version
-```
-
-Use `wmctermd --version` to check the daemon binary and `wmctermd doctor` for
-Git, bubblewrap, the systemd user manager, controller capability, and the
-running daemon summary. Start it in a shell with `wmctermd run` or install
-the user service explicitly.
-
-```bash
-./manage.sh install-service
-systemctl --user start wmctermd.service
-wmcterm service status
-wmcterm service capabilities
-wmcterm service diagnostics > daemon-diagnostics.json
-systemctl --user stop wmctermd.service
-```
-
-Use `wmcterm service drain` when stopping a foreground daemon. Normal closure
-includes child shutdown and releases the IPC endpoint. On a timeout, inspect
-the journal and Run diagnostics before making changes to the data directory.
-Systemd enforces the service's process-group boundary and captures structured
-logs. Rotation, retention, and total journal storage follow the system's
-journald settings. The daemon retains the existing Transcript and artifact
-pruning policies, including retention for active and uncertain Runs and
-referenced evidence.
-
-`WMCTERMD_DATA_DIR` selects an absolute private directory. For nondefault
-service settings install a user unit drop-in and provide the same data
-directory to CLI clients. A user-scoped daemon can run without a GPU or open
-GUI. To inspect the actual GUI adapter and backend, run
-`WMCTERM_FRAME_METRICS=1 wmcterm gui` in the target desktop session and inspect
-the `wmcterm_adapter` line on stderr. The base service starts with dispatch
-off, and the package installer leaves service startup to the operator.
-
-### Debian package
-
-Linux v0.2.0 is the first public preview of the single-user AI Agent platform.
-Both binaries and Debian package metadata report `0.2.0`. Verify the downloaded Debian
-package with its matching `.sha256`, then install it with
-`sudo apt install ./wmcterm_…_amd64.deb`. The package installs both
-executables in `/usr/bin` and a user unit in `/usr/lib/systemd/user`.
-Start and stop the daemon with the user-level commands above. The Debian
-unit already uses `/usr/bin/wmctermd`.
-
-For a Debian upgrade, stop the user unit, back up the data, then install
-the replacement package. For a binary rollback, stop the unit and install
-the previous local package with `apt install --allow-downgrades` after
-checking database compatibility. If installation was interrupted, reinstall
-the verified package and check `dpkg --audit` before restarting the user
-unit. To uninstall, stop the unit and remove the package with
-`sudo apt remove wmcterm`. The application data and dedicated account
-remain in the user's data directory.
-
-See the [v0.2.0 release audit](docs/linux-v0.2.0-release-audit.md)
-and [release notes](packaging/linux/RELEASE-NOTES.md) for host requirements
-and production release status.
-
-### First orchestration session
-
-1. Run `wmctermd doctor`, start the user service and confirm `wmcterm service status`.
-2. Register a Git checkout and create a managed Worktree using the Project ID
-   and its current revision. Use **Open Project Tasks** to create a draft on
-   that Worktree.
-3. Complete the dedicated Codex account and host admission steps below when
-   your release and host qualify for production. A single-Agent Task can
-   use an Agent Definition directly. For a workflow, publish Agent revisions
-   and a template, then enqueue the Task with that Workflow Revision.
-4. Open the execution to inspect the node Runs and artifacts. The five-role
-   templates bind Test Recipe evidence and Review to the same candidate.
-   Open the Diff and complete the Human Gate for that candidate.
-
-Both Linux packages install an unprivileged Bubblewrap 0.13.1 next to
-`wmctermd`. The Debian package installs it as `/usr/bin/wmcterm-bwrap`. The
-user archive stores it inside the selected release. The daemon verifies the
-runtime file and digest and executes a sealed copy. It has no system Bubblewrap
-fallback. `wmctermd doctor` shows the runtime test result. If the runtime is
-missing, replaced, or incompatible, reinstall the verified package and
-check the namespace support before enabling background execution. Ordinary
-terminal and daemon catalog operations remain available.
-
-### Backup, upgrade and recovery
-
-Stop the service before maintenance. Use a new destination in a private parent
-directory. Backups may contain Task inputs, Transcript and review evidence.
-Protect them as user data.
-
-```bash
-wmctermd backup ~/backups/wmcterm-before-upgrade
-# From the replacement archive directory, create an upgrade backup and switch binaries.
-./manage.sh upgrade ~/backups/wmcterm-upgrade
-systemctl --user start wmctermd.service
-```
-
-The backup includes persistent SQLite data, hashes, and registered Git identity
-and ref records. Keep a separate backup of repository objects and refs,
-Worktree file contents, service overrides, and any external platform
-configuration. Dedicated Codex credentials stay in the existing private
-account directory. For an optional copy of the standard user GUI
-`config.toml`, pass `--include-gui-config` at backup time. This copies the
-GUI file as provided, so only opt in once its contents are suitable for
-storage in the backup.
-
-To recover, preserve the existing database and its SQLite companions together
-while the daemon is stopped. Verify that any live processes or side effects
-after the backup have been reconciled. Restore to the same data root with an
-empty database slot and the original Git paths. A conflicting database file,
-changed Git identity, incompatible schema, or unresolved execution in the
-backup requires operator investigation.
-
-```bash
-wmctermd restore ~/backups/wmcterm-before-upgrade --confirm
-# Optional, restores into an empty standard GUI configuration slot.
-wmctermd restore-gui-config ~/backups/with-gui-config --confirm
-```
-
-Restore pauses Scheduler and retains the recorded history. Start the base
-unit first and check status. Stop it and run `wmctermd acknowledge-restore --confirm`
-after verifying post-backup effects. This clears the production launch hold and
-leaves Scheduler paused. The usual host, account and explicit production opt-in
-checks apply before dispatch resumes. For binary rollback, run the previous archive's
-`manage.sh upgrade` with a fresh backup destination. Use that binary only
-with a supported database version and restore its matching backup if a newer
-schema was installed. To remove launchers and the managed base unit, stop
-the daemon and run `./manage.sh uninstall`. User data, account, overrides,
-and installed rollback copies remain available.
-
-Prepare the dedicated account with `wmctermd codex-account login /absolute/path/to/codex`;
-the CLI opens the official browser flow. `codex-account status`, `logout`, and
-`capabilities` take the same executable argument. Stop the daemon before login
-or logout. Use a native Codex 0.175.0 executable under `/usr` for new installations.
-Codex 0.174.0 remains supported. The daemon checks the executable version and the
-App Server handshake. Task Agent revisions use `default` or a specific provider model ID.
-
-Background execution is off by default. To opt in, stop `wmctermd.service`, then
-complete the dedicated account login above. Add a user-unit drop-in such as
-`$HOME/.config/systemd/user/wmctermd.service.d/60-codex-dispatch.conf` with the
-following settings. Replace the executable and port with the installed Codex
-native executable under `/usr` and the existing trusted loopback CONNECT proxy.
-
-```ini
-[Service]
-Environment=WMCTERMD_CODEX_HTTPS_PROXY=http://127.0.0.1:PORT
-ExecStart=
-ExecStart=%h/.local/bin/wmctermd run --enable-codex /absolute/path/to/codex
-```
-
-Run `systemctl --user daemon-reload` and `systemctl --user start wmctermd.service`.
-Use `wmcterm service status` to confirm admission and `journalctl --user -u
-wmctermd.service` to inspect startup errors. `wmctermd check-production` checks
-delegation in its current cgroup and reports account-directory and route
-configuration without submitting a task. To turn dispatch off again, stop the
-service, remove that specific drop-in, reload systemd, and start the base unit.
-Use `wmcterm service stop` for a graceful stop, or `systemctl --user stop
-wmctermd.service` to stop the service and its cgroup. Stop the daemon before
-changing the dedicated account with `codex-account logout` or `login`.
-
-`wmcterm run diagnose RUN_UUID` reads the
-evidence for an uncertain attempt. An offline attempt, or an online attempt with
-durable proof that it stopped before Turn dispatch, can be released after the
-scope, Git baseline and request checks pass. Use `wmcterm run reconcile RUN_UUID
-REVISION OPERATOR_NOTE`, then explicitly retry as a new Execution. Unverified
-online effects retain the Worktree lease. Unverified process ownership also
-blocks reuse of the dedicated account. The original attempt and its audit record
-remain in the daemon history.
-
-The native **Open Project Tasks** view presents task, execution, session and
-run history separately from the command palette. Esc returns to the terminal.
-On a verified isolated Runtime, `wmcterm request allow-once REQUEST_UUID REVISION`
-accepts the current Worktree's existing read access for one turn.
-
-### Git Diff and snapshot review (Linux)
-
-In **Projects → Tasks**, open **Execution history** and choose a settled
-batch. Under **Diff snapshots**, capture a comparison, refresh until it is
-ready, then open a file. The native view offers unified and side-by-side patches,
-hunk jumps and snapshot-anchored comments. Bind `orchestration.diff.toggle_layout`
-in `[keybindings]` to switch layouts from the file view. The base comparison can be reviewed
-with a published read-only Agent revision using deny approval, one Turn and a
-wall time of at most 180 seconds. To review untracked files, include them at
-capture time.
-
-```sh
-wmcterm diff snapshot EXECUTION_UUID base --include-untracked
-wmcterm diff get SNAPSHOT_UUID
-wmcterm diff page SNAPSHOT_UUID
-wmcterm diff file SNAPSHOT_UUID FILE_ID [OFFSET]
-wmcterm diff comment SNAPSHOT_UUID FILE_ID new 42 'Please explain this change'
-wmcterm review start EXECUTION_UUID SNAPSHOT_UUID EXECUTION_REVISION REVIEWER_REVISION_UUID
-wmcterm review get REVIEW_UUID
-wmcterm review decide REVIEW_UUID EXECUTION_UUID SNAPSHOT_UUID REVIEW_REVISION EXECUTION_REVISION changes_requested 'Please revise'
-wmcterm review decision DECISION_UUID
-```
-
-Use `staged` for HEAD to index or `unstaged` for index to worktree. Review
-decisions also accept `approved` and `rejected`. The service checks a fresh
-capture before applying the decision. After changes are requested, explicitly
-retry the task to create a new Execution and freeze a new snapshot. Existing
-reviews, runs and comments remain available from their historical Execution.
-Codex dispatch uses the existing Linux production opt-in and safety gate.
-Linux single-user P3 is complete. See the [P3 acceptance record](docs/agent-orchestration-tasks.md#p3-diff-与代码审查).
-
-For Linux Reviewer timeout verification, run
-`scripts/orchestration-runtime-smoke.py --review-timeout` with the Release
-daemon, pinned Codex executable and delegated isolated user-unit arguments
-described in the acceptance record. This runs against a local SSE fixture.
-
-The physical GPU acceptance uses `--gpu-report /tmp/wmcterm-p3-gpu.json`.
-It starts a headless Mutter virtual monitor and a private Xwayland server.
-The Release app must select a physical Vulkan adapter. In the same window,
-the harness pairs a warmed continuous terminal with a warmed concurrent Diff
-under the same PTY load. The combined CPU frame-work p95 must be at most 120%
-of that round's terminal p95. The terminal p95 must also stay within the fixed
-P2 reference of 7.421 ms from `7148912`. The historical 2.496 ms gate and its
-results remain in the acceptance record. Frame work measures CPU scene build
-and render callback time. The report records GPU use, p99 and cold peaks
-separately. Require exit status 0 and `acceptance.status: passed`. A failed
-run can still write its report. Use `WMCTERM_FRAME_PROFILE=1` in a separate
-verification unit to collect timings with `acceptance.status: diagnostic_only`
-and a nonzero exit status.
-Set `WMCTERM_GPU_EXTENDED=1` on the user unit for warmed Unified Diff and
-concurrent PTY, Transcript, and Diff sampling. The three-window sample checks
-terminal Shell receipts during the workload. `scripts/orchestration-gpu-smoke.py`
-also accepts `--terminal-cli` and `--report` for a terminal-only comparison on
-the same virtual display.
-The Run panel follows the latest 25 transcript entries and provides a separate
-history view. See the [P3 acceptance record](docs/agent-orchestration-tasks.md#p3-diff-与代码审查).
-
-### Linux workflow revisions and recurring schedules
-
-Publish an Agent TOML and the built-in serial implementation and operator
-gate template. The template pins the project's `implementer@1` revision.
-
-```toml
-schema = 1
-key = "implementer"
-name = "Implementer"
-provider = "codex"
-role = "implementer"
-instructions = "Implement the task in the assigned managed worktree."
-
-[permissions]
-sandbox = "workspace"
-```
-
-```bash
-wmcterm agent-definition publish-toml PROJECT_UUID 0 implementer.toml
-wmcterm workflow publish-template PROJECT_UUID 0 agent_gate
-printf '%s\n' '{"spec":"Implement the change"}' > inputs.json
-wmcterm workflow enqueue TASK_UUID TASK_REVISION WORKFLOW_REVISION_UUID inputs.json
-wmcterm execution get EXECUTION_UUID
-wmcterm gate resolve GATE_NODE_UUID EXECUTION_UUID GATE_REVISION approve
-wmcterm schedule create PROJECT_UUID WORKFLOW_REVISION_UUID 600000 FIRST_DUE_UTC_MS inputs.json
-wmcterm schedule resume SCHEDULE_UUID SCHEDULE_REVISION
-wmcterm schedule get SCHEDULE_UUID
-```
-
-A `task_write` node uses the task's managed Worktree. Each `branch_write`
-node gets a separate managed branch and Worktree pinned to the Execution base.
-The common Scheduler applies global and project capacity, the frozen
-`max_parallel`, and exclusive Worktree leases. Pause stops new dispatch;
-running nodes keep their leases until settlement. Use the dependency view to
-inspect branch Worktrees and reported tokens.
-
-```bash
-wmcterm artifact list EXECUTION_UUID
-wmcterm artifact get EXECUTION_UUID NODE_UUID status
-wmcterm node pause EXECUTION_UUID NODE_UUID NODE_REVISION
-wmcterm node resume EXECUTION_UUID NODE_UUID NODE_REVISION
-```
-
-The artifact interface exposes declared, runtime-produced JSON status values
-with a content digest and producer Run. A branch writer can declare a Git
-commit artifact and two writers can join in a private Integration checkout.
-The parallel TOML example and candidate review requirements are in the
-[Workflow design](docs/agent-orchestration-workflow.md).
-The production background switch remains off by default. See the
-[P4 acceptance matrix](docs/agent-orchestration-tasks.md#p4-实施与验收矩阵).
-
-For the five-role workflow, publish the read-only Planner and Reviewer as
-`planner@1` and `reviewer@1`, then publish `serial_review` or
-`parallel_review` with `wmcterm workflow publish-template`. The built-in
-Tester runs a fixed `git diff --check` baseline. To require project-specific
-tests, publish a versioned recipe with `wmcterm test-recipe publish PROJECT_UUID recipe.json`
-and set the workflow check to its `key@version`. The daemon runs the recipe against the
-read-only candidate and publishes required step outcomes and declared files. Browse
-recipes in the native project task view or with `wmcterm test-recipe list PROJECT_UUID`. In the native DAG, the
-approval node links to the checked candidate Diff, test report and review
-findings. Linux production uses one active App Server per dedicated account.
-
-```bash
-wmcterm integration edit EXECUTION_UUID NODE_UUID NODE_REVISION
-wmcterm integration submit EXECUTION_UUID NODE_UUID UPDATED_NODE_REVISION EDIT_UUID
-wmcterm integration cancel EXECUTION_UUID NODE_UUID UPDATED_NODE_REVISION EDIT_UUID
-wmcterm workflow retry-preview TASK_UUID PRIOR_EXECUTION_UUID TASK_REVISION WORKFLOW_REVISION_UUID inputs.json left
-wmcterm workflow retry-select TASK_UUID PRIOR_EXECUTION_UUID TASK_REVISION WORKFLOW_REVISION_UUID inputs.json left
-wmcterm artifact get EXECUTION_UUID NODE_UUID FILE_NAME 0
-```
-
-Edit the conflict files in the Integration checkout returned by `integration
-edit`. Select one or more node keys to rerun. The daemon revalidates the
-source artifacts, extends the selection to affected nodes, and creates a new
-execution. Review the calculated scope before confirming in the native GUI.
-[Workflow examples](docs/agent-orchestration-workflow.md)

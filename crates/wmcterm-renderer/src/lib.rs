@@ -1,6 +1,8 @@
 //! GPU presentation boundary for terminal snapshots.
 
-use std::{collections::VecDeque, sync::Arc};
+mod gui;
+
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -144,6 +146,8 @@ pub fn default_window_attributes() -> winit::window::WindowAttributes {
     Window::default_attributes().with_title("wmcterm")
 }
 
+const NOTO_SANS_CJK: &[u8] =
+    include_bytes!("../../../assets/fonts/NotoSansCJK/NotoSansCJK-Regular.ttc");
 const MAPLE_MONO_FAMILY: &str = "Maple Mono Normal NF";
 const MAPLE_MONO_REGULAR: &[u8] = include_bytes!(
     "../../../assets/fonts/MapleMonoNormal-NF-unhinted/MapleMonoNormal-NF-Regular.ttf"
@@ -249,6 +253,7 @@ fn cjk_terminal_fallbacks(locale: &str) -> &'static [&'static str] {
 }
 
 pub struct GpuRenderer {
+    gui: Option<gui::Layer>,
     instance: Instance,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -258,26 +263,16 @@ pub struct GpuRenderer {
     swash_cache: SwashCache,
     viewport: Viewport,
     atlas: TextAtlas,
-    overlay_atlas: TextAtlas,
     text_renderer: TextRenderer,
-    overlay_text_renderer: TextRenderer,
     base_text_dirty: bool,
-    overlay_text_dirty: bool,
     font_family: String,
     blocks: Vec<PreparedBlock>,
-    overlay_blocks: Vec<PreparedBlock>,
     scene_blocks: Option<Vec<TextBlock>>,
     scene_rectangles: Option<Vec<RectBlock>>,
-    scene_overlay_blocks: Option<Vec<TextBlock>>,
-    scene_overlay_rectangles: Option<Vec<RectBlock>>,
-    overlay_layouts: VecDeque<(TextBlock, PreparedBlock)>,
     rect_pipeline: wgpu::RenderPipeline,
     rect_buffer: wgpu::Buffer,
     rect_vertex_count: u32,
-    overlay_rect_buffer: wgpu::Buffer,
-    overlay_rect_vertex_count: u32,
     rect_buffer_capacity: usize,
-    overlay_rect_buffer_capacity: usize,
     supported_alpha_modes: Vec<CompositeAlphaMode>,
     transparent: bool,
     scale_factor: f64,
@@ -346,6 +341,17 @@ impl GpuRenderer {
 
         let mut font_db = glyphon::cosmic_text::fontdb::Database::new();
         font_db.load_system_fonts();
+        // Windows language packs are optional. Share the embedded collection with
+        // the terminal for CJK fallback when the system lacks its mono face.
+        if !font_db.faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(name, _)| name == "Noto Sans Mono CJK SC")
+        }) {
+            font_db.load_font_source(glyphon::cosmic_text::fontdb::Source::Binary(Arc::new(
+                NOTO_SANS_CJK,
+            )));
+        }
         for font in [
             MAPLE_MONO_REGULAR,
             MAPLE_MONO_BOLD,
@@ -367,13 +373,6 @@ impl GpuRenderer {
         let mut atlas = TextAtlas::new(&device, &queue, &cache, format);
         let text_renderer =
             TextRenderer::new(&mut atlas, &device, MultisampleState::default(), None);
-        let mut overlay_atlas = TextAtlas::new(&device, &queue, &cache, format);
-        let overlay_text_renderer = TextRenderer::new(
-            &mut overlay_atlas,
-            &device,
-            MultisampleState::default(),
-            None,
-        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("wmcterm rect shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("rect.wgsl").into()),
@@ -413,8 +412,8 @@ impl GpuRenderer {
             cache: None,
         });
         let rect_buffer = create_rect_buffer(&device, "wmcterm scene rects", 1);
-        let overlay_rect_buffer = create_rect_buffer(&device, "wmcterm overlay rects", 1);
         Ok(Self {
+            gui: None,
             instance,
             device,
             queue,
@@ -424,26 +423,16 @@ impl GpuRenderer {
             swash_cache,
             viewport,
             atlas,
-            overlay_atlas,
             text_renderer,
-            overlay_text_renderer,
             base_text_dirty: true,
-            overlay_text_dirty: true,
             font_family,
             blocks: Vec::new(),
-            overlay_blocks: Vec::new(),
             scene_blocks: None,
             scene_rectangles: None,
-            scene_overlay_blocks: None,
-            scene_overlay_rectangles: None,
-            overlay_layouts: VecDeque::new(),
             rect_pipeline,
             rect_buffer,
             rect_vertex_count: 0,
-            overlay_rect_buffer,
-            overlay_rect_vertex_count: 0,
             rect_buffer_capacity: 1,
-            overlay_rect_buffer_capacity: 1,
             supported_alpha_modes,
             transparent: transparent && alpha_mode != CompositeAlphaMode::Opaque,
             scale_factor: normalize_scale_factor(scale_factor),
@@ -461,12 +450,12 @@ impl GpuRenderer {
         }
         self.config.width = width;
         self.config.height = height;
+        if let Some(gui) = self.gui.as_mut() {
+            gui.resize(width, height);
+        }
         self.surface.configure(&self.device, &self.config);
         self.base_text_dirty = true;
-        self.overlay_text_dirty = true;
-        self.overlay_layouts.clear();
         self.scene_rectangles = None;
-        self.scene_overlay_rectangles = None;
     }
 
     pub fn set_transparent(&mut self, transparent: bool) {
@@ -491,11 +480,7 @@ impl GpuRenderer {
             // invalidate equality caches so that identical logical content is re-scaled.
             self.scene_blocks = None;
             self.scene_rectangles = None;
-            self.scene_overlay_blocks = None;
-            self.scene_overlay_rectangles = None;
-            self.overlay_layouts.clear();
             self.base_text_dirty = true;
-            self.overlay_text_dirty = true;
         }
     }
 
@@ -537,56 +522,6 @@ impl GpuRenderer {
     }
 
     pub fn set_scene_with_rects(&mut self, blocks: Vec<TextBlock>, rectangles: Vec<RectBlock>) {
-        self.overlay_text_dirty |= !self.overlay_blocks.is_empty();
-        self.overlay_layouts.clear();
-        self.overlay_blocks.clear();
-        self.overlay_rect_vertex_count = 0;
-        self.scene_overlay_blocks = None;
-        self.scene_overlay_rectangles = None;
-        self.update_scene_blocks(blocks, rectangles);
-    }
-
-    pub fn set_scene_with_overlays(
-        &mut self,
-        blocks: Vec<TextBlock>,
-        rectangles: Vec<RectBlock>,
-        overlay_blocks: Vec<TextBlock>,
-        overlay_rectangles: Vec<RectBlock>,
-    ) {
-        self.update_scene_blocks(blocks, rectangles);
-        self.overlay_text_dirty |= update_prepared_text_blocks(
-            &mut self.font_system,
-            &self.font_family,
-            self.scale_factor,
-            &mut self.scene_overlay_blocks,
-            &mut self.overlay_blocks,
-            overlay_blocks,
-            Some(&mut self.overlay_layouts),
-        );
-        if self.overlay_blocks.is_empty() {
-            self.overlay_layouts.clear();
-        }
-        if self.scene_overlay_rectangles.as_ref() != Some(&overlay_rectangles) {
-            let vertices = rect_vertices(
-                &overlay_rectangles,
-                self.config.width,
-                self.config.height,
-                self.scale_factor,
-            );
-            self.overlay_rect_vertex_count = vertices.len() as u32;
-            update_rect_buffer(
-                &self.device,
-                &self.queue,
-                &mut self.overlay_rect_buffer,
-                &mut self.overlay_rect_buffer_capacity,
-                "wmcterm overlay rects",
-                &vertices,
-            );
-            self.scene_overlay_rectangles = Some(overlay_rectangles);
-        }
-    }
-
-    fn update_scene_blocks(&mut self, blocks: Vec<TextBlock>, rectangles: Vec<RectBlock>) {
         self.base_text_dirty |= update_prepared_text_blocks(
             &mut self.font_system,
             &self.font_family,
@@ -594,7 +529,6 @@ impl GpuRenderer {
             &mut self.scene_blocks,
             &mut self.blocks,
             blocks,
-            None,
         );
         if self.scene_rectangles.as_ref() != Some(&rectangles) {
             let vertices = rect_vertices(
@@ -624,8 +558,6 @@ impl GpuRenderer {
                 height: self.config.height,
             },
         );
-        // Each lane owns its atlas, so preparing a newer base cannot evict
-        // textures referenced by cached overlay vertices (or vice versa).
         if self.base_text_dirty {
             frame_profile_count("base_text_areas", self.blocks.len());
             let _base = FramePhase::new("prepare_base");
@@ -648,30 +580,6 @@ impl GpuRenderer {
                 &mut self.swash_cache,
             )?;
             self.base_text_dirty = false;
-        }
-        if self.overlay_text_dirty {
-            frame_profile_count("overlay_text_areas", self.overlay_blocks.len());
-            let _overlay = FramePhase::new("prepare_overlay");
-            self.overlay_atlas.trim();
-            self.overlay_text_renderer.prepare(
-                &self.device,
-                &self.queue,
-                &mut self.font_system,
-                &mut self.overlay_atlas,
-                &self.viewport,
-                self.overlay_blocks.iter().map(|block| TextArea {
-                    buffer: &block.buffer,
-                    left: block.left,
-                    top: block.top,
-                    scale: 1.0,
-                    bounds: block.bounds,
-                    default_color: block.color,
-                    custom_glyphs: &[],
-                }),
-                &mut self.swash_cache,
-            )?;
-
-            self.overlay_text_dirty = false;
         }
         let acquire = FramePhase::new("surface_acquire");
         let frame = match self.surface.get_current_texture() {
@@ -702,6 +610,11 @@ impl GpuRenderer {
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("wmcterm"),
             });
+        let callbacks = self
+            .gui
+            .as_mut()
+            .map(|layer| layer.prepare(&self.device, &self.queue, &mut encoder))
+            .unwrap_or_default();
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("wmcterm terminal pass"),
@@ -731,18 +644,15 @@ impl GpuRenderer {
             }
             self.text_renderer
                 .render(&self.atlas, &self.viewport, &mut pass)?;
-            if self.overlay_rect_vertex_count > 0 {
-                pass.set_pipeline(&self.rect_pipeline);
-                pass.set_vertex_buffer(0, self.overlay_rect_buffer.slice(..));
-                pass.draw(0..self.overlay_rect_vertex_count, 0..1);
+            let mut pass = pass.forget_lifetime();
+            if let Some(gui) = &self.gui {
+                gui.draw(&mut pass);
             }
-            self.overlay_text_renderer
-                .render(&self.overlay_atlas, &self.viewport, &mut pass)?;
         }
         let commands = encoder.finish();
         drop(encode);
         let submit = FramePhase::new("queue_submit");
-        self.queue.submit(Some(commands));
+        self.queue.submit(callbacks.into_iter().chain([commands]));
         drop(submit);
         let present = FramePhase::new("queue_present");
         self.queue.present(frame);
@@ -772,6 +682,21 @@ fn span_attrs<'a>(defaults: &Attrs<'a>, span: &TextSpan) -> Attrs<'a> {
         })
 }
 
+fn scene_buffer(font_size: f32, line_height: f32) -> Buffer {
+    let mut buffer = Buffer::new_empty(Metrics::new(font_size, line_height));
+    buffer.set_monospace_width(Some(font_size * TERMINAL_CELL_WIDTH_FACTOR));
+    buffer
+}
+
+fn scene_attrs(font_family: &str) -> Attrs<'_> {
+    let family = if font_family.trim().is_empty() {
+        MAPLE_MONO_FAMILY
+    } else {
+        font_family
+    };
+    Attrs::new().family(Family::Name(family))
+}
+
 fn prepare_text_block(
     font_system: &mut FontSystem,
     font_family: &str,
@@ -787,15 +712,9 @@ fn prepare_text_block(
     let font_size = block.font_size * scale_factor;
     let line_height = block.line_height * scale_factor;
     let construct = FramePhase::new("layout_construct");
-    let mut buffer = Buffer::new_empty(Metrics::new(font_size, line_height));
+    let mut buffer = scene_buffer(font_size, line_height);
     buffer.set_size(Some(width.max(1.0)), Some(height.max(1.0)));
-    buffer.set_monospace_width(Some(font_size * TERMINAL_CELL_WIDTH_FACTOR));
-    let family = if font_family.trim().is_empty() {
-        MAPLE_MONO_FAMILY
-    } else {
-        font_family
-    };
-    let default_attrs = Attrs::new().family(Family::Name(family));
+    let default_attrs = scene_attrs(font_family);
     if block.spans.is_empty() {
         buffer.set_text(&block.text, &default_attrs, Shaping::Advanced, None);
     } else {
@@ -865,15 +784,6 @@ fn prepare_text_block(
     }
 }
 
-fn same_layout(old: &TextBlock, next: &TextBlock) -> bool {
-    old.width == next.width
-        && old.height == next.height
-        && old.font_size == next.font_size
-        && old.line_height == next.line_height
-        && old.text == next.text
-        && old.spans == next.spans
-}
-
 fn update_prepared_text_blocks(
     font_system: &mut FontSystem,
     font_family: &str,
@@ -881,99 +791,42 @@ fn update_prepared_text_blocks(
     previous_blocks: &mut Option<Vec<TextBlock>>,
     prepared_blocks: &mut Vec<PreparedBlock>,
     next_blocks: Vec<TextBlock>,
-    mut overlay_layouts: Option<&mut VecDeque<(TextBlock, PreparedBlock)>>,
 ) -> bool {
     if previous_blocks.as_ref() == Some(&next_blocks) {
         return false;
     }
 
-    let mut previous: Vec<_> = previous_blocks
+    let mut previous = previous_blocks
         .take()
         .unwrap_or_default()
         .into_iter()
-        .zip(std::mem::take(prepared_blocks))
-        .map(Some)
-        .collect();
+        .zip(std::mem::take(prepared_blocks));
     let mut next_prepared = Vec::with_capacity(next_blocks.len());
-    let scale = normalize_scale_factor(scale_factor) as f32;
-    for (index, next) in next_blocks.iter().enumerate() {
-        let same_position = previous
-            .get(index)
-            .and_then(Option::as_ref)
-            .is_some_and(|(old, _)| old == next);
-        let prior = if same_position {
-            previous[index].take()
-        } else if let Some(history) = overlay_layouts.as_deref_mut() {
-            let moved = previous
-                .iter()
-                .position(|entry| {
-                    entry
-                        .as_ref()
-                        .is_some_and(|(old, _)| same_layout(old, next))
-                })
-                .and_then(|index| previous[index].take());
-            moved.or_else(|| {
-                let index = history.iter().position(|(old, _)| same_layout(old, next))?;
-                history.remove(index)
-            })
-        } else {
-            None
-        };
-        if let Some((_, mut prepared)) = prior {
-            if !same_position {
-                prepared.left = next.left * scale;
-                prepared.top = next.top * scale;
-                prepared.color =
-                    Color::rgba(next.color[0], next.color[1], next.color[2], next.color[3]);
-                prepared.bounds = TextBounds {
-                    left: prepared.left as i32,
-                    top: prepared.top as i32,
-                    right: (prepared.left + next.width * scale) as i32,
-                    bottom: (prepared.top + next.height * scale) as i32,
-                };
+    for next in &next_blocks {
+        let prior = match previous.next() {
+            Some((old, prepared)) if old == *next => {
+                next_prepared.push(prepared);
+                continue;
             }
-            next_prepared.push(prepared);
-        } else {
             // Terminal scrolling keeps most visible lines intact. Reuse their
             // cached layouts when the viewport and shaping metrics match.
-            let prior = if overlay_layouts.is_none() {
-                previous
-                    .get_mut(index)
-                    .and_then(Option::take)
-                    .filter(|(old, _)| {
-                        old.width == next.width
-                            && old.height == next.height
-                            && old.font_size == next.font_size
-                            && old.line_height == next.line_height
-                    })
-                    .map(|(_, prepared)| prepared.buffer)
-            } else {
-                None
-            };
-            next_prepared.push(prepare_text_block(
-                font_system,
-                font_family,
-                next,
-                scale_factor,
-                prior,
-            ));
-        }
-    }
-    if let Some(history) = overlay_layouts {
-        // Keep prior normal and selected layouts for a bounded visible set.
-        history.extend(previous.into_iter().flatten().filter(|(block, _)| {
-            block.spans.len() <= 32
-                && block.text.len()
-                    + block
-                        .spans
-                        .iter()
-                        .map(|span| span.text.len())
-                        .sum::<usize>()
-                    <= 4096
-        }));
-        while history.len() > 64 {
-            history.pop_front();
-        }
+            Some((old, prepared))
+                if old.width == next.width
+                    && old.height == next.height
+                    && old.font_size == next.font_size
+                    && old.line_height == next.line_height =>
+            {
+                Some(prepared.buffer)
+            }
+            _ => None,
+        };
+        next_prepared.push(prepare_text_block(
+            font_system,
+            font_family,
+            next,
+            scale_factor,
+            prior,
+        ));
     }
     *prepared_blocks = next_prepared;
     *previous_blocks = Some(next_blocks);
@@ -1188,47 +1041,6 @@ mod tests {
         };
         assert!(!observed(&fresh).is_empty());
         assert_eq!(observed(&reused), observed(&fresh));
-    }
-
-    #[test]
-    fn overlay_reuses_alternating_layouts_at_new_positions() {
-        let normal = TextBlock {
-            text: "unchanged row".into(),
-            spans: Vec::new(),
-            left: 12.0,
-            top: 24.0,
-            width: 250.0,
-            height: 24.0,
-            color: [255; 4],
-            font_size: 14.0,
-            line_height: 18.0,
-        };
-        let mut selected = normal.clone();
-        selected.spans.push(TextSpan {
-            text: normal.text.clone(),
-            color: normal.color,
-            bold: true,
-            italic: false,
-        });
-        let mut moved = normal.clone();
-        moved.top = 48.0;
-        let mut fonts = FontSystem::new();
-        let (mut previous, mut prepared, mut history) = (None, Vec::new(), VecDeque::new());
-        for block in [normal.clone(), selected.clone(), moved] {
-            assert!(update_prepared_text_blocks(
-                &mut fonts,
-                "monospace",
-                1.0,
-                &mut previous,
-                &mut prepared,
-                vec![block],
-                Some(&mut history)
-            ));
-        }
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].0, selected);
-        assert_eq!(prepared[0].top, 48.0);
-        assert_eq!(prepared[0].buffer.lines[0].text(), normal.text);
     }
 
     #[test]

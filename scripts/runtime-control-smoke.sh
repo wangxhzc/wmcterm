@@ -104,7 +104,33 @@ xvfb-run -a --server-args="-screen 0 1280x800x24" sh -eu -c '
     rg -q SCREEN_CONTROL_OK "$test_root/screen-wait.json"
     rg -q "\"includes_scrollback\": true" "$test_root/screen-history.json"
 
-    echo "runtime input and control smoke tests passed"
+    # Exercise settings in the isolated GUI. An invalid theme must leave IPC
+    # and the last working map available, including after subsequent reloads.
+    config_path=$("$binary" config path)
+    xdotool key --clearmodifiers ctrl+comma
+    sleep 0.25
+    xdotool key Tab Right Return
+    attempt=0
+    while [ ! -f "$config_path" ] && [ "$attempt" -lt 50 ]; do
+        attempt=$((attempt + 1))
+        sleep 0.1
+    done
+    rg -q "font-size = 15" "$config_path"
+    "$binary" config validate
+    printf "%s\n" "[theme]" "background=\"#中文\"" >"$config_path"
+    sleep 1.5
+    "$binary" status >/dev/null
+    if "$binary" config validate 2>"$test_root/invalid-color"; then exit 1; fi
+    rg -q "expected #rrggbb" "$test_root/invalid-color"
+    printf "%s\n" "[ui]" "legacy_shortcuts=false" "[keybindings]" "[terminal]" "font-size=19" "[notifications]" "retention-days=12" >"$config_path"
+    sleep 1.5
+    "$binary" capabilities >"$test_root/after.json"
+    python3 -c "import json,sys; assert json.load(open(sys.argv[1]))[\"notification_retention\"][\"days\"]==12" "$test_root/after.json"
+    xdotool key --clearmodifiers ctrl+shift+d
+    sleep 0.3
+    "$binary" status >"$test_root/status-after.json"
+    python3 -c "import json,sys; assert json.load(open(sys.argv[1]))[\"panes\"]==2" "$test_root/status-after.json"
+    echo "runtime input, settings reload and control smoke tests passed"
     kill "$app_pid" 2>/dev/null || true
     wait "$app_pid" 2>/dev/null || true
     trap - EXIT

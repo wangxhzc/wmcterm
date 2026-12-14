@@ -1,7 +1,7 @@
 # wmcterm Architecture and Implementation Notes
 
 wmcterm is a Rust 2024 GPU terminal workspace built on `libghostty-vt`,
-`portable-pty`, `winit`, `wgpu`, and `glyphon`. The application model is
+`portable-pty`, `winit`, `wgpu`, `glyphon`, and `egui`. The application model is
 `Window -> Workspace -> Pane tree -> Surface`. Each terminal actor owns its
 PTY/VT state and publishes immutable render snapshots to the UI.
 
@@ -485,26 +485,40 @@ validation run.
 - Standard fmt, workspace Clippy/tests, release builds, UI/runtime/window smoke,
   Windows cross-check and packaging remain required for release validation.
 
-## Orchestration P1
+## Application settings
 
-The Linux `wmctermd` binary is built by the independent
-`wmcterm-daemon` package. It manages project registration, SQLite state, and
-Git worktree operations, with a private Unix socket and an independent process
-lifetime. The GUI uses the same service client as CLI via a background worker.
-Its project palette opens a regular terminal workspace through the existing
-native layout and rendering path. The terminal session file and daemon state
-have independent ownership.
+The title bar and the command palette route `settings.open` to the same modal.
+The modal owns a configuration draft. It
+captures keyboard, mouse and IME input and gives the terminal its previous
+focus back on dismissal. A save patches changed TOML values with `toml_edit`,
+validates the result, checks the source text for intervening edits, then
+renames a temporary file in the destination directory. The existing reloader
+applies the change. `settings.edit_file` launches the platform editor.
 
-[Orchestration design](agent-orchestration-design.md) ·
-[P1 validation record](agent-orchestration-tasks.md#p1-实施与验收记录)
+The loader merges explicit TOML layers before applying defaults and validating
+colors, shortcuts, navigation items and workspace paths. Failed reloads retain
+the running configuration. The renderer reads the font family at creation.
+Each terminal actor receives history limits at spawn and theme updates at
+runtime. Workspace navigation and sidebar geometry drive both pane layout
+and pointer hit testing. Native window decorations replace the custom window
+controls when enabled.
 
-P2 adds a native **Open Project Tasks** command-palette view. The GUI reads task, run, request and transcript projections through daemon IPC on a background thread. The independent daemon owns the scheduler, write leases and provider lifetime. Production dispatch is gated pending the security acceptance recorded in the [Runtime security design](agent-orchestration-security.md).
+### 窗口控件与终端输入
 
-The native task view has its own Task and Run layout and navigates persisted
-transcript pages. Tool permission decisions use the daemon's revisioned ledger.
-The isolated runtime can accept a one-turn read request for the already-bound
-worktree after checking the trusted launcher profile and request scope.
+每个窗口使用一个 `egui` 上下文。`egui-wgpu` 与终端共用设备、队列和交换链。渲染器先用 `wgpu` 和 `glyphon` 绘制终端快照、Markdown 和日志正文，再合成界面。标题栏、侧栏、标签页、分隔线、滚动条和空白页由 `gui_chrome` 绘制。
 
-### Linux 发布运维
+渲染器从系统字体库选择 Inter 或系统无衬线字体，Windows 优先回退到 Segoe UI。
+`egui` 的比例字体用于正文、普通输入框及提示，等宽字体以内置 Maple Mono Normal NF
+绘制命令、JSON 和配置。两个字体族共用内置 Noto Sans CJK 字集的简体中文面。
+终端沿用独立的字体配置和网格度量。系统缺少 Noto Sans Mono CJK SC 时，渲染器将同一字集
+注册到终端字体库，供中日韩文字回退使用。
 
-Linux 发布候选共享同一组 Release 二进制，输出用户级 tar 包和 Debian 布局。用户安装以版本目录与原子发布指针管理应用文件。独立 daemon 服务沿用 systemd 用户级进程范围，备份和恢复使用既有服务锁、SQLite Backup API 与 Git 身份验证。GUI 保持原生渲染并允许 daemon 离线。发布流程及验收路径见 [README](../README.md#linux-release-installation-and-administration)。
+通知正文按字号的 1.4 倍计算行高，向上取整，为中文笔画留出上下空间。
+
+标题栏左侧的侧栏图标按侧栏位置显示分隔线，展开时显示下划线。单击图标触发 `sidebar.toggle`，收起侧栏时释放搜索框焦点。旧配置中的 `navigation.items` 仍接受 `sidebar`，布局时跳过此项。
+
+侧栏按卡片实际高度计算像素偏移，绘制和鼠标命中共用搜索框下方的可见区域。滚轮每单位移动 96 个逻辑像素，沿用窗口帧调度执行 120 ms 三次缓出。连续输入累加目标位置，反向滚动从当前位置开始。触控板像素输入和滑块拖动直接更新偏移。
+
+单行编辑器将光标、选区、提示和正文靠左垂直居中。右键菜单左侧显示操作名称，右侧显示可用的快捷键。菜单项在常态、悬停和按下时使用相同的边框和内边距，通过背景色反馈交互状态。`gui_editors` 使用 `TextEdit` 处理命令面板、工作区和终端搜索、重命名与 Agent 输入。编辑器维护选区、光标和撤销历史，输入法预编辑内容在提交时写入字段。窗口适配层处理系统剪贴板和候选窗口位置。
+
+`gui_menus` 根据工作区、窗格、标签页或通知 ID 派发菜单操作。`gui_notifications` 绘制通知、审批详情和确认框。审批按钮绑定请求 ID、Agent 生命周期和操作，按下与释放期间目标变化时取消点击。窗口按弹窗、编辑器和终端的焦点分派键盘和鼠标事件，`winit` 保留窗口调整、分屏拖动、终端选区和终端鼠标协议处理。

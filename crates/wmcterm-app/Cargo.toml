@@ -6,8 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+egui.workspace = true
+egui-winit.workspace = true
 anyhow.workspace = true
-wmcterm-orchestration = { path = "../wmcterm-orchestration" }
 arboard.workspace = true
 flume.workspace = true
 image.workspace = true
@@ -25,6 +26,8 @@ wmcterm-surface = { path = "../wmcterm-surface" }
 wmcterm-terminal = { path = "../wmcterm-terminal" }
 tracing.workspace = true
 toml.workspace = true
+toml_edit.workspace = true
+unicode-segmentation.workspace = true
 unicode-width.workspace = true
 uuid.workspace = true
 winit.workspace = true

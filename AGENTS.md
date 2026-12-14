@@ -8,8 +8,8 @@ humans and coding agents; product behavior and user-facing commands belong in
 ## Project snapshot
 
 wmcterm is a Rust 2024 GPU terminal workspace built on `libghostty-vt`,
-`portable-pty`, `winit`, `wgpu`, and `glyphon`. The executable and package name
-are both `wmcterm`. The minimum Rust version declared by the workspace is 1.90.
+`portable-pty`, `winit`, `wgpu`, `glyphon`, and `egui`. The executable and package name
+are both `wmcterm`. The minimum Rust version declared by the workspace is 1.95.
 
 The application model is `Window -> Workspace -> Pane tree -> Surface`.
 Terminal surfaces own PTY/VT actors and publish immutable render snapshots to
@@ -25,7 +25,7 @@ only a placeholder backend and URLs are intentionally opened externally.
 - `crates/wmcterm-pty`: portable PTY/ConPTY process actor.
 - `crates/wmcterm-terminal`: `libghostty-vt` owner actor, input encoding,
   scrollback, selection, search, and render snapshots.
-- `crates/wmcterm-renderer`: `wgpu` rectangles and `glyphon` text rendering.
+- `crates/wmcterm-renderer`: `wgpu` rectangles, `glyphon` text, and `egui-wgpu` rendering.
 - `crates/wmcterm-app`: `winit` application, UI layout/input, terminal routing,
   session coordination, and JSON-RPC dispatch.
 - `crates/wmcterm-ipc`: local transport and bounded actionable Agent requests.

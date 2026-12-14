@@ -11,7 +11,7 @@ destination = Path(sys.argv[1])
 nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
 packages = {package["id"]: package for package in metadata["packages"]}
 roots = [key for key in metadata["workspace_members"]
-         if packages[key]["name"] in ("wmcterm", "wmcterm-daemon")]
+         if packages[key]["name"] == "wmcterm"]
 workspace = set(metadata["workspace_members"])
 pending = list(roots)
 reachable = set()
@@ -27,7 +27,7 @@ while pending:
 notices = destination / "third-party-notices"
 notices.mkdir()
 inventory = ["Linux x86_64 Cargo dependency declarations", "",
-             "Scope: normal and build dependencies reachable from wmcterm and wmctermd.",
+             "Scope: normal and build dependencies reachable from wmcterm.",
              "Declarations originate from the resolved package manifests.", "",
              "Name\tVersion\tLicense\tSource\tNotices"]
 for key in sorted(reachable - workspace, key=lambda value: (packages[value]["name"], packages[value]["version"])):

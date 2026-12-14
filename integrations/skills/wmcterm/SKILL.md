@@ -38,6 +38,12 @@ to the terminal application.
 The workspace rename shortcut is `Ctrl+Shift+R`; F2 is passed to the terminal
 application, including when the pointer is in the sidebar.
 
+The title bar gear and Ctrl+, open Application Settings.
+The palette action `settings.edit_file` opens config.toml. Check changes with
+`wmcterm config validate`. Explicit keybinding tables replace the default map.
+Workspace navigation defaults to the top. Full access requires the
+operator's explicit GUI confirmation after checking the target directory.
+
 ## Preserve caller identity
 
 Treat `WMCTERM_WORKSPACE_ID`, `WMCTERM_PANE_ID`, `WMCTERM_SURFACE_ID`, and
@@ -418,97 +424,3 @@ A Codex session ID alone is not sufficient for automatic resume. On save/load,
 wmcterm checks for a nonempty matching rollout in the current Codex home; absent
 records restore a shell and clear stale Agent metadata while preserving terminal
 history and layout. Explicit launch commands are preserved.
-
-### Project and worktree service (Linux)
-
-The optional `wmctermd` service provides project and managed worktree commands.
-`wmcterm service status` probes the service, and `wmcterm project list` and
-`wmcterm worktree list PROJECT_UUID` query its state. For a managed Git worktree,
-use `wmcterm worktree create PROJECT_UUID PROJECT_REVISION` and inspect the
-resulting operation. An uncertain operation requires inspection before further
-changes. Worktree removal uses an explicit Worktree UUID and revision and
-requires the user's authorization. These operations are separate from
-interactive workspace, pane, and surface control.
-
-### Linux orchestration task views
-
-`wmcterm task list PROJECT_UUID` reads the independent daemon's task catalog.
-Use `wmcterm execution list TASK_UUID --state succeeded` to find completed
-batches. Pass the returned `next_before` as `--before EXECUTION_NO` with the
-same filter to fetch the next page.
-Use `wmcterm execution get EXECUTION_UUID` to find node IDs and
-`wmcterm run list NODE_UUID` to find Run IDs. Inspect the available history with
-`wmcterm run transcript RUN_UUID`. These platform Run IDs are distinct from the
-terminal surface IDs used by interactive Codex or Claude. `wmcterm service status`
-reports the current backend execution gate.
-
-`wmcterm run diagnose RUN_UUID` provides the evidence for an uncertain Run.
-Keep the write lease while any required evidence remains unavailable. A
-structured input request accepts a JSON answer file through
-`wmcterm request reply REQUEST_UUID REVISION ANSWERS_JSON_FILE`.
-
-Use `wmcterm test-recipe list PROJECT_UUID` to inspect published test revisions
-and `wmcterm workflow retry-preview TASK PARENT REVISION WORKFLOW INPUTS NODE...`
-to inspect the new execution's scope. Confirm an operator's selection before
-retrying. `wmcterm artifact get EXECUTION NODE NAME OFFSET` reads bounded file pages.
-
-Use `wmcterm service capabilities` before depending on a daemon feature.
-`wmcterm service diagnostics` is a redacted health summary. Project, Workflow,
-Task, Run, Artifact, Schedule, and Review read operations can be performed
-directly when requested. Require operator confirmation for service changes, install or upgrade, restore, production enablement,
-external account changes, Git deletion, and Gate decisions.
-
-For a revision conflict, reread the affected record and ask for a fresh
-decision if the operator's selection changed. For a lost mutating RPC reply,
-use the original idempotency key with the same namespace and request
-parameters, or check the resulting object first if the CLI generated the key.
-Never repeat an uncertain execution until the daemon's evidence and
-reconciliation workflow permit it. Use supported IPC instead of editing
-SQLite or leases.
-
-For an orchestration request whose `request.list` choices include `allow_once`,
-`wmcterm request allow-once REQUEST_UUID REVISION` applies the exact Worktree
-read approval for the active turn. Use the current request revision from the
-daemon.
-
-For Git review, use `wmcterm diff snapshot EXECUTION_UUID base`,
-`wmcterm diff get SNAPSHOT_UUID`, `wmcterm diff page SNAPSHOT_UUID` and
-`wmcterm diff file SNAPSHOT_UUID FILE_ID`. Use `--include-untracked` when
-the operator includes untracked file contents in the review. Reviewer output
-is advisory. Keep reviewer scope tied to the snapshot, and leave
-`wmcterm review decide` to the operator.
-
-### Linux Workflow revisions and schedules
-
-Use `wmcterm workflow list PROJECT_UUID` and `wmcterm workflow get REVISION_UUID`
-to inspect the exact published graph. Validate project TOML with
-`wmcterm workflow validate PROJECT_UUID FILE`. Publish new revisions only when
-the user requests the change. To enqueue a published graph, use
-`wmcterm workflow enqueue TASK_UUID TASK_REVISION WORKFLOW_REVISION_UUID INPUTS_JSON`.
-The graph pins Agent revisions. Read Node IDs, dependencies, revisions and
-pause state with `wmcterm execution get EXECUTION_UUID`. Use
-`wmcterm gate resolve NODE_UUID EXECUTION_UUID NODE_REVISION DECISION` after the
-user makes the specific operator decision. A Workflow operator gate and a
-snapshot-bound Review approval have distinct effects.
-
-Use `wmcterm artifact list EXECUTION_UUID [CURSOR]` to list verified JSON
-outputs and `wmcterm artifact get EXECUTION_UUID NODE_UUID NAME` for a
-digest-checked value. A branch writer reports its own managed Worktree in
-`wmcterm execution get`.
-
-Use `wmcterm node pause EXECUTION_UUID NODE_UUID NODE_REVISION` before
-dispatch. Use `wmcterm node resume` with the same argument order to clear
-the pause. Inspect Integration candidate and conflict evidence in
-`wmcterm execution get EXECUTION_UUID`.
-
-Use `wmcterm schedule get SCHEDULE_UUID` to inspect its UTC deadline, recent
-occurrences and blocked reason. A newly created schedule is paused by default.
-Enable a recurring schedule only when the user authorizes its timing, inputs,
-workflow and possible provider consumption. Keep previous Run and lease
-evidence when uncertain; request coordination before retrying.
-
-Workflow conflict continuation uses `wmcterm integration edit EXECUTION NODE
-REVISION` to reserve the checkout and `wmcterm integration submit EXECUTION
-NODE REVISION EDIT_ID` after explicit operator edits. A Workflow Review gate
-requires the Review revision from `wmcterm gate get NODE`. See the CLI help
-for the scoped `workflow retry-select` form.

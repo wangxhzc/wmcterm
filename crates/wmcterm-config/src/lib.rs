@@ -54,8 +54,8 @@ impl Default for Config {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum NavigationPosition {
-    Top,
     #[default]
+    Top,
     Bottom,
 }
 
@@ -80,8 +80,8 @@ impl Default for NavigationConfig {
     fn default() -> Self {
         Self {
             visible: true,
-            position: NavigationPosition::Bottom,
-            items: vec![NavigationItem::Sidebar, NavigationItem::Notifications],
+            position: NavigationPosition::Top,
+            items: vec![NavigationItem::Notifications],
         }
     }
 }
@@ -188,7 +188,7 @@ pub struct WindowConfig {
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
-            decorations: true,
+            decorations: false,
             opacity: 1.0,
         }
     }
@@ -270,8 +270,9 @@ impl ThemeColor {
 impl FromStr for ThemeColor {
     type Err = String;
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        let value = input.trim().trim_start_matches('#');
-        if value.len() != 6 && value.len() != 8 {
+        let value = input.trim();
+        let value = value.strip_prefix('#').unwrap_or(value);
+        if !matches!(value.len(), 6 | 8) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("expected #rrggbb or #rrggbbaa".into());
         }
         let byte = |offset| {
@@ -560,7 +561,6 @@ impl ResolvedKeybindings {
 fn canonical_action(action: &str) -> Option<&'static str> {
     Some(match action.trim().to_ascii_lowercase().as_str() {
         "command_palette" | "command.palette" => "command.palette",
-        "orchestration.diff.toggle_layout" => "orchestration.diff.toggle_layout",
         "split:right" | "pane.split_right" => "pane.split_right",
         "split:down" | "pane.split_down" => "pane.split_down",
         "workspace.new" => "workspace.new",
@@ -586,6 +586,7 @@ fn canonical_action(action: &str) -> Option<&'static str> {
         "notifications.toggle_unread" => "notifications.toggle_unread",
         "window.new" => "window.new",
         "settings.open" => "settings.open",
+        "settings.edit_file" => "settings.edit_file",
         "app.quit" => "app.quit",
         _ => return None,
     })
@@ -792,26 +793,10 @@ pub fn load_ghostty(path: &Path, theme_dirs: &[PathBuf]) -> Result<GhosttyImport
     Ok(imported)
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ProjectConfig {
-    pub workspace: ProjectWorkspace,
-    #[serde(rename = "command")]
-    pub commands: Vec<ProjectCommand>,
-}
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ProjectWorkspace {
-    pub name: Option<String>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProjectCommand {
-    pub name: String,
-    pub command: String,
-}
-
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("invalid configuration in {path}: {reason}")]
+    Invalid { path: PathBuf, reason: String },
     #[error("reading {path}: {source}")]
     Read {
         path: PathBuf,
@@ -832,7 +817,48 @@ pub fn config_path() -> Option<PathBuf> {
     ProjectDirs::from("dev", "wmcterm", "wmcterm").map(|dirs| dirs.config_dir().join("config.toml"))
 }
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
-    let mut config: Config = parse_file(path)?;
+    parse_config(&read_text(path)?, path)
+}
+
+pub fn parse_config(source: &str, path: &Path) -> Result<Config, ConfigError> {
+    let config = toml::from_str(source).map_err(|source| ConfigError::Parse {
+        path: path.into(),
+        source,
+    })?;
+    validate_config(config, path)
+}
+
+fn validate_config(mut config: Config, path: &Path) -> Result<Config, ConfigError> {
+    let invalid = |reason: String| ConfigError::Invalid {
+        path: path.into(),
+        reason,
+    };
+    config
+        .theme
+        .validate()
+        .map_err(|e| invalid(e.to_string()))?;
+    config
+        .resolved_keybindings()
+        .map_err(|e| invalid(e.to_string()))?;
+    if config
+        .navigation
+        .items
+        .iter()
+        .enumerate()
+        .any(|(i, item)| config.navigation.items[..i].contains(item))
+    {
+        return Err(invalid(
+            "navigation.items must not contain duplicates".into(),
+        ));
+    }
+    if !matches!(config.sidebar.position.as_str(), "left" | "right") {
+        return Err(invalid("sidebar.position must be left or right".into()));
+    }
+    if !config.terminal.font_size.is_finite() || !config.window.opacity.is_finite() {
+        return Err(invalid(
+            "terminal.font-size and window.opacity must be finite".into(),
+        ));
+    }
     migrate_legacy_scrollback_default(&mut config);
     validate_workspace_directory(&mut config, path)?;
     Ok(config)
@@ -846,7 +872,14 @@ pub fn load_or_default() -> Result<Config, ConfigError> {
 
 /// Load TOML layers in order. Tables merge recursively and later scalar/array values win.
 pub fn load_layered(paths: &[PathBuf]) -> Result<Config, ConfigError> {
-    let mut merged = toml::Value::try_from(Config::default()).expect("default config serializes");
+    if let [path] = paths
+        && path.exists()
+    {
+        return load(path);
+    }
+    // Serde supplies missing defaults once, after merging explicit user layers.
+    // An explicit [keybindings] table replaces the built-in map on startup too.
+    let mut merged = toml::Value::Table(Default::default());
     for path in paths {
         if !path.exists() {
             continue;
@@ -854,19 +887,17 @@ pub fn load_layered(paths: &[PathBuf]) -> Result<Config, ConfigError> {
         let overlay: toml::Value = parse_file(path)?;
         merge_values(&mut merged, overlay);
     }
-    let mut config: Config = merged.try_into().map_err(|source| ConfigError::Parse {
+    let config: Config = merged.try_into().map_err(|source| ConfigError::Parse {
         path: paths.last().cloned().unwrap_or_default(),
         source,
     })?;
-    migrate_legacy_scrollback_default(&mut config);
-    validate_workspace_directory(
-        &mut config,
+    validate_config(
+        config,
         paths
             .last()
             .map(PathBuf::as_path)
             .unwrap_or_else(|| Path::new("<defaults>")),
-    )?;
-    Ok(config)
+    )
 }
 
 fn migrate_legacy_scrollback_default(config: &mut Config) {
@@ -981,14 +1012,6 @@ fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((metadata.modified().ok()?, metadata.len()))
 }
 
-pub fn load_project(root: &Path) -> Result<Option<ProjectConfig>, ConfigError> {
-    let path = root.join(".wmcterm.toml");
-    if !path.exists() {
-        return Ok(None);
-    }
-    parse_file(&path).map(Some)
-}
-
 fn read_text(path: &Path) -> Result<String, ConfigError> {
     fs::read_to_string(path).map_err(|source| ConfigError::Read {
         path: path.into(),
@@ -1031,7 +1054,7 @@ mod tests {
         let custom: Config = toml::from_str("[notifications]\nretention-days = 14").unwrap();
         assert_eq!(custom.notifications.retention_days, 14);
         assert!(value.navigation.visible);
-        assert_eq!(value.navigation.position, NavigationPosition::Bottom);
+        assert_eq!(value.navigation.position, NavigationPosition::Top);
         assert_eq!(
             Config::default().terminal.font_family,
             "Maple Mono Normal NF"
@@ -1068,6 +1091,36 @@ mod tests {
         config.terminal.scrollback = LEGACY_DEFAULT_SCROLLBACK_BYTES;
         migrate_legacy_scrollback_default(&mut config);
         assert_eq!(config.terminal.scrollback, DEFAULT_SCROLLBACK_BYTES);
+    }
+
+    #[test]
+    fn invalid_theme_is_rejected_without_panicking() {
+        for color in ["#中文", "#a中bc", "#abcde中", "##abcdef"] {
+            assert!(color.parse::<ThemeColor>().is_err());
+        }
+        assert!(parse_config("[theme]\npalette=[]", Path::new("test")).is_err());
+    }
+
+    #[test]
+    fn reload_matches_startup_for_explicit_shortcut_tables() {
+        let path = std::env::temp_dir().join(format!("wmcterm-reload-{}.toml", std::process::id()));
+        let mut reload = ConfigReloader::new(vec![path.clone()]);
+        for keys in ["", "'ctrl+shift+p'='command_palette'"] {
+            fs::write(
+                &path,
+                format!("[ui]\nlegacy_shortcuts=false\n[keybindings]\n{keys}"),
+            )
+            .unwrap();
+            let cold = load(&path).unwrap();
+            let warm = reload.reload_if_changed().unwrap().unwrap();
+            assert_eq!(cold.keybindings, warm.keybindings);
+            assert!(!warm.keybindings.contains_key("ctrl+shift+d"));
+        }
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            reload.reload().unwrap().keybindings,
+            Config::default().keybindings
+        );
     }
 
     #[test]

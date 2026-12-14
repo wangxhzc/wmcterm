@@ -393,7 +393,6 @@ impl WmctermApplication {
             .is_some_and(|(request_id, _)| request_id == &request.request_id)
         {
             self.agent_request_detail = None;
-            self.agent_request_detail_scrollbar_drag = None;
         }
         if let Ok(surface) = uuid::Uuid::parse_str(&request.surface_id) {
             if let Some(notification) =

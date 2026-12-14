@@ -258,11 +258,11 @@ impl Language {
         }
     }
 
-    pub(crate) const fn confirm(self) -> &'static str {
+    pub(crate) const fn start_full_access(self) -> &'static str {
         if self.is_chinese() {
-            "确认"
+            "以完全访问启动 Ctrl+Enter"
         } else {
-            "Confirm"
+            "Full access · Ctrl+Enter"
         }
     }
 
@@ -592,11 +592,6 @@ impl Language {
             return fallback;
         }
         match id {
-            "orchestration.tasks" => "打开项目任务",
-            "orchestration.codex_setup" => "后台 Codex 设置",
-            "orchestration.diff.toggle_layout" => "切换差异布局",
-            "project.navigate" => "打开已注册项目",
-            "project.register_directory" => "注册当前工作区为项目",
             "workspace.new" => "新建工作区",
             "workspace.close" => "关闭工作区",
             "workspace.rename" => "重命名工作区",
@@ -625,7 +620,8 @@ impl Language {
             "notifications.toggle" => "显示或隐藏通知",
             "notifications.latest_unread" => "跳转到最新未读通知",
             "notifications.toggle_unread" => "切换当前通知未读状态",
-            "settings.open" => "打开设置",
+            "settings.open" => "应用设置",
+            "settings.edit_file" => "编辑配置文件",
             "window.new" => "新建窗口",
             "app.quit" => "退出 wmcterm",
             _ => fallback,

@@ -9,7 +9,10 @@ rust-version.workspace = true
 directories.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-wmcterm-agent = { path = "../wmcterm-agent" }
-wmcterm-core = { path = "../wmcterm-core" }
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+uuid.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
 uuid.workspace = true

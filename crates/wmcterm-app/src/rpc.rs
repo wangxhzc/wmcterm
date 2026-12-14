@@ -37,7 +37,13 @@ impl WmctermApplication {
                 "unread_notifications": self.state.notifications.iter().filter(|item| !item.read).count(),
             })),
             "app.capabilities" => Ok(json!({
-                "orchestration": {"available": cfg!(target_os = "linux"), "backend": "wmctermd", "phase": "p1", "agent_execution": false},
+                "application_settings": {
+                    "actions": ["settings.open", "settings.edit_file"],
+                    "navigation_positions": ["top", "bottom"],
+                    "sidebar_positions": ["left", "right"],
+                    "restart_required": ["terminal.font-family"],
+                    "new_terminal": ["terminal.scrollback", "terminal.scrollback-lines"]
+                },
                 "protocol_version": 5,
                 "product": "wmcterm",
                 "supported_agents": AgentKind::ALL,

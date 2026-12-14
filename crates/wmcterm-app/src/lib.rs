@@ -6,16 +6,18 @@ mod codex_tool_hooks;
 mod document_refresh;
 #[cfg(test)]
 mod focus_regression;
+mod gui;
+mod gui_chrome;
+mod gui_editors;
+mod gui_menus;
+mod gui_notifications;
 mod i18n;
 #[cfg(test)]
 mod input_regression;
-mod orchestration_browser;
-mod production_setup;
-mod project_ui;
-use project_ui::MainMode;
 mod rpc;
 mod session_persistence;
 mod session_start_guard;
+mod settings;
 mod system_proxy;
 mod terminal_runtime;
 mod text_edit;
@@ -33,7 +35,7 @@ use std::thread;
 use anyhow::{Context, Result};
 use i18n::Language;
 use serde_json::{Value, json};
-use text_edit::{TextEditor, TextViewport};
+use text_edit::TextEditor;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
@@ -52,8 +54,8 @@ use wmcterm_agent::{
     validate_agent_process_identity,
 };
 use wmcterm_config::{
-    BellNotificationMode, Config, ConfigReloader, ResolvedKeybindings, Shortcut, ThemeColor,
-    ThemeConfig,
+    BellNotificationMode, Config, ConfigReloader, NavigationItem, NavigationPosition,
+    ResolvedKeybindings, Shortcut, ThemeColor, ThemeConfig,
 };
 use wmcterm_core::{
     Action, ActionRegistry, AgentKindId, AgentLaunchInfo, AgentLifecycleEvent, AgentLifecyclePhase,
@@ -300,19 +302,9 @@ fn terminal_context_ids(
 #[derive(Debug)]
 enum UserEvent {
     TerminalWake,
-    ProjectUi(project_ui::Reply),
+    EditorFailed(String),
     Rpc(Request, SyncSender<Response>),
     WorkspaceMetadata(Vec<WorkspaceMetadata>),
-    OrchestrationBrowser {
-        generation: u64,
-        view: orchestration_browser::View,
-        refresh: bool,
-        result: Box<Result<orchestration_browser::Projection, String>>,
-    },
-    OrchestrationWrite {
-        generation: u64,
-        result: Result<(), String>,
-    },
 }
 
 const UNMODIFIED_TAB_FOCUS_GRACE: std::time::Duration = std::time::Duration::from_millis(120);
@@ -449,9 +441,10 @@ struct ScrollbarDrag {
     last_offset: usize,
 }
 
-#[derive(Clone, Copy)]
-struct AgentRequestDetailScrollbarDrag {
-    grab_y: f32,
+struct SidebarMotion {
+    from: f32,
+    target: f32,
+    started: std::time::Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -500,7 +493,6 @@ enum PromptKind {
     ChangeWorkspaceDirectory,
     FindDirectory,
     FilterLogs,
-    Orchestration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -525,21 +517,6 @@ impl ManagedAgent {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TextEditShortcut {
-    SelectAll,
-    Copy,
-    Cut,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TextEditTarget {
-    WorkspaceSearch,
-    Prompt,
-    Palette,
-    Search,
-}
-
 struct TextPrompt {
     kind: PromptKind,
     editor: TextEditor,
@@ -551,7 +528,7 @@ enum CloseTarget {
     Surfaces(Vec<SurfaceId>),
     Workspace(uuid::Uuid),
     Application,
-    FullAccess(ManagedAgent),
+    FullAccess(ManagedAgent, WorkspaceId, PathBuf),
 }
 
 struct CloseConfirmation {
@@ -621,7 +598,6 @@ enum NavigationHover {
     NotificationClose(usize),
     NotificationMarkAllRead,
     AgentApproval(usize, usize),
-    ContextAction(usize),
     TitlebarButton(usize),
     EmptyPaneNew(PaneId),
     EmptyWorkspaceNew,
@@ -629,9 +605,10 @@ enum NavigationHover {
 
 #[derive(Clone, Copy)]
 enum TitlebarAction {
-    ToggleSidebar,
-    WorkspaceMode,
-    ProjectMode,
+    Settings,
+    NewWorkspace,
+    CommandPalette,
+    Workspace,
     ToggleNotifications,
     Minimize,
     ToggleMaximize,
@@ -640,7 +617,7 @@ enum TitlebarAction {
 
 struct TitlebarButton {
     action: TitlebarAction,
-    label: String,
+    badge: Option<String>,
     bounds: ui::Bounds,
     active: bool,
 }
@@ -765,7 +742,13 @@ fn clear_recoverable_terminal_notice(
 
 pub fn run() -> Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
-    let config = wmcterm_config::load_or_default().context("loading wmcterm configuration")?;
+    let (config, config_error) = match wmcterm_config::load_or_default() {
+        Ok(config) => (config, None),
+        Err(error) => {
+            tracing::warn!(%error, "using default settings until the configuration is corrected");
+            (Config::default(), Some(error.to_string()))
+        }
+    };
     let mut restored = state_path()
         .filter(|path| path.exists())
         .and_then(|path| load_session(&path).ok());
@@ -842,6 +825,7 @@ pub fn run() -> Result<()> {
         restored_agent_sessions,
         restored_codex,
     )?;
+    app.config_error = config_error;
     event_loop.run_app(&mut app)?;
     let session = app.session_snapshot(true);
     if let Some(mut persistence) = app.session_persistence.take() {
@@ -1077,6 +1061,7 @@ impl ManagedCodexRuntime {
 
 struct WmctermApplication {
     managed_codex: HashMap<TerminalId, ManagedCodexRuntime>,
+    gui: Option<gui::Gui>,
     renderer: Option<GpuRenderer>,
     state: AppState,
     terminals: HashMap<TerminalId, TerminalRuntime>,
@@ -1092,15 +1077,8 @@ struct WmctermApplication {
     palette_index: usize,
     palette_scroll: usize,
     palette_query: TextEditor,
-    orchestration_view: Option<orchestration_browser::View>,
-    project_ui: project_ui::ProjectUi,
-    orchestration_generation: u64,
-    orchestration_refresh_in_flight: bool,
-    orchestration_rows: Option<Result<orchestration_browser::Projection, String>>,
-    orchestration_prompt: Option<orchestration_browser::Prompt>,
-    orchestration_write: Option<project_ui::ExecutionWrite>,
-    orchestration_loading: bool,
-    orchestration_refresh: Option<(orchestration_browser::View, std::time::Instant)>,
+    settings: Option<settings::Panel>,
+    config_error: Option<String>,
     notifications_visible: bool,
     notification_scroll: usize,
     notification_selection: usize,
@@ -1108,9 +1086,10 @@ struct WmctermApplication {
     agent_request_selection: usize,
     agent_request_action: usize,
     agent_request_detail: Option<(String, usize)>,
-    agent_request_detail_scrollbar_drag: Option<AgentRequestDetailScrollbarDrag>,
+
     sidebar_visible: bool,
-    sidebar_scroll: usize,
+    sidebar_scroll: f32,
+    sidebar_motion: Option<SidebarMotion>,
     workspace_search: TextEditor,
     workspace_search_focused: bool,
     /// Logical UI size. The renderer converts the scene to physical pixels.
@@ -1134,7 +1113,7 @@ struct WmctermApplication {
     workspace_drag: Option<WorkspaceDrag>,
     scrollbar_drag: Option<ScrollbarDrag>,
     mouse_pressed: bool,
-    text_edit_drag: Option<TextEditTarget>,
+
     terminal_mouse_capture: Option<(PaneId, TerminalId, MouseButtonInput)>,
     terminal_key_presses: HashMap<PhysicalKey, (TerminalId, KeyInput)>,
     input_focus_terminal: Option<TerminalId>,
@@ -1232,7 +1211,7 @@ impl WmctermApplication {
         proxy: AppEventProxy,
         config: Config,
         restored: Option<AppState>,
-        mut commands: HashMap<TerminalId, String>,
+        commands: HashMap<TerminalId, String>,
         restored_history: HashMap<TerminalId, String>,
         restored_window: Option<WindowState>,
         restored_agent_sessions: HashMap<SurfaceId, AgentSession>,
@@ -1251,7 +1230,7 @@ impl WmctermApplication {
             .and_then(|v| v.to_str())
             .unwrap_or("wmcterm")
             .to_owned();
-        let mut state = restored.unwrap_or_else(|| AppState::new(name, cwd.clone()));
+        let mut state = restored.unwrap_or_else(|| AppState::new(name, cwd));
         for workspace in &mut state.workspaces {
             workspace.cwd =
                 wmcterm_config::normalize_windows_path(std::mem::take(&mut workspace.cwd));
@@ -1260,28 +1239,6 @@ impl WmctermApplication {
             for workspace in &mut state.workspaces {
                 if windows_paths_equal(&workspace.cwd, &raw_process_cwd) {
                     workspace.cwd = process_cwd.clone();
-                }
-            }
-        }
-        if commands.is_empty()
-            && let Some(project) = wmcterm_config::load_project(&cwd)?
-            && let Some(workspace) = state.workspaces.first_mut()
-        {
-            if let Some(name) = project.workspace.name {
-                workspace.name = name;
-            }
-            let pane_id = workspace.active_pane;
-            for item in project.commands {
-                let surface = wmcterm_core::Surface::terminal(item.name);
-                let terminal = match surface.kind {
-                    SurfaceKind::Terminal(id) => id,
-                    _ => continue,
-                };
-                commands.insert(terminal, item.command);
-                let surface_id = surface.id;
-                state.surfaces.insert(surface_id, surface);
-                if let Some(pane) = state.panes.get_mut(&pane_id) {
-                    pane.surfaces.push(surface_id);
                 }
             }
         }
@@ -1321,6 +1278,7 @@ impl WmctermApplication {
         };
         let mut app = Self {
             managed_codex: restored_codex,
+            gui: None,
             renderer: None,
             state,
             terminals: HashMap::new(),
@@ -1336,15 +1294,8 @@ impl WmctermApplication {
             palette_index: 0,
             palette_scroll: 0,
             palette_query: TextEditor::default(),
-            orchestration_view: None,
-            project_ui: project_ui::ProjectUi::default(),
-            orchestration_generation: 0,
-            orchestration_refresh_in_flight: false,
-            orchestration_rows: None,
-            orchestration_prompt: None,
-            orchestration_write: None,
-            orchestration_loading: false,
-            orchestration_refresh: None,
+            settings: None,
+            config_error: None,
             notifications_visible: false,
             notification_scroll: 0,
             notification_selection: 0,
@@ -1352,9 +1303,10 @@ impl WmctermApplication {
             agent_request_selection: 0,
             agent_request_action: 0,
             agent_request_detail: None,
-            agent_request_detail_scrollbar_drag: None,
+
             sidebar_visible: true,
-            sidebar_scroll: 0,
+            sidebar_scroll: 0.,
+            sidebar_motion: None,
             workspace_search: TextEditor::default(),
             workspace_search_focused: false,
             window_size: restored_window
@@ -1379,7 +1331,7 @@ impl WmctermApplication {
             workspace_drag: None,
             scrollbar_drag: None,
             mouse_pressed: false,
-            text_edit_drag: None,
+
             terminal_mouse_capture: None,
             terminal_key_presses: HashMap::new(),
             input_focus_terminal: None,
@@ -1853,12 +1805,18 @@ impl WmctermApplication {
         match reloader.reload_if_changed() {
             Ok(Some(config)) => match config.resolved_keybindings() {
                 Ok(keybindings) => {
-                    self.terminal_font_size = config.terminal.font_size.clamp(8.0, 40.0);
+                    self.config_error = None;
+                    if self.config.terminal.font_size != config.terminal.font_size {
+                        self.terminal_font_size = config.terminal.font_size.clamp(8.0, 40.0);
+                    }
                     self.language = Language::resolve(config.ui.language);
                     self.config = config;
                     self.last_notification_cleanup = None;
                     self.keybindings = keybindings;
                     if let Some(renderer) = &mut self.renderer {
+                        renderer
+                            .window()
+                            .set_decorations(self.config.window.decorations);
                         renderer.set_transparent(self.config.window.opacity < 1.0);
                     }
                     let theme = terminal_theme(&self.config.theme);
@@ -1873,7 +1831,14 @@ impl WmctermApplication {
                 Err(error) => tracing::warn!(%error, "ignoring invalid reloaded keybindings"),
             },
             Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "reloading configuration failed"),
+            Err(error) => {
+                let message = error.to_string();
+                if self.config_error.as_ref() != Some(&message) {
+                    tracing::warn!(%error, "reloading configuration failed");
+                    self.config_error = Some(message);
+                    self.rebuild_scene();
+                }
+            }
         }
     }
 
@@ -2208,7 +2173,6 @@ impl WmctermApplication {
             match event.logical_key {
                 Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Enter) => {
                     self.agent_request_detail = None;
-                    self.agent_request_detail_scrollbar_drag = None;
                 }
                 Key::Named(NamedKey::ArrowUp) => self.scroll_agent_request_detail(-1),
                 Key::Named(NamedKey::ArrowDown) => self.scroll_agent_request_detail(1),
@@ -2248,7 +2212,12 @@ impl WmctermApplication {
         }
         if self.close_confirmation.is_some() {
             match event.logical_key {
-                Key::Named(NamedKey::Enter) => self.confirm_close(),
+                Key::Named(NamedKey::Enter)
+                    if !event.repeat
+                        && (!self.full_access_pending() || self.modifiers.control_key()) =>
+                {
+                    self.confirm_close()
+                }
                 Key::Named(NamedKey::Escape) => {
                     self.close_confirmation = None;
                     self.update_navigation_hover();
@@ -2257,6 +2226,10 @@ impl WmctermApplication {
                 }
                 _ => {}
             }
+            return;
+        }
+        if self.settings.is_some() {
+            self.settings_key(event);
             return;
         }
         if self.tab_overflow_menu.is_some()
@@ -2321,472 +2294,7 @@ impl WmctermApplication {
             self.rebuild_scene();
             return;
         }
-        if self.workspace_search_focused {
-            if let Some(shortcut) = text_edit_shortcut(event, self.modifiers) {
-                let copied = apply_text_edit_shortcut(&mut self.workspace_search, shortcut);
-                if let (Some(clipboard), Some(text)) = (&mut self.clipboard, copied) {
-                    let _ = clipboard.set_text(text);
-                }
-                self.sidebar_scroll = 0;
-                self.rebuild_scene();
-                return;
-            }
-            let paste = matches!(&event.logical_key, Key::Character(value) if value.eq_ignore_ascii_case("v"))
-                && (self.modifiers.control_key() || self.modifiers.super_key());
-            if paste {
-                if let Some(text) = self
-                    .clipboard
-                    .as_mut()
-                    .and_then(|clipboard| clipboard.get_text().ok())
-                {
-                    self.workspace_search.insert(&text);
-                    self.sidebar_scroll = 0;
-                    self.rebuild_scene();
-                }
-                return;
-            }
-            match &event.logical_key {
-                Key::Named(NamedKey::Escape) => {
-                    self.workspace_search_focused = false;
-                }
-                Key::Named(NamedKey::Enter) => {
-                    if let Some(index) = self.filtered_workspace_indices().first().copied() {
-                        self.state.active_workspace = index;
-                        self.resize_terminals();
-                    }
-                    self.workspace_search_focused = false;
-                }
-                Key::Named(NamedKey::Backspace) => self.workspace_search.backspace(),
-                Key::Named(NamedKey::Delete) => self.workspace_search.delete(),
-                Key::Named(NamedKey::ArrowLeft) => self
-                    .workspace_search
-                    .move_left_with_selection(self.modifiers.shift_key()),
-                Key::Named(NamedKey::ArrowRight) => self
-                    .workspace_search
-                    .move_right_with_selection(self.modifiers.shift_key()),
-                Key::Named(NamedKey::Home) => self
-                    .workspace_search
-                    .move_home_with_selection(self.modifiers.shift_key()),
-                Key::Named(NamedKey::End) => self
-                    .workspace_search
-                    .move_end_with_selection(self.modifiers.shift_key()),
-                Key::Named(NamedKey::Space)
-                    if !self.modifiers.control_key()
-                        && !self.modifiers.super_key()
-                        && !self.modifiers.alt_key()
-                        && !self.workspace_search.has_preedit() =>
-                {
-                    self.workspace_search.insert(" ");
-                }
-                Key::Character(value)
-                    if !self.modifiers.control_key()
-                        && !self.modifiers.super_key()
-                        && !self.modifiers.alt_key()
-                        && !self.workspace_search.has_preedit() =>
-                {
-                    self.workspace_search.insert(value);
-                }
-                _ => {}
-            }
-            self.sidebar_scroll = 0;
-            self.rebuild_scene();
-            return;
-        }
-        if self.prompt.is_some() {
-            if matches!(
-                event.logical_key,
-                Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown)
-            ) && !self.agent_input_options().is_empty()
-            {
-                let options = self.agent_input_options();
-                let selected = self.prompt.as_ref().and_then(|prompt| {
-                    options
-                        .iter()
-                        .position(|value| value == prompt.editor.text())
-                });
-                let index = if matches!(event.logical_key, Key::Named(NamedKey::ArrowDown)) {
-                    selected.map_or(0, |index| (index + 1).min(options.len() - 1))
-                } else {
-                    selected.map_or(options.len() - 1, |index| index.saturating_sub(1))
-                };
-                let value = options[index].clone();
-                if let Some(prompt) = &mut self.prompt {
-                    prompt.editor = TextEditor::new(value);
-                    prompt.error = None;
-                }
-                self.rebuild_scene();
-                return;
-            }
-            if let Some(shortcut) = text_edit_shortcut(event, self.modifiers) {
-                let copied = self
-                    .prompt
-                    .as_mut()
-                    .and_then(|prompt| apply_text_edit_shortcut(&mut prompt.editor, shortcut));
-                if let (Some(clipboard), Some(text)) = (&mut self.clipboard, copied) {
-                    let _ = clipboard.set_text(text);
-                }
-                self.rebuild_scene();
-                return;
-            }
-            let paste = matches!(&event.logical_key, Key::Character(value) if value.eq_ignore_ascii_case("v"))
-                && (self.modifiers.control_key() || self.modifiers.super_key());
-            if paste {
-                let text = self
-                    .clipboard
-                    .as_mut()
-                    .and_then(|clipboard| clipboard.get_text().ok());
-                if let (Some(prompt), Some(text)) = (&mut self.prompt, text) {
-                    prompt.editor.insert(&text);
-                    prompt.error = None;
-                    self.rebuild_scene();
-                }
-                return;
-            }
-            match &event.logical_key {
-                Key::Named(NamedKey::Escape) => {
-                    self.prompt = None;
-                    self.agent_input_edit = None;
-                    self.orchestration_prompt = None;
-                    self.rebuild_scene();
-                }
-                Key::Named(NamedKey::Enter) => self.submit_prompt(),
-                Key::Named(NamedKey::Backspace) => {
-                    if let Some(prompt) = &mut self.prompt {
-                        prompt.editor.backspace();
-                        prompt.error = None;
-                    }
-                    self.rebuild_scene();
-                }
-                Key::Named(NamedKey::Delete) => {
-                    if let Some(prompt) = &mut self.prompt {
-                        prompt.editor.delete();
-                        prompt.error = None;
-                    }
-                    self.rebuild_scene();
-                }
-                Key::Named(NamedKey::ArrowLeft) => {
-                    if let Some(prompt) = &mut self.prompt {
-                        prompt
-                            .editor
-                            .move_left_with_selection(self.modifiers.shift_key());
-                    }
-                    self.rebuild_scene();
-                }
-                Key::Named(NamedKey::ArrowRight) => {
-                    if let Some(prompt) = &mut self.prompt {
-                        prompt
-                            .editor
-                            .move_right_with_selection(self.modifiers.shift_key());
-                    }
-                    self.rebuild_scene();
-                }
-                Key::Named(NamedKey::Home) => {
-                    if let Some(prompt) = &mut self.prompt {
-                        prompt
-                            .editor
-                            .move_home_with_selection(self.modifiers.shift_key());
-                    }
-                    self.rebuild_scene();
-                }
-                Key::Named(NamedKey::End) => {
-                    if let Some(prompt) = &mut self.prompt {
-                        prompt
-                            .editor
-                            .move_end_with_selection(self.modifiers.shift_key());
-                    }
-                    self.rebuild_scene();
-                }
-                Key::Named(NamedKey::Space)
-                    if !self.modifiers.control_key()
-                        && !self.modifiers.super_key()
-                        && !self.modifiers.alt_key() =>
-                {
-                    if let Some(prompt) = &mut self.prompt {
-                        if prompt.editor.has_preedit() {
-                            return;
-                        }
-                        prompt.editor.insert(" ");
-                        prompt.error = None;
-                    }
-                    self.rebuild_scene();
-                }
-                Key::Character(value)
-                    if !self.modifiers.control_key()
-                        && !self.modifiers.super_key()
-                        && !self.modifiers.alt_key() =>
-                {
-                    if let Some(prompt) = &mut self.prompt {
-                        // While an IME preedit is active, only Ime::Commit owns
-                        // text insertion. This avoids committing composition twice.
-                        if prompt.editor.has_preedit() {
-                            return;
-                        }
-                        prompt.editor.insert(value);
-                        prompt.error = None;
-                    }
-                    self.rebuild_scene();
-                }
-                _ => {}
-            }
-            return;
-        }
-        if self.search_visible && self.search_focused {
-            if let Some(shortcut) = text_edit_shortcut(event, self.modifiers) {
-                let copied = apply_text_edit_shortcut(&mut self.search_editor, shortcut);
-                if let (Some(clipboard), Some(text)) = (&mut self.clipboard, copied) {
-                    let _ = clipboard.set_text(text);
-                }
-                self.search_active(1);
-                return;
-            }
-            let paste = matches!(&event.logical_key, Key::Character(value) if value.eq_ignore_ascii_case("v"))
-                && (self.modifiers.control_key() || self.modifiers.super_key());
-            if paste {
-                if let Some(text) = self
-                    .clipboard
-                    .as_mut()
-                    .and_then(|clipboard| clipboard.get_text().ok())
-                {
-                    self.search_editor.insert(&text);
-                    self.search_active(1);
-                }
-                return;
-            }
-            match &event.logical_key {
-                Key::Named(NamedKey::Escape) => {
-                    self.search_visible = false;
-                    self.search_focused = false;
-                    self.rebuild_scene();
-                }
-                Key::Named(NamedKey::Enter) => {
-                    self.search_active(if self.modifiers.shift_key() { -1 } else { 1 });
-                }
-                Key::Named(NamedKey::Backspace) => {
-                    self.search_editor.backspace();
-                    self.search_active(1);
-                }
-                Key::Named(NamedKey::Delete) => {
-                    self.search_editor.delete();
-                    self.search_active(1);
-                }
-                Key::Named(NamedKey::ArrowLeft) => {
-                    self.search_editor
-                        .move_left_with_selection(self.modifiers.shift_key());
-                    self.rebuild_scene();
-                }
-                Key::Named(NamedKey::ArrowRight) => {
-                    self.search_editor
-                        .move_right_with_selection(self.modifiers.shift_key());
-                    self.rebuild_scene();
-                }
-                Key::Named(NamedKey::Home) => {
-                    self.search_editor
-                        .move_home_with_selection(self.modifiers.shift_key());
-                    self.rebuild_scene();
-                }
-                Key::Named(NamedKey::End) => {
-                    self.search_editor
-                        .move_end_with_selection(self.modifiers.shift_key());
-                    self.rebuild_scene();
-                }
-                Key::Named(NamedKey::Space)
-                    if !self.modifiers.control_key()
-                        && !self.modifiers.super_key()
-                        && !self.modifiers.alt_key() =>
-                {
-                    if self.search_editor.has_preedit() {
-                        return;
-                    }
-                    self.search_editor.insert(" ");
-                    self.search_active(1);
-                }
-                Key::Character(value)
-                    if !self.modifiers.control_key()
-                        && !self.modifiers.super_key()
-                        && !self.modifiers.alt_key() =>
-                {
-                    if self.search_editor.has_preedit() {
-                        return;
-                    }
-                    self.search_editor.insert(value);
-                    self.search_active(1);
-                }
-                _ => {}
-            }
-            return;
-        }
-        if self.palette_visible {
-            if let Some(shortcut) = shortcut_for_event(event, self.modifiers) {
-                let action = self.keybindings.action_for(&shortcut);
-                if action == Some("command.palette")
-                    || (action.is_none()
-                        && self.config.ui.legacy_shortcuts
-                        && self.modifiers.control_key()
-                        && self.modifiers.shift_key()
-                        && physical_ascii_character(event.physical_key) == Some('p'))
-                {
-                    self.set_command_palette_visible(false);
-                    return;
-                }
-            }
-            if matches!(
-                self.orchestration_view,
-                Some(orchestration_browser::View::Patch { .. })
-            ) && self.orchestration_prompt.is_none()
-                && let Some(shortcut) = shortcut_for_event(event, self.modifiers)
-                && self.keybindings.action_for(&shortcut)
-                    == Some("orchestration.diff.toggle_layout")
-            {
-                self.execute_action("orchestration.diff.toggle_layout");
-                return;
-            }
-            if let Some(shortcut) = text_edit_shortcut(event, self.modifiers) {
-                let copied = apply_text_edit_shortcut(&mut self.palette_query, shortcut);
-                if let (Some(clipboard), Some(text)) = (&mut self.clipboard, copied) {
-                    let _ = clipboard.set_text(text);
-                }
-                self.palette_index = 0;
-                self.palette_scroll = 0;
-                self.palette_hover = None;
-                self.rebuild_scene();
-                return;
-            }
-            let paste = matches!(&event.logical_key, Key::Character(value) if value.eq_ignore_ascii_case("v"))
-                && (self.modifiers.control_key() || self.modifiers.super_key());
-            if paste {
-                if let Some(text) = self
-                    .clipboard
-                    .as_mut()
-                    .and_then(|clipboard| clipboard.get_text().ok())
-                {
-                    self.palette_query.insert(&text);
-                    self.palette_index = 0;
-                    self.palette_scroll = 0;
-                    self.palette_hover = None;
-                    self.rebuild_scene();
-                }
-                return;
-            }
-            match event.logical_key {
-                Key::Named(NamedKey::ArrowUp) => {
-                    self.palette_hover = None;
-                    self.palette_index = self.palette_index.saturating_sub(1);
-                    let registry = ActionRegistry::default();
-                    let count = self.palette_actions(&registry).len();
-                    self.ensure_palette_selection_visible(count);
-                    self.rebuild_scene();
-                    return;
-                }
-                Key::Named(NamedKey::ArrowDown) => {
-                    self.palette_hover = None;
-                    let registry = ActionRegistry::default();
-                    let count = self.palette_actions(&registry).len();
-                    self.palette_index = (self.palette_index + 1).min(count.saturating_sub(1));
-                    self.ensure_palette_selection_visible(count);
-                    self.rebuild_scene();
-                    return;
-                }
-                Key::Named(NamedKey::Enter) => {
-                    self.execute_palette_action();
-                    return;
-                }
-                Key::Named(NamedKey::Escape) => {
-                    self.set_command_palette_visible(false);
-                    return;
-                }
-                Key::Named(NamedKey::Backspace) => {
-                    self.palette_query.backspace();
-                    self.palette_index = 0;
-                    self.palette_scroll = 0;
-                    self.palette_hover = None;
-                    self.rebuild_scene();
-                    return;
-                }
-                Key::Named(NamedKey::Delete) => {
-                    self.palette_query.delete();
-                    self.palette_index = 0;
-                    self.palette_scroll = 0;
-                    self.palette_hover = None;
-                    self.rebuild_scene();
-                    return;
-                }
-                Key::Named(NamedKey::ArrowLeft) => {
-                    self.palette_query
-                        .move_left_with_selection(self.modifiers.shift_key());
-                    self.rebuild_scene();
-                    return;
-                }
-                Key::Named(NamedKey::ArrowRight) => {
-                    self.palette_query
-                        .move_right_with_selection(self.modifiers.shift_key());
-                    self.rebuild_scene();
-                    return;
-                }
-                Key::Named(NamedKey::Home) => {
-                    self.palette_query
-                        .move_home_with_selection(self.modifiers.shift_key());
-                    self.rebuild_scene();
-                    return;
-                }
-                Key::Named(NamedKey::End) => {
-                    self.palette_query
-                        .move_end_with_selection(self.modifiers.shift_key());
-                    self.rebuild_scene();
-                    return;
-                }
-                Key::Named(NamedKey::Space)
-                    if !self.modifiers.control_key()
-                        && !self.modifiers.super_key()
-                        && !self.modifiers.alt_key() =>
-                {
-                    if self.palette_query.has_preedit() {
-                        return;
-                    }
-                    self.palette_query.insert(" ");
-                    self.palette_index = 0;
-                    self.palette_scroll = 0;
-                    self.palette_hover = None;
-                    self.rebuild_scene();
-                    return;
-                }
-                Key::Character(ref value)
-                    if !self.modifiers.control_key()
-                        && !self.modifiers.super_key()
-                        && !self.modifiers.alt_key() =>
-                {
-                    if self.palette_query.has_preedit() {
-                        return;
-                    }
-                    self.palette_query.insert(value);
-                    self.palette_index = 0;
-                    self.palette_scroll = 0;
-                    self.palette_hover = None;
-                    self.rebuild_scene();
-                    return;
-                }
-                _ => {}
-            }
-            return;
-        }
-        if self.project_ui.mode == MainMode::Project {
-            let configured = shortcut_for_event(event, self.modifiers)
-                .and_then(|shortcut| self.keybindings.action_for(&shortcut));
-            if !self.project_modal()
-                && (configured == Some("command.palette")
-                    || configured.is_none()
-                        && self.config.ui.legacy_shortcuts
-                        && self.modifiers.control_key()
-                        && self.modifiers.shift_key()
-                        && physical_ascii_character(event.physical_key) == Some('p'))
-            {
-                self.set_command_palette_visible(true);
-            } else if !self.project_modal()
-                && configured == Some("orchestration.diff.toggle_layout")
-            {
-                self.execute_action("orchestration.diff.toggle_layout");
-            } else {
-                self.project_key(event);
-            }
+        if self.gui_editor_key(event) {
             return;
         }
         if self.handle_exited_terminal_key(event) {
@@ -2830,9 +2338,7 @@ impl WmctermApplication {
                         return;
                     }
                     Some('b') => {
-                        self.sidebar_visible = !self.sidebar_visible;
-                        self.resize_terminals();
-                        self.rebuild_scene();
+                        self.execute_action("sidebar.toggle");
                         return;
                     }
                     Some('n') => {
@@ -3082,25 +2588,8 @@ impl WmctermApplication {
             return;
         }
         self.reset_cursor_blink();
-        if self.workspace_search_focused {
-            self.workspace_search.insert(&text);
-            self.sidebar_scroll = 0;
-            self.rebuild_scene();
-        } else if let Some(prompt) = &mut self.prompt {
-            prompt.editor.insert(&text);
-            prompt.error = None;
-            self.rebuild_scene();
-        } else if self.search_visible && self.search_focused {
-            self.search_editor.insert(&text);
-            self.search_active(1);
-        } else if self.palette_visible {
-            self.palette_query.insert(&text);
-            self.palette_index = 0;
-            self.palette_scroll = 0;
-            self.palette_hover = None;
-            self.rebuild_scene();
-        } else if self.project_ui.mode == MainMode::Project {
-            self.project_insert(&text);
+        if self.text_editor_active() {
+            self.gui_editor_ime(egui::ImeEvent::Commit(text));
         } else if let Some(terminal) = self.active_terminal_id() {
             let notifications_changed = self.mark_terminal_notifications_read(terminal);
             if let Some(runtime) = self.terminals.get(&terminal) {
@@ -3128,21 +2617,10 @@ impl WmctermApplication {
         {
             return;
         }
-        if self.workspace_search_focused {
-            self.workspace_search.set_preedit(text);
-            self.rebuild_scene();
-        } else if let Some(prompt) = &mut self.prompt {
-            prompt.editor.set_preedit(text);
-            self.rebuild_scene();
-        } else if self.search_visible && self.search_focused {
-            self.search_editor.set_preedit(text);
-            self.rebuild_scene();
-        } else if self.palette_visible {
-            self.palette_query.set_preedit(text);
-            self.rebuild_scene();
-        } else if self.project_ui.mode == MainMode::Project {
-            self.project_preedit(text);
-        }
+        self.gui_editor_ime(egui::ImeEvent::Preedit {
+            text: text.to_owned(),
+            active_range_chars: None,
+        });
     }
 
     fn execute_palette_action(&mut self) {
@@ -3194,144 +2672,36 @@ impl WmctermApplication {
         if !self.config.ui.legacy_shortcuts {
             return None;
         }
-        Some(
-            match action_id {
-                "pane.split_right" => "Ctrl+Shift+D",
-                "pane.split_down" => "Ctrl+Shift+E",
-                "pane.close" => "Ctrl+Shift+W",
-                "surface.close" => "Ctrl+Shift+X",
-                "surface.new" => "Ctrl+Shift+T",
-                "workspace.new" => "Ctrl+Shift+A",
-                "workspace.rename" => "Ctrl+Shift+R",
-                "sidebar.toggle" => "Ctrl+Shift+B",
-                "notifications.toggle" => "Ctrl+Shift+N",
-                "notifications.latest_unread" => "Ctrl+Shift+U",
-                "surface.filter_logs" => "Ctrl+Shift+L",
-                "terminal.clear_scrollback" => "Ctrl+Shift+K",
-                "pane.zoom" => "Ctrl+Shift+Z",
-                "terminal.find" => "Ctrl+Alt+F",
-                "terminal.font_increase" => "Ctrl++",
-                "terminal.font_decrease" => "Ctrl+-",
-                "terminal.font_reset" => "Ctrl+0",
-                _ => return None,
-            }
-            .to_owned(),
-        )
-    }
-
-    fn orchestration_action(&mut self, action: orchestration_browser::Action) {
-        use orchestration_browser::Action;
-        match action {
-            Action::None => {}
-            Action::Prompt(prompt) => {
-                self.orchestration_prompt = Some(prompt);
-                self.prompt = Some(TextPrompt {
-                    kind: PromptKind::Orchestration,
-                    editor: TextEditor::default(),
-                    error: None,
-                });
-                self.rebuild_scene();
-            }
-            Action::OpenTaskList(project) => self.open_project_tasks(project),
-            Action::OpenDraft { project, task } => self.open_project_draft(project, task),
-            Action::OpenRuntime => self.open_runtime_control(),
-            Action::Show(view) => self.load_orchestration_view(view, None, false),
-            Action::Command {
-                method,
-                params,
-                view,
-            } => self.load_orchestration_view(view, Some((method, params)), false),
-        }
-    }
-
-    fn load_orchestration_view(
-        &mut self,
-        view: orchestration_browser::View,
-        command: Option<(&'static str, Value)>,
-        refresh: bool,
-    ) {
-        if refresh && self.orchestration_loading {
-            return;
-        }
-        if let Some((method, params)) = &command
-            && let Some(pending) = &self.orchestration_write
-            && (!pending.unknown
-                || !pending.checked
-                || pending.method != *method
-                || pending.params != *params)
+        let hint = match action_id {
+            "pane.split_right" => "Ctrl+Shift+D",
+            "pane.split_down" => "Ctrl+Shift+E",
+            "pane.close" => "Ctrl+Shift+W",
+            "surface.close" => "Ctrl+Shift+X",
+            "surface.new" => "Ctrl+Shift+T",
+            "workspace.new" => "Ctrl+Shift+A",
+            "workspace.rename" => "Ctrl+Shift+R",
+            "sidebar.toggle" => "Ctrl+Shift+B",
+            "notifications.toggle" => "Ctrl+Shift+N",
+            "notifications.latest_unread" => "Ctrl+Shift+U",
+            "surface.filter_logs" => "Ctrl+Shift+L",
+            "terminal.clear_scrollback" => "Ctrl+Shift+K",
+            "pane.zoom" => "Ctrl+Shift+Z",
+            "terminal.find" => "Ctrl+Alt+F",
+            "terminal.font_increase" => "Ctrl++",
+            "terminal.font_decrease" => "Ctrl+-",
+            "terminal.font_reset" => "Ctrl+0",
+            _ => return None,
+        };
+        if let Ok(shortcut) = hint.parse()
+            && self.keybindings.action_for(&shortcut).is_some()
         {
-            return;
+            return None;
         }
-        if !refresh {
-            self.project_browser_destination(&view);
-            self.project_restore_execution_scroll();
-        }
-        self.orchestration_loading = true;
-        self.orchestration_refresh_in_flight = refresh;
-        self.orchestration_generation = self.orchestration_generation.wrapping_add(1);
-        let generation = self.orchestration_generation;
-        if let Some((method, params)) = &command {
-            self.orchestration_write = Some(project_ui::ExecutionWrite {
-                generation,
-                method,
-                params: params.clone(),
-                view: view.clone(),
-                unknown: false,
-                checked: false,
-            });
-        }
-
-        if !refresh {
-            self.rebuild_scene();
-        }
-        let proxy = self.proxy.clone();
-        let language = self.language;
-        thread::spawn(move || {
-            let _worker = FramePhase::new("rpc_worker");
-            let action = match command {
-                Some((method, params)) => {
-                    let result = wmcterm_orchestration::call(method, params).map(|_| ());
-                    let _ = proxy.send_event(UserEvent::OrchestrationWrite {
-                        generation,
-                        result: result.clone(),
-                    });
-                    result
-                }
-                None => Ok(()),
-            };
-            let mut result = orchestration_browser::load(&view, language);
-            if let Err(error) = action {
-                if let Ok(projection) = &mut result {
-                    projection.operation_error = Some(error);
-                } else {
-                    result = Err(error);
-                }
-            }
-            let _ = proxy.send_event(UserEvent::OrchestrationBrowser {
-                generation,
-                view,
-                refresh,
-                result: Box::new(result),
-            });
-        });
+        Some(hint.to_owned())
     }
 
     fn execute_action(&mut self, action_id: &str) {
         match action_id {
-            "orchestration.tasks" => self.open_project_page(),
-            "orchestration.diff.toggle_layout" => {
-                if let Some(mut view @ orchestration_browser::View::Patch { .. }) =
-                    self.orchestration_view.clone()
-                {
-                    if let orchestration_browser::View::Patch { split, .. } = &mut view {
-                        *split = !*split;
-                    }
-                    self.load_orchestration_view(view, None, false);
-                }
-            }
-            "orchestration.codex_setup" => self.open_runtime_control(),
-            "project.navigate" => self.open_project_page(),
-            "project.register_directory" => self.open_project_registration(true),
             "command.palette" => {
                 self.set_command_palette_visible(!self.palette_visible);
             }
@@ -3391,12 +2761,11 @@ impl WmctermApplication {
             "terminal.font_decrease" => self.adjust_font_size(-1.0),
             "terminal.font_reset" => self.reset_font_size(),
             "sidebar.toggle" => {
-                if self.project_ui.mode == MainMode::Project {
-                    self.project_ui.sidebar = !self.project_ui.sidebar;
-                } else {
-                    self.sidebar_visible = !self.sidebar_visible;
-                    self.resize_terminals();
+                self.sidebar_visible = !self.sidebar_visible;
+                if !self.sidebar_visible {
+                    self.workspace_search_focused = false;
                 }
+                self.resize_terminals();
                 self.rebuild_scene();
             }
             "notifications.toggle" => {
@@ -3410,6 +2779,7 @@ impl WmctermApplication {
             "notifications.latest_unread" => self.jump_latest_unread(),
             "notifications.toggle_unread" => self.toggle_current_notification_unread(),
             "settings.open" => self.open_settings(),
+            "settings.edit_file" => self.edit_config(),
             "window.new" => match env::current_exe()
                 .and_then(|binary| ProcessCommand::new(binary).arg("gui").spawn().map(|_| ()))
             {
@@ -3421,38 +2791,48 @@ impl WmctermApplication {
         }
     }
 
-    fn open_settings(&mut self) {
+    fn edit_config(&mut self) {
         let Some(path) = wmcterm_config::config_path() else {
             return;
         };
-        let result = (|| -> Result<()> {
-            if !path.exists() {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
+        let proxy = self.proxy.clone();
+        let zh = self.language.is_chinese();
+        thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                if !path.exists() {
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    use std::io::Write;
+                    std::fs::File::create_new(&path)?
+                        .write_all(toml::to_string_pretty(&Config::default())?.as_bytes())?;
                 }
-                std::fs::write(&path, toml::to_string_pretty(&Config::default())?)?;
+                let program = if cfg!(windows) {
+                    "notepad.exe"
+                } else if cfg!(target_os = "macos") {
+                    "open"
+                } else {
+                    "xdg-open"
+                };
+                let status = ProcessCommand::new(program).arg(&path).status()?;
+                anyhow::ensure!(status.success(), "{program} {status}");
+                Ok(())
+            })();
+            if let Err(error) = result {
+                let label = if zh { "打开失败" } else { "Open failed" };
+                let _ = proxy.send_event(UserEvent::EditorFailed(format!(
+                    "{label} ({error}) {}",
+                    path.display()
+                )));
             }
-            #[cfg(target_os = "linux")]
-            ProcessCommand::new("xdg-open").arg(&path).spawn()?;
-            #[cfg(target_os = "macos")]
-            ProcessCommand::new("open").arg(&path).spawn()?;
-            #[cfg(windows)]
-            ProcessCommand::new("notepad.exe").arg(&path).spawn()?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            tracing::error!(%error, "opening settings failed");
-        }
+        });
+        self.rebuild_scene();
     }
 
     fn pane_rects(&self) -> Vec<(PaneId, Rect)> {
         let mut output = Vec::new();
         if let Some(workspace) = self.state.active_workspace() {
-            let area = terminal_workspace_area(
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                self.sidebar_width(),
-            );
+            let area = self.workspace_area();
             if self
                 .state
                 .panes
@@ -3471,6 +2851,52 @@ impl WmctermApplication {
         self.new_surface_command(None);
     }
 
+    fn workspace_area(&self) -> Rect {
+        let mut area = terminal_workspace_area(
+            self.window_size.width as f32,
+            self.workspace_height(),
+            self.sidebar_width(),
+        );
+        if self.sidebar_right() {
+            area.x = 0.;
+        }
+        area
+    }
+
+    fn workspace_height(&self) -> f32 {
+        self.window_size.height as f32
+            - if self.workspace_footer_visible() {
+                40.
+            } else {
+                0.
+            }
+    }
+
+    fn sidebar_right(&self) -> bool {
+        self.config.sidebar.position == "right"
+    }
+
+    fn sidebar_left(&self) -> f32 {
+        if self.sidebar_right() {
+            self.window_size.width as f32 - self.sidebar_width()
+        } else {
+            0.
+        }
+    }
+
+    fn sidebar_edge(&self) -> f32 {
+        if self.sidebar_right() {
+            self.sidebar_left()
+        } else {
+            self.sidebar_width()
+        }
+    }
+
+    fn in_sidebar(&self, x: f32, y: f32) -> bool {
+        let left = self.sidebar_left();
+        x >= left && x < left + self.sidebar_width() && y >= 40. && y < self.workspace_height()
+    }
+
     fn sidebar_width(&self) -> f32 {
         if !self.sidebar_visible {
             return 0.0;
@@ -3486,16 +2912,17 @@ impl WmctermApplication {
 
     fn sidebar_resize_hit(&self, x: f32, y: f32) -> bool {
         self.sidebar_visible
-            && (x - self.sidebar_width()).abs() <= 5.0
-            && y >= 0.0
-            && y < self.window_size.height as f32
+            && (x - self.sidebar_edge()).abs() <= 5.0
+            && y >= 40.0
+            && y < self.workspace_height()
     }
 
     fn window_resize_direction(&self, x: f32, y: f32) -> Option<ResizeDirection> {
-        if self
-            .renderer
-            .as_ref()
-            .is_some_and(|renderer| renderer.window().is_maximized())
+        if self.config.window.decorations
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.window().is_maximized())
         {
             return None;
         }
@@ -3530,11 +2957,19 @@ impl WmctermApplication {
             .collect();
         let mut layout = ui::sidebar_layout(
             self.sidebar_width(),
-            self.window_size.height as f32,
+            self.workspace_height(),
             &heights,
-            self.sidebar_scroll,
+            self.sidebar_scroll.round() as usize,
         );
+        let left = self.sidebar_left();
+        layout.viewport.x += left;
+        layout.new_workspace.x += left;
+        if let Some((track, thumb)) = &mut layout.scrollbar {
+            track.x += left;
+            thumb.x += left;
+        }
         for row in &mut layout.rows {
+            row.bounds.x += left;
             row.index = indices[row.index];
         }
         layout
@@ -3643,23 +3078,42 @@ impl WmctermApplication {
 
     fn workspace_search_bounds(&self) -> ui::Bounds {
         ui::Bounds {
-            x: 8.0,
+            x: self.sidebar_left() + 8.0,
             y: 49.0,
             width: (self.sidebar_width() - 56.0).max(1.0),
             height: 30.0,
         }
     }
 
-    fn mode_labels(&self) -> [&'static str; 2] {
-        if self.language == Language::SimplifiedChinese {
-            ["工作区", "项目"]
+    fn navigation_items(&self) -> impl Iterator<Item = NavigationItem> + Clone + '_ {
+        let items: &[NavigationItem] = if self.config.navigation.visible {
+            &self.config.navigation.items
         } else {
-            ["Workspace", "Projects"]
-        }
+            &[]
+        };
+        items
+            .iter()
+            .copied()
+            .filter(|item| *item != NavigationItem::Sidebar)
+    }
+
+    fn workspace_footer_visible(&self) -> bool {
+        self.config.navigation.position == NavigationPosition::Bottom
+            && self.navigation_items().next().is_some()
+    }
+
+    fn bottom_navigation(&self) -> bool {
+        self.workspace_footer_visible()
     }
 
     fn titlebar_layout(&self) -> ui::TitlebarLayout {
-        ui::titlebar_layout(self.window_size.width as f32, self.mode_labels())
+        let count = if self.bottom_navigation() {
+            0
+        } else {
+            self.navigation_items().count()
+        };
+        let window_buttons = if self.config.window.decorations { 0 } else { 3 };
+        ui::titlebar_layout(self.window_size.width as f32, 1 + count + window_buttons)
     }
 
     fn titlebar_command_bounds(&self) -> ui::Bounds {
@@ -3686,8 +3140,12 @@ impl WmctermApplication {
         }
     }
 
-    fn palette_label(&self) -> &str {
-        self.language.command_palette()
+    fn palette_prefix(&self) -> String {
+        if self.titlebar_command_bounds().width < 200. {
+            "> ".into()
+        } else {
+            format!("{} > ", self.language.command_palette())
+        }
     }
 
     fn prompt_panel(&self) -> ui::Bounds {
@@ -3747,19 +3205,34 @@ impl WmctermApplication {
             .collect()
     }
 
+    fn full_access_pending(&self) -> bool {
+        matches!(
+            self.close_confirmation.as_ref().map(|c| &c.target),
+            Some(CloseTarget::FullAccess(..))
+        )
+    }
+
     fn confirmation_panel(&self) -> ui::Bounds {
         ui::centered_panel(
             self.window_size.width as f32,
             self.window_size.height as f32,
             540.0,
-            168.0,
+            if self.full_access_pending() {
+                220.
+            } else {
+                168.0
+            },
             16.0,
         )
     }
 
     fn confirmation_buttons(&self) -> (ui::Bounds, ui::Bounds) {
         let panel = self.confirmation_panel();
-        let width = 116.0;
+        let width = if self.full_access_pending() {
+            238.
+        } else {
+            116.0
+        };
         let height = 34.0;
         let top = panel.y + panel.height - height - 16.0;
         let confirm = ui::Bounds {
@@ -3815,75 +3288,78 @@ impl WmctermApplication {
     }
 
     fn titlebar_buttons(&self) -> Vec<TitlebarButton> {
-        let notification_label = unread_badge_label(
-            self.state
-                .notifications
-                .iter()
-                .filter(|notification| !notification.read)
-                .count()
-                + self.pending_agent_requests.len().unwrap_or_default(),
-        )
-        .unwrap_or_else(|| "●".to_owned());
-        let actions = [
-            (
-                TitlebarAction::ToggleSidebar,
-                "☰".to_owned(),
-                match self.project_ui.mode {
-                    MainMode::Workspace => self.sidebar_visible,
-                    MainMode::Project => self.project_ui.sidebar,
-                },
-            ),
-            (
-                TitlebarAction::ToggleNotifications,
-                notification_label,
-                self.notifications_visible,
-            ),
-            (TitlebarAction::Minimize, "—".to_owned(), false),
-            (TitlebarAction::ToggleMaximize, "□".to_owned(), false),
-            (TitlebarAction::Close, "×".to_owned(), false),
-        ];
         let layout = self.titlebar_layout();
-        let mut buttons: Vec<_> = actions
-            .into_iter()
-            .zip(layout.chrome)
-            .map(|((action, label, active), bounds)| TitlebarButton {
-                action,
-                label,
-                bounds,
-                active,
-            })
-            .collect();
-        for (index, (action, mode)) in [
-            (TitlebarAction::WorkspaceMode, MainMode::Workspace),
-            (TitlebarAction::ProjectMode, MainMode::Project),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let bounds = layout.modes[index];
-            let full = self.mode_labels()[index];
-            let label = if bounds.width >= ui::display_width(full) as f32 * 8.4 + 11.0 {
-                full
-            } else if index == 0 {
-                "W"
-            } else {
-                "P"
-            };
+        let bottom = self.bottom_navigation();
+        let items = self.navigation_items();
+        let count = items.clone().count();
+        let mut chrome = layout.chrome.into_iter();
+        // The gear always occupies the first trailing slot, even when workspace
+        // navigation is hidden or has moved to the footer.
+        let gear = chrome.next().expect("settings slot");
+        let mut buttons = Vec::new();
+        let mut add = |action, active, bounds| {
             buttons.push(TitlebarButton {
                 action,
-                label: label.into(),
+                badge: if matches!(action, TitlebarAction::ToggleNotifications) {
+                    unread_badge_label(
+                        self.state.notifications.iter().filter(|n| !n.read).count()
+                            + self.pending_agent_requests.len().unwrap_or_default(),
+                    )
+                } else {
+                    None
+                },
+                active,
                 bounds,
-                active: self.project_ui.mode == mode,
-            });
+            })
+        };
+        add(TitlebarAction::Settings, false, gear);
+        let navigation = if bottom {
+            let mut footer = ui::titlebar_button_layout(self.window_size.width as f32, count);
+            for bounds in &mut footer {
+                bounds.y = self.workspace_height();
+            }
+            footer
+        } else {
+            chrome.by_ref().take(count).collect()
+        };
+        for (item, bounds) in items.zip(navigation) {
+            match item {
+                NavigationItem::Sidebar => continue,
+                NavigationItem::Notifications => add(
+                    TitlebarAction::ToggleNotifications,
+                    self.notifications_visible,
+                    bounds,
+                ),
+                NavigationItem::NewWorkspace => add(TitlebarAction::NewWorkspace, false, bounds),
+                NavigationItem::CommandPalette => {
+                    add(TitlebarAction::CommandPalette, self.palette_visible, bounds)
+                }
+            }
         }
+        for (action, bounds) in [
+            TitlebarAction::Minimize,
+            TitlebarAction::ToggleMaximize,
+            TitlebarAction::Close,
+        ]
+        .into_iter()
+        .zip(chrome)
+        {
+            add(action, false, bounds);
+        }
+        add(
+            TitlebarAction::Workspace,
+            self.sidebar_visible,
+            layout.workspace,
+        );
         buttons
     }
 
     fn execute_titlebar_action(&mut self, action: TitlebarAction) {
         match action {
-            TitlebarAction::ToggleSidebar => self.execute_action("sidebar.toggle"),
-            TitlebarAction::WorkspaceMode => self.set_main_mode(MainMode::Workspace),
-            TitlebarAction::ProjectMode => self.set_main_mode(MainMode::Project),
+            TitlebarAction::Settings => self.execute_action("settings.open"),
+            TitlebarAction::CommandPalette => self.execute_action("command.palette"),
+            TitlebarAction::NewWorkspace => self.execute_action("workspace.new"),
+            TitlebarAction::Workspace => self.execute_action("sidebar.toggle"),
             TitlebarAction::ToggleNotifications => self.execute_action("notifications.toggle"),
             TitlebarAction::Minimize => {
                 if let Some(renderer) = &self.renderer {
@@ -3901,8 +3377,9 @@ impl WmctermApplication {
     }
 
     fn empty_workspace_button(&self) -> ui::Bounds {
-        let content_left = self.sidebar_width();
-        let content_width = (self.window_size.width as f32 - content_left).max(1.0);
+        let area = self.workspace_area();
+        let content_left = area.x;
+        let content_width = area.width;
         let width = 220.0_f32.min((content_width - 32.0).max(1.0));
         ui::Bounds {
             x: content_left + (content_width - width) / 2.0,
@@ -4343,7 +3820,8 @@ impl WmctermApplication {
             self.sidebar_layout().max_scroll,
             pointer_y,
             grab_y,
-        );
+        ) as f32;
+        self.sidebar_motion = None;
         self.sidebar_scrollbar_drag = Some(grab_y);
         self.rebuild_scene();
         true
@@ -4364,7 +3842,7 @@ impl WmctermApplication {
                 layout.max_scroll,
                 self.cursor_position.1,
                 grab_y,
-            );
+            ) as f32;
             self.rebuild_scene();
         } else {
             self.sidebar_scrollbar_drag = None;
@@ -4373,13 +3851,64 @@ impl WmctermApplication {
         true
     }
 
-    fn scroll_sidebar(&mut self, direction: isize) {
-        let layout = self.sidebar_layout();
-        self.sidebar_scroll = self
-            .sidebar_scroll
-            .saturating_add_signed(direction.signum())
-            .min(layout.max_scroll);
+    fn scroll_sidebar(&mut self, delta: MouseScrollDelta) {
+        if self.workspace_drag.is_some() || self.sidebar_scrollbar_drag.is_some() {
+            return;
+        }
+        let max = self.sidebar_layout().max_scroll as f32;
+        match delta {
+            MouseScrollDelta::PixelDelta(pos) => {
+                if pos.y == 0. {
+                    return;
+                }
+                self.sidebar_motion = None;
+                let offset =
+                    (self.sidebar_scroll - (pos.y / self.scale_factor) as f32).clamp(0., max);
+                let changed = offset.round() != self.sidebar_scroll.round();
+                self.sidebar_scroll = offset;
+                if !changed {
+                    return;
+                }
+            }
+            MouseScrollDelta::LineDelta(_, lines) => {
+                if lines == 0. {
+                    return;
+                }
+                // Accumulate quick wheel ticks, but reverse immediately on direction change.
+                let step = -lines * 96.;
+                let from = self.sidebar_scroll;
+                let base = self
+                    .sidebar_motion
+                    .as_ref()
+                    .filter(|motion| (motion.target - from) * step > 0.)
+                    .map_or(from, |motion| motion.target);
+                let target = (base + step).clamp(0., max);
+                if self
+                    .sidebar_motion
+                    .as_ref()
+                    .is_some_and(|m| m.target == target)
+                {
+                    return;
+                }
+                self.sidebar_motion = (target != from).then(|| SidebarMotion {
+                    from,
+                    target,
+                    started: std::time::Instant::now(),
+                });
+            }
+        }
         self.rebuild_scene();
+    }
+
+    fn advance_sidebar_scroll(&mut self, now: std::time::Instant) {
+        let Some(motion) = &self.sidebar_motion else {
+            return;
+        };
+        let t = (now.saturating_duration_since(motion.started).as_secs_f32() / 0.12).min(1.);
+        self.sidebar_scroll = motion.target + (motion.from - motion.target) * (1. - t).powi(3);
+        if t >= 1. || !self.sidebar_visible {
+            self.sidebar_motion = None;
+        }
     }
 
     fn scroll_palette(&mut self, direction: isize) {
@@ -4639,7 +4168,7 @@ impl WmctermApplication {
             PromptKind::DescribeWorkspace => workspace.description.clone(),
             PromptKind::ChangeWorkspaceDirectory => workspace.cwd.display().to_string(),
             PromptKind::FindDirectory => String::new(),
-            PromptKind::FilterLogs | PromptKind::Orchestration => String::new(),
+            PromptKind::FilterLogs => String::new(),
         };
         self.prompt = Some(TextPrompt {
             kind,
@@ -4669,12 +4198,12 @@ impl WmctermApplication {
     }
 
     fn open_full_access_prompt(&mut self, agent: ManagedAgent) {
-        if self.state.active_workspace().is_none() {
+        let Some(workspace) = self.state.active_workspace() else {
             return;
-        }
+        };
         self.prompt = None;
         self.close_confirmation = Some(CloseConfirmation {
-            target: CloseTarget::FullAccess(agent),
+            target: CloseTarget::FullAccess(agent, workspace.id, workspace.cwd.clone()),
             title: self.language.full_access_confirmation_title(agent.name()),
             message: self
                 .language
@@ -4745,19 +4274,6 @@ impl WmctermApplication {
         let Some(prompt) = self.prompt.take() else {
             return;
         };
-        if matches!(prompt.kind, PromptKind::Orchestration) {
-            let input = prompt.editor.text().trim();
-            if input.is_empty() {
-                self.prompt = Some(TextPrompt {
-                    error: Some(self.language.name_required().into()),
-                    ..prompt
-                });
-                self.rebuild_scene();
-            } else if let Some(next) = self.orchestration_prompt.take() {
-                self.orchestration_action(next.submit(input.to_owned()));
-            }
-            return;
-        }
         if matches!(prompt.kind, PromptKind::AgentInput) {
             self.submit_agent_input(prompt);
             return;
@@ -4776,7 +4292,7 @@ impl WmctermApplication {
             return;
         }
         let command = match prompt.kind {
-            PromptKind::AgentInput | PromptKind::Orchestration => return,
+            PromptKind::AgentInput => return,
             PromptKind::RenameWorkspace => AppCommand::Workspace(WorkspaceCommand::Rename {
                 id: workspace_id,
                 name: input,
@@ -4917,7 +4433,15 @@ impl WmctermApplication {
                 self.remove_workspace_by_id(workspace);
             }
             CloseTarget::Application => self.quit_requested = true,
-            CloseTarget::FullAccess(agent) => {
+            CloseTarget::FullAccess(agent, id, cwd) => {
+                if !self
+                    .state
+                    .active_workspace()
+                    .is_some_and(|w| w.id == id && w.cwd == cwd)
+                {
+                    self.rebuild_scene();
+                    return;
+                }
                 if agent == ManagedAgent::Codex {
                     self.new_surface_codex(AgentRunMode::FullAccess);
                 } else {
@@ -5644,144 +5168,36 @@ impl WmctermApplication {
     fn focus_at_cursor(&mut self) -> bool {
         if self.search_focused {
             self.search_focused = false;
-            self.search_editor.clear_preedit();
             self.rebuild_scene();
         }
         let (x, y) = self.cursor_position;
-        if self.titlebar_command_bounds().contains(x, y) {
-            self.palette_visible = true;
-            self.palette_index = 0;
-            self.palette_scroll = 0;
-            self.palette_hover = None;
-            self.rebuild_scene();
-            return true;
-        }
-        if let Some(action) = self
+        if self
             .titlebar_buttons()
             .into_iter()
-            .find(|button| button.bounds.contains(x, y))
-            .map(|button| button.action)
+            .any(|button| button.bounds.contains(x, y))
         {
-            self.execute_titlebar_action(action);
+            self.gui_press(egui::PointerButton::Primary);
             return true;
         }
-        let workspace_mode = self.project_ui.mode == MainMode::Workspace;
-        if workspace_mode && self.sidebar_visible && self.workspace_search_bounds().contains(x, y) {
-            self.workspace_search_focused = true;
-            let bounds = self.workspace_search_bounds();
-            let character_width = 14.0 * 0.6;
-            let viewport = self.workspace_search.viewport(editor_columns(
-                bounds.width - 18.0 - 2.0 * character_width,
-                character_width,
-            ));
-            let column = viewport.start_column
-                + ((x - bounds.x - 26.0).max(0.0) / character_width).round() as usize;
-            self.workspace_search
-                .begin_pointer_selection(column, self.modifiers.shift_key());
-            self.text_edit_drag = Some(TextEditTarget::WorkspaceSearch);
-            self.mouse_pressed = true;
-            self.rebuild_scene();
-            return true;
-        }
+
         if self.workspace_search_focused {
             self.workspace_search_focused = false;
-            self.workspace_search.clear_preedit();
         }
-        if workspace_mode
-            && self.state.workspaces.is_empty()
-            && self.empty_workspace_button().contains(x, y)
-        {
-            self.new_workspace();
-            return true;
-        }
-        if workspace_mode
-            && let Some(pane) = self.pane_rects().into_iter().find_map(|(pane, rect)| {
-                (self
-                    .state
+        if (self.state.workspaces.is_empty() && self.empty_workspace_button().contains(x, y))
+            || self.pane_rects().into_iter().any(|(pane, r)| {
+                self.state
                     .panes
                     .get(&pane)
-                    .is_some_and(|pane| pane.surfaces.is_empty())
-                    && empty_pane_button(rect).contains(x, y))
-                .then_some(pane)
+                    .is_some_and(|p| p.surfaces.is_empty())
+                    && empty_pane_button(r).contains(x, y)
             })
         {
-            let _ = self
-                .state
-                .execute(AppCommand::Pane(PaneCommand::Focus { id: pane }));
-            self.new_surface_command(None);
+            self.gui_press(egui::PointerButton::Primary);
             return true;
         }
-        let pending_requests = self.pending_agent_request_list();
-        let pending_count = pending_requests.len();
-        if self.notifications_visible && pending_count > 0 {
-            let visible = self.agent_request_range(pending_count);
-            let action_counts = pending_requests[visible.clone()]
-                .iter()
-                .map(|request| agent_approval_actions(request).len())
-                .collect::<Vec<_>>();
-            if let Some(hit) = ui::agent_approval_hit(
-                self.agent_approval_region(pending_count),
-                &action_counts,
-                x,
-                y,
-            ) {
-                let absolute = visible.start + hit.card;
-                if let Some(request) = pending_requests.get(absolute)
-                    && let Some(action) = agent_approval_actions(request).get(hit.action).copied()
-                {
-                    self.agent_request_selection = absolute;
-                    self.agent_request_action = hit.action;
-                    self.resolve_agent_request_from_ui(request.request_id.clone(), action);
-                }
-                return true;
-            }
-            let cards =
-                ui::agent_approval_cards(self.agent_approval_region(pending_count), &action_counts);
-            if let Some(card) = cards.iter().position(|card| card.content.contains(x, y)) {
-                let absolute = visible.start + card;
-                if let Some(request) = pending_requests.get(absolute) {
-                    self.agent_request_detail = Some((request.request_id.clone(), 0));
-                    self.rebuild_scene();
-                    return true;
-                }
-            }
-        }
-        let notification_panel = self.notification_list_panel(pending_count);
-        let notification_range = self.notification_range();
-        if self.notifications_visible
-            && notification_panel.contains(x, y)
-            && let Some(hit) =
-                ui::notification_row_at(notification_panel, notification_range.len(), x, y)
-        {
-            let index = match hit {
-                ui::NotificationRowHit::Open(index) | ui::NotificationRowHit::Close(index) => index,
-            };
-            let target = self
-                .state
-                .notifications
-                .iter()
-                .rev()
-                .nth(notification_range.start + index)
-                .map(|item| item.id);
-            if let Some(notification) = target {
-                match hit {
-                    ui::NotificationRowHit::Open(_) => self.focus_notification(notification),
-                    ui::NotificationRowHit::Close(_) => self.clear_notification(notification),
-                }
-                return true;
-            }
-        }
-        if !workspace_mode {
-            return false;
-        }
-        if self.sidebar_visible && x < self.sidebar_width() {
+        if self.in_sidebar(x, y) {
             let layout = self.sidebar_layout();
-            if let Some(index) = layout
-                .rows
-                .iter()
-                .find(|row| row.bounds.contains(x, y))
-                .map(|row| row.index)
-            {
+            if let Some(index) = layout.row_at(x, y).map(|row| row.index) {
                 self.state.active_workspace = index;
                 self.resize_terminals();
                 self.rebuild_scene();
@@ -5900,7 +5316,6 @@ impl WmctermApplication {
         let Some(destination) = notification_destination(&self.state, notification) else {
             return;
         };
-        self.set_main_mode(MainMode::Workspace);
         self.state.active_workspace = destination.workspace_index;
         if let Some((pane_id, surface_index)) = destination.pane {
             if let Some(workspace) = self.state.workspaces.get_mut(destination.workspace_index) {
@@ -6144,16 +5559,11 @@ impl WmctermApplication {
 
     fn open_workspace_context_menu(&mut self) -> bool {
         let (x, y) = self.cursor_position;
-        if !self.sidebar_visible || x >= self.sidebar_width() {
+        if !self.in_sidebar(x, y) {
             return false;
         }
         let layout = self.sidebar_layout();
-        let Some(index) = layout
-            .rows
-            .iter()
-            .find(|row| row.bounds.contains(x, y))
-            .map(|row| row.index)
-        else {
+        let Some(index) = layout.row_at(x, y).map(|row| row.index) else {
             return false;
         };
         let Some(workspace) = self.state.workspaces.get(index) else {
@@ -6175,13 +5585,13 @@ impl WmctermApplication {
 
     fn open_sidebar_context_menu(&mut self) -> bool {
         let (x, y) = self.cursor_position;
-        if !self.sidebar_visible || x >= self.sidebar_width() || y < 40.0 {
+        if !self.in_sidebar(x, y) {
             return false;
         }
         let layout = self.sidebar_layout();
         if self.workspace_search_bounds().contains(x, y)
             || layout.new_workspace.contains(x, y)
-            || layout.rows.iter().any(|row| row.bounds.contains(x, y))
+            || layout.row_at(x, y).is_some()
         {
             return false;
         }
@@ -6429,15 +5839,6 @@ impl WmctermApplication {
     }
 
     fn begin_mouse_action(&mut self) {
-        if self.workspace_search_focused
-            && !self
-                .workspace_search_bounds()
-                .contains(self.cursor_position.0, self.cursor_position.1)
-        {
-            self.workspace_search_focused = false;
-            self.workspace_search.clear_preedit();
-            self.rebuild_scene();
-        }
         if self.handle_overlay_click() {
             return;
         }
@@ -6447,18 +5848,6 @@ impl WmctermApplication {
             if let Some(renderer) = &self.renderer {
                 let _ = renderer.window().drag_resize_window(direction);
             }
-            return;
-        }
-        if self.project_ui.mode == MainMode::Project {
-            let (x, y) = self.cursor_position;
-            if y >= 40.0 || self.project_modal() {
-                self.project_click(x, y);
-                return;
-            }
-            if self.focus_at_cursor() {
-                return;
-            }
-            self.drag_titlebar_at(x, y);
             return;
         }
         self.mouse_pressed = true;
@@ -6482,11 +5871,7 @@ impl WmctermApplication {
                 .panes
                 .get(&workspace.active_pane)
                 .is_some_and(|pane| pane.zoomed);
-            let area = terminal_workspace_area(
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                self.sidebar_width(),
-            );
+            let area = self.workspace_area();
             if !zoomed && let Some(drag) = divider_at(&workspace.root, area, x, y, &mut Vec::new())
             {
                 self.split_drag = Some(drag);
@@ -6494,9 +5879,7 @@ impl WmctermApplication {
             }
         }
         if self.focus_at_cursor() {
-            if self.text_edit_drag.is_none() {
-                self.mouse_pressed = false;
-            }
+            self.mouse_pressed = false;
             return;
         }
         if self.titlebar_layout().draggable(x, y) {
@@ -6736,321 +6119,12 @@ impl WmctermApplication {
 
     fn handle_overlay_click(&mut self) -> bool {
         let (x, y) = self.cursor_position;
-        if self.codex_trust_confirmation.is_some() {
-            let (cancel, proceed, trust) = self.codex_trust_buttons();
-            if trust.contains(x, y) {
-                self.trust_and_start_unattended_codex();
-            } else if proceed.contains(x, y) {
-                self.continue_untrusted_codex();
-            } else if cancel.contains(x, y) {
-                self.codex_trust_confirmation = None;
-                self.update_navigation_hover();
-                self.update_cursor_icon();
-                self.rebuild_scene();
-            }
+        if self.keyboard_overlay_active() {
+            self.gui_press(egui::PointerButton::Primary);
             return true;
         }
-        if self.close_confirmation.is_some() {
-            let (cancel, confirm) = self.confirmation_buttons();
-            if confirm.contains(x, y) {
-                self.confirm_close();
-            } else if cancel.contains(x, y) {
-                self.close_confirmation = None;
-                self.update_navigation_hover();
-                self.update_cursor_icon();
-                self.rebuild_scene();
-            }
+        if !self.notifications_visible && self.gui_editor_click(egui::PointerButton::Primary) {
             return true;
-        }
-        if let Some((request_id, scroll)) = self.agent_request_detail.clone() {
-            let layout = self
-                .pending_agent_requests
-                .get(&request_id)
-                .ok()
-                .flatten()
-                .map(|request| self.agent_request_detail_layout(&request, scroll));
-            if let Some(layout) = layout {
-                if let Some((track, thumb)) = layout.scrollbar
-                    && (ui::Bounds {
-                        x: track.x - 6.0,
-                        width: track.width + 12.0,
-                        ..track
-                    })
-                    .contains(x, y)
-                {
-                    let grab_y = if y >= thumb.y && y < thumb.y + thumb.height {
-                        y - thumb.y
-                    } else {
-                        thumb.height / 2.0
-                    };
-                    self.set_agent_request_detail_scroll(scrollbar_scroll_for_pointer(
-                        track,
-                        thumb,
-                        layout.max_scroll,
-                        y,
-                        grab_y,
-                    ));
-                    self.agent_request_detail_scrollbar_drag =
-                        Some(AgentRequestDetailScrollbarDrag { grab_y });
-                    self.mouse_pressed = true;
-                    self.rebuild_scene();
-                    return true;
-                }
-                if layout.panel.contains(x, y) {
-                    return true;
-                }
-            }
-            self.agent_request_detail = None;
-            self.agent_request_detail_scrollbar_drag = None;
-            self.rebuild_scene();
-            return true;
-        }
-        if let Some(menu) = self.tab_overflow_menu {
-            let lines = self.tab_overflow_lines(menu.pane);
-            let layout = self.tab_overflow_layout(menu, &lines);
-            let index = ui::menu_row_at(
-                layout.panel,
-                x,
-                y,
-                ui::TAB_OVERFLOW_ROW_HEIGHT,
-                layout.visible.len(),
-            )
-            .and_then(|row| layout.surface_index(row));
-            if let Some(index) = index {
-                if let Some(pane) = self.state.panes.get_mut(&menu.pane) {
-                    pane.active_surface = index;
-                }
-                self.tab_overflow_menu = None;
-                self.resize_terminals();
-                self.rebuild_scene();
-            } else {
-                self.tab_overflow_menu = None;
-                self.rebuild_scene();
-            }
-            return true;
-        }
-        if let Some(menu) = self.notification_context_menu {
-            let bounds = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&self.language.notification_context_labels(false)),
-                30.0,
-                NOTIFICATION_CONTEXT_ACTIONS.len(),
-            );
-            let action = ui::menu_row_at(bounds, x, y, 30.0, NOTIFICATION_CONTEXT_ACTIONS.len())
-                .and_then(|index| NOTIFICATION_CONTEXT_ACTIONS.get(index).copied());
-            if let Some(action) = action {
-                self.execute_notification_context_action(action);
-            } else {
-                self.notification_context_menu = None;
-                if !self.notification_panel().contains(x, y) {
-                    self.notifications_visible = false;
-                    self.notification_scroll = 0;
-                    self.notification_selection = 0;
-                }
-                self.rebuild_scene();
-            }
-            return true;
-        }
-        if let Some(menu) = self.terminal_context_menu {
-            let bounds = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&self.language.terminal_context_labels()),
-                30.0,
-                TERMINAL_CONTEXT_ACTIONS.len(),
-            );
-            let action = ui::menu_row_at(bounds, x, y, 30.0, TERMINAL_CONTEXT_ACTIONS.len())
-                .and_then(|index| TERMINAL_CONTEXT_ACTIONS.get(index).copied());
-            if let Some(action) = action {
-                self.execute_terminal_context_action(action);
-            } else {
-                self.terminal_context_menu = None;
-                self.rebuild_scene();
-            }
-            return true;
-        }
-        if let Some(menu) = self.tab_context_menu {
-            let bounds = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&self.language.tab_context_labels()),
-                30.0,
-                TAB_CONTEXT_ACTIONS.len(),
-            );
-            let action = ui::menu_row_at(bounds, x, y, 30.0, TAB_CONTEXT_ACTIONS.len())
-                .and_then(|index| TAB_CONTEXT_ACTIONS.get(index).copied());
-            if let Some(action) = action {
-                self.execute_tab_context_action(action);
-            } else {
-                self.tab_context_menu = None;
-                self.rebuild_scene();
-            }
-            return true;
-        }
-        if let Some(menu) = self.workspace_context_menu {
-            let bounds = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&self.language.workspace_context_labels()),
-                30.0,
-                WORKSPACE_CONTEXT_ACTIONS.len(),
-            );
-            let action = ui::menu_row_at(bounds, x, y, 30.0, WORKSPACE_CONTEXT_ACTIONS.len())
-                .and_then(|index| WORKSPACE_CONTEXT_ACTIONS.get(index).copied());
-            if let Some(action) = action {
-                self.execute_workspace_context_action(action);
-            } else {
-                self.workspace_context_menu = None;
-                self.rebuild_scene();
-            }
-            return true;
-        }
-        if let Some(menu) = self.sidebar_context_menu {
-            let bounds = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&[self.language.new_workspace()]),
-                30.0,
-                1,
-            );
-            if ui::menu_row_at(bounds, x, y, 30.0, 1).is_some() {
-                self.sidebar_context_menu = None;
-                self.new_workspace();
-            } else {
-                self.sidebar_context_menu = None;
-                self.rebuild_scene();
-            }
-            return true;
-        }
-        if self.prompt.is_some() {
-            if let Some((index, _)) = self
-                .agent_input_option_rows()
-                .into_iter()
-                .find(|(_, bounds)| bounds.contains(x, y))
-            {
-                let value = self.agent_input_options()[index].clone();
-                if let Some(prompt) = &mut self.prompt {
-                    prompt.editor = TextEditor::new(value);
-                    prompt.error = None;
-                }
-                self.rebuild_scene();
-                return true;
-            }
-            let input = self.prompt_input_bounds();
-            if input.contains(x, y)
-                && let Some(prompt) = &mut self.prompt
-            {
-                let character_width = 15.0 * 0.6;
-                let text_x = input.x + 10.0 + 2.0 * character_width;
-                let viewport = prompt.editor.viewport(editor_columns(
-                    input.width - 20.0 - 2.0 * character_width,
-                    character_width,
-                ));
-                let column = viewport.start_column
-                    + ((x - text_x).max(0.0) / character_width).round() as usize;
-                prompt
-                    .editor
-                    .begin_pointer_selection(column, self.modifiers.shift_key());
-                self.text_edit_drag = Some(TextEditTarget::Prompt);
-                self.mouse_pressed = true;
-                prompt.error = None;
-                self.rebuild_scene();
-            }
-            return true;
-        }
-        if self.palette_visible {
-            let (x, y) = self.cursor_position;
-            if let Some(action) = self
-                .titlebar_buttons()
-                .iter()
-                .find(|button| button.bounds.contains(x, y))
-                .map(|button| button.action)
-            {
-                self.set_command_palette_visible(false);
-                self.execute_titlebar_action(action);
-                return true;
-            }
-            if self.titlebar_layout().draggable(x, y) {
-                self.set_command_palette_visible(false);
-                return false;
-            }
-            let registry = ActionRegistry::default();
-            let actions = self.palette_actions(&registry);
-            let capacity = self.palette_capacity();
-            let visible = ui::scrolled_range(actions.len(), self.palette_scroll, capacity);
-            let panel = self.command_palette_panel(actions.len());
-            let command = self.titlebar_command_bounds();
-            if command.contains(x, y) {
-                let prefix = format!("{} > ", self.palette_label());
-                let query_left = command.x + 12.0 + ui::display_width(&prefix) as f32 * 14.0 * 0.6;
-                let character_width = 14.0 * 0.6;
-                let viewport = self.palette_query.viewport(editor_columns(
-                    command.width - 24.0 - ui::display_width(&prefix) as f32 * character_width,
-                    character_width,
-                ));
-                let column = viewport.start_column
-                    + ((x - query_left).max(0.0) / character_width).round() as usize;
-                self.palette_query
-                    .begin_pointer_selection(column, self.modifiers.shift_key());
-                self.text_edit_drag = Some(TextEditTarget::Palette);
-                self.mouse_pressed = true;
-                self.rebuild_scene();
-                return true;
-            }
-            if !panel.contains(x, y) {
-                self.set_command_palette_visible(false);
-                return true;
-            }
-            if panel.contains(x, y)
-                && let Some(row) = ui::palette_row_at(panel, visible.len(), x, y)
-            {
-                self.palette_index = visible.start + row;
-                self.palette_hover = Some(self.palette_index);
-                self.execute_palette_action();
-            }
-            return true;
-        }
-        if self.search_visible {
-            let width = 430.0_f32
-                .min(self.window_size.width as f32 - 32.0)
-                .max(220.0);
-            let left = (self.window_size.width as f32 - width - 16.0).max(16.0);
-            if (ui::Bounds {
-                x: left,
-                y: 8.0,
-                width,
-                height: 30.0,
-            })
-            .contains(x, y)
-            {
-                self.search_focused = true;
-                let character_width = 14.0 * 0.6;
-                let label_columns = ui::display_width(self.language.find()) + 2;
-                let text_x = left + 10.0 + label_columns as f32 * character_width;
-                let viewport = self.search_editor.viewport(editor_columns(
-                    width - 20.0 - label_columns as f32 * character_width,
-                    character_width,
-                ));
-                let column = viewport.start_column
-                    + ((x - text_x).max(0.0) / character_width).round() as usize;
-                self.search_editor
-                    .begin_pointer_selection(column, self.modifiers.shift_key());
-                self.text_edit_drag = Some(TextEditTarget::Search);
-                self.mouse_pressed = true;
-                self.rebuild_scene();
-                return true;
-            }
         }
         if notification_toggle_press(
             self.notifications_visible,
@@ -7069,16 +6143,7 @@ impl WmctermApplication {
             y,
         ) {
             NotificationOverlayPress::Inside => {
-                if ui::notification_mark_all_read_hit(
-                    self.notification_panel(),
-                    self.has_unread_notifications(),
-                    x,
-                    y,
-                ) {
-                    self.mark_all_notifications_read();
-                    return true;
-                }
-                self.focus_at_cursor();
+                self.gui_press(egui::PointerButton::Primary);
                 return true;
             }
             NotificationOverlayPress::DismissAndPropagate => {
@@ -7087,8 +6152,7 @@ impl WmctermApplication {
                 self.notification_selection = 0;
                 self.notification_context_menu = None;
                 self.rebuild_scene();
-                // Losing focus dismisses the floating panel, while the same
-                // press continues to the terminal or other target underneath.
+                return self.gui_editor_click(egui::PointerButton::Primary);
             }
             NotificationOverlayPress::Inactive => {}
         }
@@ -7140,94 +6204,8 @@ impl WmctermApplication {
             let (cancel, confirm) = self.confirmation_buttons();
             return confirmation_hover(cancel, confirm, x, y);
         }
-        if let Some(menu) = self.tab_overflow_menu {
-            let lines = self.tab_overflow_lines(menu.pane);
-            let layout = self.tab_overflow_layout(menu, &lines);
-            let row = ui::menu_row_at(
-                layout.panel,
-                x,
-                y,
-                ui::TAB_OVERFLOW_ROW_HEIGHT,
-                layout.visible.len(),
-            )?;
-            let index = layout.surface_index(row)?;
-            return Some(NavigationHover::ContextAction(index));
-        }
-        if let Some(menu) = self.notification_context_menu {
-            let panel = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&self.language.notification_context_labels(false)),
-                30.0,
-                NOTIFICATION_CONTEXT_ACTIONS.len(),
-            );
-            let index = ui::menu_row_at(panel, x, y, 30.0, NOTIFICATION_CONTEXT_ACTIONS.len())?;
-            return Some(NavigationHover::ContextAction(index));
-        }
-        if let Some(menu) = self.terminal_context_menu {
-            let panel = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&self.language.terminal_context_labels()),
-                30.0,
-                TERMINAL_CONTEXT_ACTIONS.len(),
-            );
-            let index = ui::menu_row_at(panel, x, y, 30.0, TERMINAL_CONTEXT_ACTIONS.len())?;
-            return terminal_context_action_enabled(
-                TERMINAL_CONTEXT_ACTIONS[index],
-                self.selection,
-                menu.pane,
-            )
-            .then_some(NavigationHover::ContextAction(index));
-        }
-        if let Some(menu) = self.tab_context_menu {
-            let panel = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&self.language.tab_context_labels()),
-                30.0,
-                TAB_CONTEXT_ACTIONS.len(),
-            );
-            let index = ui::menu_row_at(panel, x, y, 30.0, TAB_CONTEXT_ACTIONS.len())?;
-            let tab_count = self.state.panes.get(&menu.pane)?.surfaces.len();
-            return tab_context_action_enabled(TAB_CONTEXT_ACTIONS[index], tab_count)
-                .then_some(NavigationHover::ContextAction(index));
-        }
-        if let Some(menu) = self.workspace_context_menu {
-            let panel = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&self.language.workspace_context_labels()),
-                30.0,
-                WORKSPACE_CONTEXT_ACTIONS.len(),
-            );
-            let index = ui::menu_row_at(panel, x, y, 30.0, WORKSPACE_CONTEXT_ACTIONS.len())?;
-            return workspace_context_action_enabled(
-                WORKSPACE_CONTEXT_ACTIONS[index],
-                self.state.workspaces.len(),
-            )
-            .then_some(NavigationHover::ContextAction(index));
-        }
-        if let Some(menu) = self.sidebar_context_menu {
-            let panel = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&[self.language.new_workspace()]),
-                30.0,
-                1,
-            );
-            ui::menu_row_at(panel, x, y, 30.0, 1)?;
-            return Some(NavigationHover::ContextAction(0));
+        if self.gui_menu_visible() || self.agent_request_detail.is_some() {
+            return None;
         }
         if self.prompt.is_none()
             && let Some(index) = self
@@ -7237,10 +6215,7 @@ impl WmctermApplication {
         {
             return Some(NavigationHover::TitlebarButton(index));
         }
-        if self.prompt.is_some()
-            || self.palette_visible
-            || self.project_ui.mode == MainMode::Project
-        {
+        if self.prompt.is_some() || self.palette_visible {
             return None;
         }
         if self.sidebar_resize_hit(x, y) && !self.pointer_over_overlay() {
@@ -7303,9 +6278,9 @@ impl WmctermApplication {
                 }
             });
         }
-        if self.sidebar_visible && x < self.sidebar_width() {
+        if self.in_sidebar(x, y) {
             let layout = self.sidebar_layout();
-            if let Some(row) = layout.rows.iter().find(|row| row.bounds.contains(x, y)) {
+            if let Some(row) = layout.row_at(x, y) {
                 return Some(NavigationHover::Workspace(row.index));
             }
             return layout
@@ -7320,11 +6295,7 @@ impl WmctermApplication {
                 .get(&workspace.active_pane)
                 .is_some_and(|pane| pane.zoomed)
         {
-            let area = terminal_workspace_area(
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                self.sidebar_width(),
-            );
+            let area = self.workspace_area();
             if let Some(hovered) = divider_at(&workspace.root, area, x, y, &mut Vec::new()) {
                 let mut dividers = Vec::new();
                 collect_dividers(&workspace.root, area, &mut Vec::new(), &mut dividers);
@@ -7407,16 +6378,7 @@ impl WmctermApplication {
                 ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::NeswResize,
                 ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::NwseResize,
             }
-        } else if self.project_ui.mode == MainMode::Project
-            && y >= 40.0
-            && !self.palette_visible
-            && self.prompt.is_none()
-            && !self.notifications_visible
-        {
-            self.project_cursor(x, y)
-        } else if self.project_ui.mode == MainMode::Workspace
-            && (self.sidebar_drag || self.sidebar_resize_hit(x, y))
-        {
+        } else if self.sidebar_drag || self.sidebar_resize_hit(x, y) {
             CursorIcon::ColResize
         } else if let Some(drag) = &self.split_drag {
             match drag.axis {
@@ -7435,10 +6397,7 @@ impl WmctermApplication {
             } else {
                 CursorIcon::Pointer
             }
-        } else if self.project_ui.mode == MainMode::Workspace
-            && self.sidebar_visible
-            && self.workspace_search_bounds().contains(x, y)
-        {
+        } else if self.sidebar_visible && self.workspace_search_bounds().contains(x, y) {
             CursorIcon::Text
         } else if self.prompt.is_some() {
             let input = self.prompt_input_bounds();
@@ -7473,11 +6432,7 @@ impl WmctermApplication {
         } else if self.navigation_hover.is_some() {
             CursorIcon::Pointer
         } else if let Some(workspace) = self.state.active_workspace() {
-            let area = terminal_workspace_area(
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                self.sidebar_width(),
-            );
+            let area = self.workspace_area();
             if !self
                 .state
                 .panes
@@ -7510,91 +6465,22 @@ impl WmctermApplication {
         let Some(renderer) = &self.renderer else {
             return;
         };
-        let (x, y, height) = if self.workspace_search_focused {
-            let bounds = self.workspace_search_bounds();
-            let character_width = 14.0 * 0.6;
-            let viewport = self.workspace_search.viewport(editor_columns(
-                bounds.width - 18.0 - 2.0 * character_width,
-                character_width,
-            ));
-            (
-                bounds.x
-                    + 26.0
-                    + (self.workspace_search.cursor_display_column() - viewport.start_column)
-                        as f32
-                        * character_width,
-                bounds.y + 2.0,
-                bounds.height - 4.0,
-            )
-        } else if let Some(prompt) = &self.prompt {
-            let input = self.prompt_input_bounds();
-            let character_width = 15.0 * 0.6;
-            let viewport = prompt.editor.viewport(editor_columns(
-                input.width - 20.0 - 2.0 * character_width,
-                character_width,
-            ));
-            (
-                input.x
-                    + 10.0
-                    + 2.0 * character_width
-                    + (prompt.editor.cursor_display_column() - viewport.start_column) as f32
-                        * character_width,
-                input.y + 4.0,
-                input.height - 8.0,
-            )
-        } else if self.palette_visible {
-            let command = self.titlebar_command_bounds();
-            let prefix = format!("{} > ", self.palette_label());
-            let character_width = 14.0 * 0.6;
-            let viewport = self.palette_query.viewport(editor_columns(
-                command.width - 24.0 - ui::display_width(&prefix) as f32 * character_width,
-                character_width,
-            ));
-            (
-                command.x
-                    + 12.0
-                    + ui::display_width(&prefix) as f32 * character_width
-                    + (self.palette_query.cursor_display_column() - viewport.start_column) as f32
-                        * character_width,
-                command.y + 3.0,
-                24.0,
-            )
-        } else if self.search_visible && self.search_focused {
-            let width = 430.0_f32
-                .min(self.window_size.width as f32 - 32.0)
-                .max(220.0);
-            let left = (self.window_size.width as f32 - width - 16.0).max(16.0);
-            let character_width = 14.0 * 0.6;
-            let prefix_columns = ui::display_width(self.language.find()) + 2;
-            let viewport = self.search_editor.viewport(editor_columns(
-                width - 20.0 - prefix_columns as f32 * character_width,
-                character_width,
-            ));
-            (
-                left + 10.0
-                    + prefix_columns as f32 * character_width
-                    + (self.search_editor.cursor_display_column() - viewport.start_column) as f32
-                        * character_width,
-                10.0,
-                25.0,
-            )
-        } else if self.project_ui.mode == MainMode::Project {
-            let Some(area) = self.project_ime_bounds() else {
-                return;
-            };
-            (area.x + 8.0, area.y + 4.0, 20.0)
-        } else if let Some((rect, cursor)) = self.active_terminal_id().and_then(|active| {
-            self.pane_rects().into_iter().find_map(|(pane, rect)| {
-                let terminal = self.terminal_in_pane(pane)?.1;
-                if terminal != active {
-                    return None;
-                }
-                self.terminals
-                    .get(&terminal)
-                    .and_then(|runtime| runtime.snapshot.cursor)
-                    .map(|cursor| (rect, cursor))
-            })
-        }) {
+        if self.text_editor_active() || self.keyboard_overlay_active() {
+            return;
+        }
+        let (x, y, height) = if let Some((rect, cursor)) =
+            self.active_terminal_id().and_then(|active| {
+                self.pane_rects().into_iter().find_map(|(pane, rect)| {
+                    let terminal = self.terminal_in_pane(pane)?.1;
+                    if terminal != active {
+                        return None;
+                    }
+                    self.terminals
+                        .get(&terminal)
+                        .and_then(|runtime| runtime.snapshot.cursor)
+                        .map(|cursor| (rect, cursor))
+                })
+            }) {
             (
                 rect.x + 8.0 + cursor.x as f32 * self.cell_width(),
                 rect.y + 25.0 + cursor.y as f32 * self.cell_height(),
@@ -7614,22 +6500,11 @@ impl WmctermApplication {
     }
 
     fn pointer_over_overlay(&self) -> bool {
-        if self.project_ui.mode == MainMode::Project {
-            return true;
-        }
-        if self.close_confirmation.is_some() || self.codex_trust_confirmation.is_some() {
-            return true;
-        }
-        if self.tab_overflow_menu.is_some()
-            || self.tab_context_menu.is_some()
-            || self.workspace_context_menu.is_some()
-            || self.sidebar_context_menu.is_some()
-            || self.terminal_context_menu.is_some()
-            || self.notification_context_menu.is_some()
+        if self.keyboard_overlay_active()
+            || self.prompt.is_some()
+            || self.palette_visible
+            || self.gui_pointer_captured()
         {
-            return true;
-        }
-        if self.prompt.is_some() || self.palette_visible {
             return true;
         }
         let (x, y) = self.cursor_position;
@@ -7655,52 +6530,15 @@ impl WmctermApplication {
         false
     }
 
-    fn update_agent_request_detail_scrollbar_drag(&mut self) -> bool {
-        let Some(drag) = self.agent_request_detail_scrollbar_drag else {
-            return false;
-        };
-        let Some((request_id, scroll)) = self.agent_request_detail.clone() else {
-            self.agent_request_detail_scrollbar_drag = None;
-            return false;
-        };
-        let Some(layout) = self
-            .pending_agent_requests
-            .get(&request_id)
-            .ok()
-            .flatten()
-            .map(|request| self.agent_request_detail_layout(&request, scroll))
-        else {
-            self.agent_request_detail_scrollbar_drag = None;
-            return false;
-        };
-        let Some((track, thumb)) = layout.scrollbar else {
-            self.agent_request_detail_scrollbar_drag = None;
-            return false;
-        };
-        let next = scrollbar_scroll_for_pointer(
-            track,
-            thumb,
-            layout.max_scroll,
-            self.cursor_position.1,
-            drag.grab_y,
-        );
-        if next != scroll {
-            self.set_agent_request_detail_scroll(next);
-            self.rebuild_scene();
-        }
-        true
-    }
-
     fn update_mouse_action(&mut self) {
-        if self.update_agent_request_detail_scrollbar_drag() {
-            return;
-        }
-        if self.update_text_edit_drag() {
-            return;
-        }
         if self.sidebar_drag {
             let maximum = (self.window_size.width as f32 - 320.0).max(160.0);
-            self.config.sidebar.width = self.cursor_position.0.clamp(160.0, maximum) as u16;
+            let width = if self.sidebar_right() {
+                self.window_size.width as f32 - self.cursor_position.0
+            } else {
+                self.cursor_position.0
+            };
+            self.config.sidebar.width = width.clamp(160.0, maximum) as u16;
             self.resize_terminals();
             self.rebuild_scene();
             return;
@@ -7758,10 +6596,13 @@ impl WmctermApplication {
             return false;
         }
         let (x, y) = self.cursor_position;
-        if x >= self.sidebar_width() {
+        if !self.in_sidebar(x, y) {
             return false;
         }
         let layout = self.sidebar_layout();
+        if !layout.viewport.contains(x, y) {
+            return false;
+        }
         let Some((source_row, row)) = layout
             .rows
             .iter()
@@ -7775,8 +6616,8 @@ impl WmctermApplication {
             return false;
         };
         self.search_focused = false;
-        self.search_editor.clear_preedit();
         self.state.active_workspace = source_index;
+        self.sidebar_motion = None;
         self.workspace_drag = Some(WorkspaceDrag {
             workspace: workspace.id,
             source_index,
@@ -7822,8 +6663,7 @@ impl WmctermApplication {
             self.selection_autoscroll_last = None;
             return false;
         };
-        if self.text_edit_drag.is_some()
-            || self.terminal_mouse_capture.is_some()
+        if self.terminal_mouse_capture.is_some()
             || self.scrollbar_drag.is_some()
             || self.split_drag.is_some()
             || self.sidebar_drag
@@ -7910,84 +6750,11 @@ impl WmctermApplication {
         true
     }
 
-    fn update_text_edit_drag(&mut self) -> bool {
-        let Some(target) = self.text_edit_drag else {
-            return false;
-        };
-        let (x, _) = self.cursor_position;
-        match target {
-            TextEditTarget::WorkspaceSearch => {
-                let bounds = self.workspace_search_bounds();
-                let character_width = 14.0 * 0.6;
-                let viewport = self.workspace_search.viewport(editor_columns(
-                    bounds.width - 18.0 - 2.0 * character_width,
-                    character_width,
-                ));
-                let column = viewport.start_column
-                    + ((x - bounds.x - 26.0).max(0.0) / character_width).round() as usize;
-                self.workspace_search.extend_pointer_selection(column);
-            }
-            TextEditTarget::Prompt => {
-                let input = self.prompt_input_bounds();
-                let character_width = 15.0 * 0.6;
-                if let Some(prompt) = &mut self.prompt {
-                    let viewport = prompt.editor.viewport(editor_columns(
-                        input.width - 20.0 - 2.0 * character_width,
-                        character_width,
-                    ));
-                    let column = viewport.start_column
-                        + ((x - input.x - 10.0 - 2.0 * character_width).max(0.0) / character_width)
-                            .round() as usize;
-                    prompt.editor.extend_pointer_selection(column);
-                }
-            }
-            TextEditTarget::Palette => {
-                let command = self.titlebar_command_bounds();
-                let prefix = format!("{} > ", self.palette_label());
-                let character_width = 14.0 * 0.6;
-                let left = command.x + 12.0 + ui::display_width(&prefix) as f32 * character_width;
-                let viewport = self.palette_query.viewport(editor_columns(
-                    command.width - 24.0 - ui::display_width(&prefix) as f32 * character_width,
-                    character_width,
-                ));
-                let column = viewport.start_column
-                    + ((x - left).max(0.0) / character_width).round() as usize;
-                self.palette_query.extend_pointer_selection(column);
-            }
-            TextEditTarget::Search => {
-                let width = 430.0_f32
-                    .min(self.window_size.width as f32 - 32.0)
-                    .max(220.0);
-                let left = (self.window_size.width as f32 - width - 16.0).max(16.0);
-                let character_width = 14.0 * 0.6;
-                let text_left = left
-                    + 10.0
-                    + (ui::display_width(self.language.find()) + 2) as f32 * character_width;
-                let prefix_columns = ui::display_width(self.language.find()) + 2;
-                let viewport = self.search_editor.viewport(editor_columns(
-                    width - 20.0 - prefix_columns as f32 * character_width,
-                    character_width,
-                ));
-                let column = viewport.start_column
-                    + ((x - text_left).max(0.0) / character_width).round() as usize;
-                self.search_editor.extend_pointer_selection(column);
-            }
-        }
-        self.rebuild_scene();
-        true
-    }
-
     fn finish_mouse_action(&mut self) {
         self.mouse_pressed = false;
         self.selection_last_redraw = None;
         self.selection_autoscroll_last = None;
-        if self.agent_request_detail_scrollbar_drag.take().is_some() {
-            return;
-        }
-        if self.text_edit_drag.take().is_some() {
-            self.rebuild_scene();
-            return;
-        }
+
         if self.sidebar_drag {
             self.sidebar_drag = false;
             self.rebuild_scene();
@@ -8407,23 +7174,18 @@ impl WmctermApplication {
     }
 
     fn terminal_accepts_keyboard(&self) -> bool {
-        self.project_ui.mode == MainMode::Workspace
-            && self.window_focused
+        self.window_focused
             && !self.text_editor_active()
             && !self.notifications_visible
             && !self.keyboard_overlay_active()
     }
 
     fn keyboard_overlay_active(&self) -> bool {
-        self.agent_request_detail.is_some()
+        self.settings.is_some()
+            || self.agent_request_detail.is_some()
             || self.close_confirmation.is_some()
             || self.codex_trust_confirmation.is_some()
-            || self.tab_context_menu.is_some()
-            || self.workspace_context_menu.is_some()
-            || self.sidebar_context_menu.is_some()
-            || self.terminal_context_menu.is_some()
-            || self.notification_context_menu.is_some()
-            || self.tab_overflow_menu.is_some()
+            || self.gui_menu_visible()
     }
 
     fn rebuild_scene_if_due(&mut self, now: std::time::Instant) -> bool {
@@ -8438,9 +7200,11 @@ impl WmctermApplication {
         }
         self.scene_dirty = false;
         self.last_scene_rebuild = Some(now);
+        self.advance_sidebar_scroll(now);
         set_frame_profile_id(self.frame_id);
         let started = std::time::Instant::now();
         self.rebuild_scene_now();
+        self.scene_dirty |= self.sidebar_motion.is_some();
         self.pending_scene_build_duration = started.elapsed();
         self.pending_scene_total += self.pending_scene_build_duration;
         self.pending_scene_count += 1;
@@ -8513,426 +7277,22 @@ impl WmctermApplication {
         };
         let theme_crust =
             background_opacity(theme_rgba(self.config.theme.sidebar_background), opacity);
-        let theme_mantle =
-            background_opacity(theme_rgba(self.config.theme.sidebar_background), opacity);
         let theme_base = background_opacity(theme_rgba(self.config.theme.background), opacity);
         let theme_surface =
             background_opacity(theme_rgba(self.config.theme.panel_background), opacity);
-        let theme_hover = theme_rgba(self.config.theme.hover_background);
-        let theme_selection = theme_rgba(self.config.theme.selection_background);
-        let theme_selection_text = theme_rgba(self.config.theme.selection_foreground);
-        let theme_cursor = theme_rgba(self.config.theme.cursor);
-        let theme_cursor_text = theme_rgba(self.config.theme.cursor_text);
         let theme_border = theme_rgba(self.config.theme.border);
         let theme_text = theme_rgba(self.config.theme.foreground);
         let theme_subtext = theme_rgba(self.config.theme.muted_foreground);
-        let theme_weak = theme_rgba(self.config.theme.weak_foreground);
         let theme_blue = theme_rgba(self.config.theme.active_border);
         let theme_lavender = theme_rgba(self.config.theme.cursor);
         let theme_green = theme_rgba(self.config.theme.success);
         let theme_yellow = theme_rgba(self.config.theme.warning);
         let theme_red = theme_rgba(self.config.theme.error);
-        let workspace_mode = self.project_ui.mode == MainMode::Workspace;
-        let sidebar_layout = self.sidebar_layout();
-        if workspace_mode {
-            self.sidebar_scroll = sidebar_layout.scroll;
-        }
         let mut blocks = Vec::new();
         let mut rectangles = Vec::new();
-        let mut overlay_blocks = Vec::new();
-        let mut overlay_rectangles = Vec::new();
-        if !workspace_mode {
-            self.paint_projects(&mut blocks, &mut rectangles);
-        }
-        let workspace = if workspace_mode {
-            self.state.active_workspace()
-        } else {
-            None
-        };
-        if workspace_mode && self.sidebar_visible {
-            rectangles.push(RectBlock {
-                left: 0.0,
-                top: 0.0,
-                width: self.sidebar_width(),
-                height: self.window_size.height as f32,
-                color: theme_mantle,
-            });
-            let search = self.workspace_search_bounds();
-            rectangles.push(RectBlock {
-                left: search.x,
-                top: search.y,
-                width: search.width,
-                height: search.height,
-                color: if self.workspace_search_focused {
-                    theme_blue
-                } else {
-                    theme_border
-                },
-            });
-            rectangles.push(RectBlock {
-                left: search.x + 1.0,
-                top: search.y + 1.0,
-                width: (search.width - 2.0).max(1.0),
-                height: (search.height - 2.0).max(1.0),
-                color: theme_crust,
-            });
-            if self.workspace_search_focused {
-                let character_width = 14.0 * 0.6;
-                let viewport = self.workspace_search.viewport(editor_columns(
-                    search.width - 18.0 - 2.0 * character_width,
-                    character_width,
-                ));
-                push_editor_highlights(
-                    &mut rectangles,
-                    &self.workspace_search,
-                    search.x + 9.0 + 2.0 * character_width,
-                    search.y + 3.0,
-                    search.height - 6.0,
-                    EditorHighlightStyle {
-                        character_width,
-                        colors: (theme_selection, theme_cursor),
-                        viewport,
-                    },
-                );
-            }
-            let mut search_spans = vec![TextSpan {
-                text: "⌕ ".into(),
-                color: theme_text,
-                bold: false,
-                italic: false,
-            }];
-            if self.workspace_search_focused {
-                search_spans.extend(editor_spans(
-                    &self.workspace_search,
-                    theme_text,
-                    theme_selection_text,
-                    theme_cursor_text,
-                    self.workspace_search.viewport(editor_columns(
-                        search.width - 18.0 - 2.0 * 14.0 * 0.6,
-                        14.0 * 0.6,
-                    )),
-                ));
-            } else {
-                search_spans.push(TextSpan {
-                    text: if self.workspace_search.text().is_empty() {
-                        self.language.search_workspaces().into()
-                    } else {
-                        self.workspace_search.text().into()
-                    },
-                    color: theme_subtext,
-                    bold: false,
-                    italic: false,
-                });
-            }
-            blocks.push(TextBlock {
-                text: String::new(),
-                spans: search_spans,
-                left: search.x + 9.0,
-                top: search.y + 4.0,
-                width: search.width - 18.0,
-                height: search.height - 4.0,
-                color: if self.workspace_search_focused {
-                    theme_text
-                } else {
-                    theme_subtext
-                },
-                font_size: 14.0,
-                line_height: 21.0,
-            });
-            for row in &sidebar_layout.rows {
-                let item = &self.state.workspaces[row.index];
-                let right_padding = if sidebar_layout.scrollbar.is_some() {
-                    6.0
-                } else {
-                    12.0
-                };
-                let background_right_padding = if sidebar_layout.scrollbar.is_some() {
-                    2.0
-                } else {
-                    6.0
-                };
-                let active = row.index == self.state.active_workspace;
-                let hovered = self.navigation_hover == Some(NavigationHover::Workspace(row.index));
-                if active || hovered {
-                    rectangles.push(RectBlock {
-                        left: row.bounds.x + 6.0,
-                        top: row.bounds.y + 1.0,
-                        width: (row.bounds.width - 6.0 - background_right_padding).max(1.0),
-                        height: row.bounds.height - 2.0,
-                        color: if active { theme_selection } else { theme_hover },
-                    });
-                }
-                let agent_priority = self.workspace_agent_priority(row.index);
-                let agent_color = match agent_priority {
-                    5 => theme_red,
-                    4 => theme_yellow,
-                    3 => theme_blue,
-                    2 => theme_green,
-                    _ => theme_subtext,
-                };
-                if active || agent_priority > 0 {
-                    rectangles.push(RectBlock {
-                        left: row.bounds.x + 6.0,
-                        top: row.bounds.y + 1.0,
-                        width: 3.0,
-                        height: row.bounds.height - 2.0,
-                        color: if active { theme_blue } else { theme_subtext },
-                    });
-                }
-                rectangles.push(RectBlock {
-                    left: row.bounds.x + 12.0,
-                    top: row.bounds.y + row.bounds.height - 1.0,
-                    width: (row.bounds.width - 12.0 - right_padding).max(1.0),
-                    height: 1.0,
-                    color: theme_border,
-                });
-                let unread: Vec<_> = self
-                    .state
-                    .notifications
-                    .iter()
-                    .filter(|notification| notification.workspace == item.id && !notification.read)
-                    .collect();
-                let unread_label = unread_badge_label(unread.len());
-                let badge_width = unread_label.as_deref().map_or(0.0, |label| {
-                    (ui::display_width(label) as f32 * 11.0 * 0.6 + 8.0).max(18.0)
-                });
-                let text_left = row.bounds.x
-                    + if unread_label.is_some() {
-                        16.0 + badge_width + 7.0
-                    } else {
-                        16.0
-                    };
-                let text_width =
-                    (row.bounds.x + row.bounds.width - right_padding - text_left).max(1.0);
-                let text_columns = (text_width / (14.0 * 0.6)).max(1.0) as usize;
-                let subagent_count = self.workspace_claude_subagent_count(row.index);
-                let mut agent_state = if subagent_count == 0 {
-                    self.agent_state_text(agent_priority).to_owned()
-                } else {
-                    format!(
-                        "{} · {}",
-                        self.agent_state_text(agent_priority),
-                        self.language.subagent_count(subagent_count)
-                    )
-                };
-                match self.workspace_agent_run_mode(row.index) {
-                    AgentRunMode::Interactive => {}
-                    AgentRunMode::Unattended => {
-                        agent_state.push_str(" · ");
-                        agent_state.push_str(self.language.unattended());
-                    }
-                    AgentRunMode::FullAccess => {
-                        agent_state.push_str(" · ");
-                        agent_state.push_str(self.language.full_access());
-                    }
-                }
-                let show_agent = agent_priority > 0;
-                if let Some(label) = unread_label {
-                    let badge = ui::Bounds {
-                        x: row.bounds.x + 16.0,
-                        y: row.bounds.y + 3.0,
-                        width: badge_width,
-                        height: 18.0,
-                    };
-                    let badge_color = if unread
-                        .iter()
-                        .any(|notification| notification.attention == AttentionState::Error)
-                    {
-                        theme_red
-                    } else if unread
-                        .iter()
-                        .any(|notification| notification.attention == AttentionState::NeedsInput)
-                    {
-                        theme_yellow
-                    } else {
-                        theme_blue
-                    };
-                    rectangles.push(RectBlock {
-                        left: badge.x,
-                        top: badge.y,
-                        width: badge.width,
-                        height: badge.height,
-                        color: badge_color,
-                    });
-                    blocks.push(TextBlock {
-                        text: label.clone(),
-                        spans: vec![],
-                        left: ui::centered_text_left(badge, &label, 11.0),
-                        top: badge.y + 1.0,
-                        width: badge.width,
-                        height: badge.height,
-                        color: theme_crust,
-                        font_size: 11.0,
-                        line_height: 16.0,
-                    });
-                }
-                blocks.push(TextBlock {
-                    text: ui::truncate_display_width(&item.name, text_columns),
-                    spans: vec![],
-                    left: text_left,
-                    top: row.bounds.y + 3.0,
-                    width: text_width,
-                    height: 20.0,
-                    color: if active { theme_text } else { theme_subtext },
-                    font_size: 14.0,
-                    line_height: 19.0,
-                });
-                let mut next_top = row.bounds.y + 24.0;
-                if show_agent {
-                    blocks.push(TextBlock {
-                        text: String::new(),
-                        spans: vec![
-                            plain_span(format!("{}: ", self.language.agent()), theme_subtext),
-                            plain_span(agent_state, agent_color),
-                        ],
-                        left: row.bounds.x + 16.0,
-                        top: next_top,
-                        width: row.bounds.width - 16.0 - right_padding,
-                        height: 18.0,
-                        color: theme_subtext,
-                        font_size: 12.0,
-                        line_height: 17.0,
-                    });
-                    next_top += 19.0;
-                }
-                if let Some(branch) = &item.git_branch {
-                    blocks.push(TextBlock {
-                        text: String::new(),
-                        spans: vec![
-                            plain_span("Git: ", theme_subtext),
-                            plain_span(
-                                ui::truncate_display_width(branch, text_columns.saturating_sub(5)),
-                                theme_green,
-                            ),
-                        ],
-                        left: row.bounds.x + 16.0,
-                        top: next_top,
-                        width: row.bounds.width - 16.0 - right_padding,
-                        height: 18.0,
-                        color: theme_subtext,
-                        font_size: 12.0,
-                        line_height: 17.0,
-                    });
-                    next_top += 19.0;
-                }
-                let path_columns =
-                    ((row.bounds.width - 16.0 - right_padding) / (12.0 * 0.6)).max(1.0) as usize;
-                blocks.push(TextBlock {
-                    text: ui::truncate_display_width_start(
-                        &item.cwd.to_string_lossy(),
-                        path_columns,
-                    ),
-                    spans: vec![],
-                    left: row.bounds.x + 16.0,
-                    top: next_top,
-                    width: row.bounds.width - 16.0 - right_padding,
-                    height: 18.0,
-                    color: theme_subtext,
-                    font_size: 12.0,
-                    line_height: 17.0,
-                });
-            }
-            if let Some((track, thumb)) = sidebar_layout.scrollbar {
-                rectangles.push(RectBlock {
-                    left: track.x,
-                    top: track.y,
-                    width: track.width,
-                    height: track.height,
-                    color: theme_surface,
-                });
-                rectangles.push(RectBlock {
-                    left: thumb.x + 1.0,
-                    top: thumb.y,
-                    width: thumb.width - 2.0,
-                    height: thumb.height,
-                    color: if self.sidebar_scrollbar_drag.is_some()
-                        || self.navigation_hover == Some(NavigationHover::SidebarScrollbar)
-                    {
-                        theme_blue
-                    } else {
-                        theme_subtext
-                    },
-                });
-            }
-            rectangles.push(RectBlock {
-                left: sidebar_layout.new_workspace.x,
-                top: sidebar_layout.new_workspace.y,
-                width: sidebar_layout.new_workspace.width,
-                height: sidebar_layout.new_workspace.height,
-                color: theme_surface,
-            });
-            rectangles.push(RectBlock {
-                left: sidebar_layout.new_workspace.x + 1.0,
-                top: sidebar_layout.new_workspace.y + 1.0,
-                width: (sidebar_layout.new_workspace.width - 2.0).max(1.0),
-                height: sidebar_layout.new_workspace.height - 2.0,
-                color: if self.navigation_hover == Some(NavigationHover::NewWorkspace) {
-                    theme_hover
-                } else {
-                    theme_mantle
-                },
-            });
-            blocks.push(TextBlock {
-                text: "+".into(),
-                spans: vec![],
-                left: ui::centered_text_left(sidebar_layout.new_workspace, "+", 18.0),
-                top: sidebar_layout.new_workspace.y + 4.0,
-                width: 14.0,
-                height: 27.0,
-                color: theme_text,
-                font_size: 18.0,
-                line_height: 21.0,
-            });
-        }
-        if workspace_mode && workspace.is_none() {
-            let button = self.empty_workspace_button();
-            let hovered = self.navigation_hover == Some(NavigationHover::EmptyWorkspaceNew);
-            let message = self.language.empty_workspace();
-            let action = self.language.new_workspace();
-            rectangles.push(RectBlock {
-                left: button.x,
-                top: button.y,
-                width: button.width,
-                height: button.height,
-                color: if hovered { theme_blue } else { theme_border },
-            });
-            rectangles.push(RectBlock {
-                left: button.x + 1.0,
-                top: button.y + 1.0,
-                width: (button.width - 2.0).max(1.0),
-                height: (button.height - 2.0).max(1.0),
-                color: if hovered { theme_hover } else { theme_mantle },
-            });
-            blocks.push(TextBlock {
-                text: message.into(),
-                spans: vec![],
-                left: button.x
-                    + (button.width - ui::display_width(message) as f32 * 14.0 * 0.6) / 2.0,
-                top: button.y - 34.0,
-                width: button.width,
-                height: 26.0,
-                color: theme_subtext,
-                font_size: 14.0,
-                line_height: 20.0,
-            });
-            blocks.push(TextBlock {
-                text: action.into(),
-                spans: vec![],
-                left: button.x
-                    + (button.width - ui::display_width(action) as f32 * 14.0 * 0.6) / 2.0,
-                top: button.y + 8.0,
-                width: button.width - 32.0,
-                height: button.height - 8.0,
-                color: theme_text,
-                font_size: 14.0,
-                line_height: 20.0,
-            });
-        }
-        let pane_rects = if workspace_mode {
-            self.pane_rects()
-        } else {
-            Vec::new()
-        };
+
+        let workspace = self.state.active_workspace();
+        let pane_rects = self.pane_rects();
         let panes = FramePhase::new("scene_panes");
         for (pane_id, rect) in pane_rects {
             let active = workspace.is_some_and(|w| w.active_pane == pane_id);
@@ -8942,7 +7302,7 @@ impl WmctermApplication {
                 .get(&pane_id)
                 .and_then(|p| p.active_surface())
                 .and_then(|id| self.state.surfaces.get(&id));
-            let tab_layout = self.surface_tabs_layout(pane_id, rect);
+
             rectangles.push(RectBlock {
                 left: rect.x,
                 top: rect.y,
@@ -8963,251 +7323,9 @@ impl WmctermApplication {
                     Some(AttentionState::None) | None => theme_border,
                 },
             });
-            rectangles.push(RectBlock {
-                left: rect.x,
-                top: rect.y + 1.0,
-                width: rect.width,
-                height: 24.0,
-                color: theme_mantle,
-            });
-            rectangles.push(RectBlock {
-                left: rect.x,
-                top: rect.y + 24.0,
-                width: rect.width,
-                height: 1.0,
-                color: theme_border,
-            });
-            let new_tab = self.surface_new_tab_bounds(rect);
-            let new_hovered = self.navigation_hover == Some(NavigationHover::TabNew(pane_id));
-            rectangles.push(RectBlock {
-                left: new_tab.x + 2.0,
-                top: new_tab.y + 2.0,
-                width: new_tab.width - 4.0,
-                height: new_tab.height - 4.0,
-                color: if new_hovered {
-                    theme_hover
-                } else {
-                    theme_mantle
-                },
-            });
-            blocks.push(TextBlock {
-                text: "+".into(),
-                spans: vec![],
-                left: ui::centered_text_left(new_tab, "+", 16.0),
-                top: new_tab.y + 3.0,
-                width: 14.0,
-                height: 21.0,
-                color: if new_hovered {
-                    theme_text
-                } else {
-                    theme_subtext
-                },
-                font_size: 16.0,
-                line_height: 20.0,
-            });
-            if let Some(overflow) = self.surface_tab_overflow_bounds(pane_id, rect) {
-                let hidden = self
-                    .state
-                    .panes
-                    .get(&pane_id)
-                    .map(|pane| pane.surfaces.len().saturating_sub(tab_layout.len()))
-                    .unwrap_or(0);
-                let hovered = self.navigation_hover == Some(NavigationHover::TabOverflow(pane_id));
-                rectangles.push(RectBlock {
-                    left: overflow.x + 2.0,
-                    top: overflow.y + 2.0,
-                    width: overflow.width - 4.0,
-                    height: overflow.height - 4.0,
-                    color: if hovered { theme_hover } else { theme_mantle },
-                });
-                let label = format!("⋯{hidden}");
-                blocks.push(TextBlock {
-                    text: label.clone(),
-                    spans: vec![],
-                    left: ui::centered_text_left(overflow, &label, 12.0),
-                    top: overflow.y + 4.0,
-                    width: overflow.width,
-                    height: overflow.height - 4.0,
-                    color: if hovered { theme_text } else { theme_subtext },
-                    font_size: 12.0,
-                    line_height: 18.0,
-                });
-            }
             let Some(surface) = surface else {
-                let button = empty_pane_button(rect);
-                let hovered = self.navigation_hover == Some(NavigationHover::EmptyPaneNew(pane_id));
-                let message = self.language.empty_pane();
-                let action = self
-                    .language
-                    .action_title("surface.new", "New Terminal Tab");
-                rectangles.push(RectBlock {
-                    left: button.x,
-                    top: button.y,
-                    width: button.width,
-                    height: button.height,
-                    color: if hovered { theme_blue } else { theme_border },
-                });
-                rectangles.push(RectBlock {
-                    left: button.x + 1.0,
-                    top: button.y + 1.0,
-                    width: (button.width - 2.0).max(1.0),
-                    height: (button.height - 2.0).max(1.0),
-                    color: if hovered { theme_hover } else { theme_mantle },
-                });
-                blocks.push(TextBlock {
-                    text: message.into(),
-                    spans: vec![],
-                    left: rect.x
-                        + (rect.width - ui::display_width(message) as f32 * 14.0 * 0.6) / 2.0,
-                    top: button.y - 34.0,
-                    width: (rect.width - 32.0).max(1.0),
-                    height: 26.0,
-                    color: theme_subtext,
-                    font_size: 14.0,
-                    line_height: 20.0,
-                });
-                blocks.push(TextBlock {
-                    text: action.into(),
-                    spans: vec![],
-                    left: button.x
-                        + (button.width - ui::display_width(action) as f32 * 14.0 * 0.6) / 2.0,
-                    top: button.y + 7.0,
-                    width: button.width - 28.0,
-                    height: button.height - 8.0,
-                    color: theme_text,
-                    font_size: 14.0,
-                    line_height: 20.0,
-                });
                 continue;
             };
-            if let Some(pane) = self.state.panes.get(&pane_id) {
-                for tab in &tab_layout {
-                    let Some(surface) = pane
-                        .surfaces
-                        .get(tab.index)
-                        .and_then(|id| self.state.surfaces.get(id))
-                    else {
-                        continue;
-                    };
-                    let selected = tab.index == pane.active_surface;
-                    let hovered = matches!(
-                        self.navigation_hover,
-                        Some(NavigationHover::Tab(hover_pane, index))
-                            if hover_pane == pane_id && index == tab.index
-                    );
-                    rectangles.push(RectBlock {
-                        left: tab.bounds.x,
-                        top: tab.bounds.y + 1.0,
-                        width: tab.bounds.width,
-                        height: tab.bounds.height - 2.0,
-                        color: if selected {
-                            theme_selection
-                        } else if hovered {
-                            theme_hover
-                        } else {
-                            theme_mantle
-                        },
-                    });
-                    rectangles.push(RectBlock {
-                        left: tab.bounds.x + tab.bounds.width - 1.0,
-                        top: tab.bounds.y + 5.0,
-                        width: 1.0,
-                        height: 15.0,
-                        color: theme_border,
-                    });
-                    if selected {
-                        rectangles.push(RectBlock {
-                            left: tab.bounds.x,
-                            top: tab.bounds.y + tab.bounds.height - 2.0,
-                            width: tab.bounds.width,
-                            height: 2.0,
-                            color: theme_blue,
-                        });
-                    }
-                    if matches!(
-                        self.navigation_hover,
-                        Some(NavigationHover::TabClose(hover_pane, index))
-                            if hover_pane == pane_id && index == tab.index
-                    ) && let Some(close) = tab.close
-                    {
-                        rectangles.push(RectBlock {
-                            left: close.x,
-                            top: close.y + 1.0,
-                            width: close.width,
-                            height: (close.height - 2.0).max(1.0),
-                            color: [theme_red[0], theme_red[1], theme_red[2], 180],
-                        });
-                    }
-                    let attention_color = match surface.attention {
-                        AttentionState::NeedsInput => theme_yellow,
-                        AttentionState::Error => theme_red,
-                        AttentionState::Activity => theme_blue,
-                        AttentionState::None if selected => theme_blue,
-                        AttentionState::None => theme_subtext,
-                    };
-                    if surface.attention != AttentionState::None {
-                        rectangles.push(RectBlock {
-                            left: tab.bounds.x + 2.0,
-                            top: tab.bounds.y + 5.0,
-                            width: 2.0,
-                            height: 14.0,
-                            color: attention_color,
-                        });
-                    }
-                    let tab_font_size = self.terminal_font_size.min(12.0);
-                    let (title_bounds, number_bounds) = ui::surface_tab_text_bounds(
-                        tab.bounds,
-                        tab.close,
-                        tab.index,
-                        tab_font_size * 0.6,
-                    );
-                    blocks.push(TextBlock {
-                        text: String::new(),
-                        spans: vec![TextSpan {
-                            text: ui::surface_tab_render_title(
-                                &surface.title,
-                                surface.agent.is_some(),
-                                title_bounds.width,
-                                tab_font_size * 0.6,
-                            ),
-                            color: if selected { theme_text } else { theme_subtext },
-                            bold: selected,
-                            italic: false,
-                        }],
-                        left: title_bounds.x,
-                        top: tab.bounds.y + 3.0,
-                        width: title_bounds.width,
-                        height: tab.bounds.height - 3.0,
-                        color: if selected { theme_text } else { theme_subtext },
-                        font_size: tab_font_size,
-                        line_height: self.cell_height(),
-                    });
-                    blocks.push(TextBlock {
-                        text: (tab.index + 1).to_string(),
-                        spans: vec![],
-                        left: number_bounds.x,
-                        top: tab.bounds.y + 3.0,
-                        width: number_bounds.width,
-                        height: tab.bounds.height - 3.0,
-                        color: if selected { theme_text } else { theme_subtext },
-                        font_size: tab_font_size,
-                        line_height: self.cell_height(),
-                    });
-                    if let Some(close) = tab.close {
-                        blocks.push(TextBlock {
-                            text: "×".into(),
-                            spans: vec![],
-                            left: ui::centered_text_left(close, "×", tab_font_size),
-                            top: close.y + 3.0,
-                            width: close.width,
-                            height: close.height - 3.0,
-                            color: if selected { theme_text } else { theme_subtext },
-                            font_size: tab_font_size,
-                            line_height: self.cell_height(),
-                        });
-                    }
-                }
-            }
             let mut terminal_wide_glyphs = Vec::new();
             let (text, spans) = match surface.kind {
                 SurfaceKind::Terminal(id) => self
@@ -9428,45 +7546,6 @@ impl WmctermApplication {
                                 ],
                             });
                         }
-                        if let Some(scrollbar) = ui::terminal_scrollbar_layout(
-                            ui::Bounds {
-                                x: rect.x,
-                                y: rect.y,
-                                width: rect.width,
-                                height: rect.height,
-                            },
-                            runtime.snapshot.rows as usize,
-                            runtime.snapshot.scrollback_rows,
-                            runtime.snapshot.viewport_offset,
-                        ) {
-                            let scrollbar_hovered = self
-                                .scrollbar_at_cursor()
-                                .is_some_and(|(_, terminal, _)| terminal == id)
-                                || self.scrollbar_drag.is_some_and(|drag| drag.terminal == id);
-                            rectangles.push(RectBlock {
-                                left: scrollbar.track.x,
-                                top: scrollbar.track.y,
-                                width: scrollbar.track.width,
-                                height: scrollbar.track.height,
-                                color: [
-                                    theme_subtext[0],
-                                    theme_subtext[1],
-                                    theme_subtext[2],
-                                    if scrollbar_hovered { 55 } else { 28 },
-                                ],
-                            });
-                            rectangles.push(RectBlock {
-                                left: scrollbar.thumb.x,
-                                top: scrollbar.thumb.y,
-                                width: scrollbar.thumb.width,
-                                height: scrollbar.thumb.height,
-                                color: if scrollbar_hovered {
-                                    theme_blue
-                                } else {
-                                    [theme_subtext[0], theme_subtext[1], theme_subtext[2], 150]
-                                },
-                            });
-                        }
                         (String::new(), spans)
                     })
                     .unwrap_or_default(),
@@ -9612,1538 +7691,11 @@ impl WmctermApplication {
             }
         }
         drop(panes);
-        if let Some(workspace) = workspace
-            && !self
-                .state
-                .panes
-                .get(&workspace.active_pane)
-                .is_some_and(|pane| pane.zoomed)
-        {
-            let area = terminal_workspace_area(
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                self.sidebar_width(),
-            );
-            let mut dividers = Vec::new();
-            collect_dividers(&workspace.root, area, &mut Vec::new(), &mut dividers);
-            let hovered = divider_at(
-                &workspace.root,
-                area,
-                self.cursor_position.0,
-                self.cursor_position.1,
-                &mut Vec::new(),
-            );
-            for divider in dividers {
-                let dragging = self
-                    .split_drag
-                    .as_ref()
-                    .is_some_and(|active| active.path == divider.path);
-                let highlighted = dragging
-                    || hovered
-                        .as_ref()
-                        .is_some_and(|active| active.path == divider.path);
-                let line = divider_line(
-                    &divider,
-                    if dragging {
-                        4.0
-                    } else if highlighted {
-                        2.0
-                    } else {
-                        1.0
-                    },
-                );
-                rectangles.push(RectBlock {
-                    left: line.x,
-                    top: line.y,
-                    width: line.width,
-                    height: line.height,
-                    color: if highlighted {
-                        theme_blue
-                    } else {
-                        theme_subtext
-                    },
-                });
-            }
-        }
-        if workspace_mode && self.sidebar_visible && self.sidebar_width() > 0.0 {
-            let highlighted = self.sidebar_drag
-                || (!self.pointer_over_overlay()
-                    && self.sidebar_resize_hit(self.cursor_position.0, self.cursor_position.1));
-            let edge = ui::sidebar_edge_bounds(
-                self.sidebar_width(),
-                self.window_size.height as f32,
-                if highlighted { 3.0 } else { 1.0 },
-            );
-            // Paint after all panes, but below UI overlays. Both sides of the
-            // stroke reach the bottom equally; no exposed 4px stub remains.
-            rectangles.push(RectBlock {
-                left: edge.x,
-                top: edge.y,
-                width: edge.width,
-                height: edge.height,
-                color: if highlighted {
-                    theme_blue
-                } else {
-                    theme_border
-                },
-            });
-        }
-        if self.search_visible {
-            let status = self
-                .search_result
-                .as_ref()
-                .map(|result| format!("{}/{}", result.current, result.total))
-                .unwrap_or_else(|| "0/0".into());
-            let width = 430.0_f32
-                .min(self.window_size.width as f32 - 32.0)
-                .max(220.0);
-            let left = (self.window_size.width as f32 - width - 16.0).max(16.0);
-            overlay_rectangles.push(RectBlock {
-                left,
-                top: 8.0,
-                width,
-                height: 30.0,
-                color: theme_blue,
-            });
-            overlay_rectangles.push(RectBlock {
-                left: left + 1.0,
-                top: 9.0,
-                width: width - 2.0,
-                height: 28.0,
-                color: theme_mantle,
-            });
-            let character_width = 14.0 * 0.6;
-            let search_prefix = format!("{}: ", self.language.find());
-            let search_viewport = self.search_editor.viewport(editor_columns(
-                width - 20.0 - ui::display_width(&search_prefix) as f32 * character_width,
-                character_width,
-            ));
-            if self.search_focused {
-                push_editor_highlights(
-                    &mut overlay_rectangles,
-                    &self.search_editor,
-                    left + 10.0 + ui::display_width(&search_prefix) as f32 * character_width,
-                    10.0,
-                    26.0,
-                    EditorHighlightStyle {
-                        character_width,
-                        colors: (theme_selection, theme_cursor),
-                        viewport: search_viewport,
-                    },
-                );
-            }
-            let mut search_spans = vec![TextSpan {
-                text: search_prefix,
-                color: theme_text,
-                bold: false,
-                italic: false,
-            }];
-            search_spans.extend(editor_spans(
-                &self.search_editor,
-                theme_text,
-                if self.search_focused {
-                    theme_selection_text
-                } else {
-                    theme_text
-                },
-                if self.search_focused {
-                    theme_cursor_text
-                } else {
-                    theme_text
-                },
-                search_viewport,
-            ));
-            search_spans.push(TextSpan {
-                text: format!("   {status}   {}", self.language.find_navigation()),
-                color: theme_text,
-                bold: false,
-                italic: false,
-            });
-            overlay_blocks.push(TextBlock {
-                text: String::new(),
-                spans: search_spans,
-                left: left + 10.0,
-                top: 13.0,
-                width: width - 20.0,
-                height: 24.0,
-                color: theme_text,
-                font_size: 14.0,
-                line_height: 19.0,
-            });
-        }
-        if let Some(confirmation) = &self.codex_trust_confirmation {
-            let panel = self.confirmation_panel();
-            let (cancel, proceed, trust) = self.codex_trust_buttons();
-            overlay_rectangles.push(RectBlock {
-                left: 0.0,
-                top: 40.0,
-                width: self.window_size.width as f32,
-                height: (self.window_size.height as f32 - 40.0).max(1.0),
-                color: [0, 0, 0, 150],
-            });
-            overlay_rectangles.extend(context_menu_frame(panel, theme_surface, theme_blue));
-            for (bounds, hovered, color) in [
-                (
-                    cancel,
-                    self.navigation_hover == Some(NavigationHover::ConfirmationCancel),
-                    theme_hover,
-                ),
-                (
-                    proceed,
-                    self.navigation_hover == Some(NavigationHover::ConfirmationContinue),
-                    theme_hover,
-                ),
-                (
-                    trust,
-                    self.navigation_hover == Some(NavigationHover::ConfirmationConfirm),
-                    theme_blue,
-                ),
-            ] {
-                overlay_rectangles.push(RectBlock {
-                    left: bounds.x,
-                    top: bounds.y,
-                    width: bounds.width,
-                    height: bounds.height,
-                    color: if hovered {
-                        brighten_rgba(color, 28)
-                    } else {
-                        color
-                    },
-                });
-            }
-            overlay_blocks.push(TextBlock {
-                text: self.language.codex_project_trust_title().into(),
-                spans: vec![],
-                left: panel.x + 20.0,
-                top: panel.y + 14.0,
-                width: panel.width - 40.0,
-                height: 24.0,
-                color: theme_blue,
-                font_size: 16.0,
-                line_height: 22.0,
-            });
-            let mut message = self
-                .language
-                .codex_project_trust_warning(&confirmation.project_root);
-            if let Some(error) = &confirmation.error {
-                message.push('\n');
-                message.push_str(&self.language.codex_project_trust_error(error));
-            }
-            overlay_blocks.push(TextBlock {
-                text: message,
-                spans: vec![],
-                left: panel.x + 20.0,
-                top: panel.y + 42.0,
-                width: panel.width - 40.0,
-                height: 62.0,
-                color: if confirmation.error.is_some() {
-                    theme_red
-                } else {
-                    theme_text
-                },
-                font_size: 13.0,
-                line_height: 18.0,
-            });
-            for (bounds, label) in [
-                (cancel, self.language.cancel()),
-                (proceed, self.language.continue_without_trust()),
-                (trust, self.language.trust_and_launch()),
-            ] {
-                let text_width = ui::display_width(label) as f32 * 13.0 * 0.6;
-                overlay_blocks.push(TextBlock {
-                    text: label.into(),
-                    spans: vec![],
-                    left: bounds.x + (bounds.width - text_width).max(0.0) / 2.0,
-                    top: bounds.y + 7.0,
-                    width: text_width.max(1.0),
-                    height: 22.0,
-                    color: theme_text,
-                    font_size: 13.0,
-                    line_height: 20.0,
-                });
-            }
-        }
-        if let Some(confirmation) = &self.close_confirmation {
-            let panel = self.confirmation_panel();
-            let (cancel, confirm) = self.confirmation_buttons();
-            let cancel_hovered = self.navigation_hover == Some(NavigationHover::ConfirmationCancel);
-            let confirm_hovered =
-                self.navigation_hover == Some(NavigationHover::ConfirmationConfirm);
-            overlay_rectangles.push(RectBlock {
-                left: 0.0,
-                top: 40.0,
-                width: self.window_size.width as f32,
-                height: (self.window_size.height as f32 - 40.0).max(1.0),
-                color: [0, 0, 0, 150],
-            });
-            overlay_rectangles.extend(context_menu_frame(panel, theme_surface, theme_blue));
-            for (bounds, color) in [
-                (
-                    cancel,
-                    if cancel_hovered {
-                        theme_selection
-                    } else {
-                        theme_hover
-                    },
-                ),
-                (
-                    confirm,
-                    if confirm_hovered {
-                        brighten_rgba(theme_red, 28)
-                    } else {
-                        theme_red
-                    },
-                ),
-            ] {
-                overlay_rectangles.push(RectBlock {
-                    left: bounds.x,
-                    top: bounds.y,
-                    width: bounds.width,
-                    height: bounds.height,
-                    color,
-                });
-            }
-            overlay_blocks.push(TextBlock {
-                text: confirmation.title.clone(),
-                spans: vec![],
-                left: panel.x + 20.0,
-                top: panel.y + 16.0,
-                width: panel.width - 40.0,
-                height: 24.0,
-                color: theme_red,
-                font_size: 16.0,
-                line_height: 22.0,
-            });
-            overlay_blocks.push(TextBlock {
-                text: confirmation.message.clone(),
-                spans: vec![],
-                left: panel.x + 20.0,
-                top: panel.y + 48.0,
-                width: panel.width - 40.0,
-                height: 48.0,
-                color: theme_text,
-                font_size: 14.0,
-                line_height: 20.0,
-            });
-            for (bounds, text, color) in [
-                (cancel, self.language.cancel(), theme_text),
-                (
-                    confirm,
-                    if matches!(confirmation.target, CloseTarget::FullAccess(_)) {
-                        self.language.confirm()
-                    } else {
-                        self.language.close_anyway()
-                    },
-                    theme_text,
-                ),
-            ] {
-                let (text, left) = ui::centered_truncated_text_left(bounds, text, 14.0);
-                overlay_blocks.push(TextBlock {
-                    text,
-                    spans: vec![],
-                    left,
-                    top: bounds.y + 7.0,
-                    width: (bounds.x + bounds.width - 8.0 - left).max(1.0),
-                    height: 22.0,
-                    color,
-                    font_size: 14.0,
-                    line_height: 20.0,
-                });
-            }
-        }
-        if let Some(prompt) = &self.prompt {
-            let panel = self.prompt_panel();
-            let input = self.prompt_input_bounds();
-            let label = match prompt.kind {
-                PromptKind::AgentInput => self
-                    .agent_input_edit
-                    .as_ref()
-                    .and_then(|(id, index, _)| {
-                        self.agent_input_forms.get(id).and_then(|form| {
-                            form.fields.get(*index).map(|field| {
-                                format!("{}/{} {}", index + 1, form.fields.len(), field.label)
-                            })
-                        })
-                    })
-                    .unwrap_or_default(),
-                PromptKind::RenameWorkspace => self.language.rename_workspace().to_owned(),
-                PromptKind::DescribeWorkspace => self.language.workspace_description().to_owned(),
-                PromptKind::ChangeWorkspaceDirectory => {
-                    self.language.change_workspace_directory().to_owned()
-                }
-                PromptKind::FindDirectory => self.language.find_workspace().to_owned(),
-                PromptKind::Orchestration => self
-                    .orchestration_prompt
-                    .as_ref()
-                    .map(|prompt| prompt.label(self.language).to_owned())
-                    .unwrap_or_default(),
-                PromptKind::FilterLogs => self.language.filter_logs().to_owned(),
-            };
-            overlay_rectangles.push(RectBlock {
-                left: 0.0,
-                top: 40.0,
-                width: self.window_size.width as f32,
-                height: (self.window_size.height as f32 - 40.0).max(1.0),
-                color: [0, 0, 0, 125],
-            });
-            overlay_rectangles.extend(context_menu_frame(panel, theme_surface, theme_blue));
-            overlay_rectangles.push(RectBlock {
-                left: input.x,
-                top: input.y,
-                width: input.width,
-                height: input.height,
-                color: if prompt.error.is_some() {
-                    theme_red
-                } else {
-                    theme_border
-                },
-            });
-            overlay_rectangles.push(RectBlock {
-                left: input.x + 1.0,
-                top: input.y + 1.0,
-                width: (input.width - 2.0).max(1.0),
-                height: (input.height - 2.0).max(1.0),
-                color: theme_surface,
-            });
-            let character_width = 15.0 * 0.6;
-            let prompt_viewport = prompt.editor.viewport(editor_columns(
-                input.width - 20.0 - 2.0 * character_width,
-                character_width,
-            ));
-            push_editor_highlights(
-                &mut overlay_rectangles,
-                &prompt.editor,
-                input.x + 10.0 + 2.0 * character_width,
-                input.y + 3.0,
-                input.height - 6.0,
-                EditorHighlightStyle {
-                    character_width,
-                    colors: (theme_selection, theme_cursor),
-                    viewport: prompt_viewport,
-                },
-            );
-            overlay_blocks.push(TextBlock {
-                text: ui::truncate_display_width(
-                    &label.replace(['\r', '\n'], " "),
-                    ((panel.width - 36.0) / (14.0 * 0.6)).floor().max(1.0) as usize,
-                ),
-                spans: vec![],
-                left: panel.x + 18.0,
-                top: panel.y + 14.0,
-                width: panel.width - 36.0,
-                height: 24.0,
-                color: theme_blue,
-                font_size: 14.0,
-                line_height: 20.0,
-            });
-            let mut prompt_spans = vec![TextSpan {
-                text: "› ".into(),
-                color: theme_blue,
-                bold: true,
-                italic: false,
-            }];
-            prompt_spans.extend(editor_spans(
-                &prompt.editor,
-                theme_text,
-                theme_selection_text,
-                theme_cursor_text,
-                prompt_viewport,
-            ));
-            overlay_blocks.push(TextBlock {
-                text: String::new(),
-                spans: prompt_spans,
-                left: input.x + 10.0,
-                top: input.y + 7.0,
-                width: input.width - 20.0,
-                height: input.height - 8.0,
-                color: theme_text,
-                font_size: 15.0,
-                line_height: 21.0,
-            });
-            if let Some(error) = &prompt.error {
-                overlay_blocks.push(TextBlock {
-                    text: error.clone(),
-                    spans: vec![],
-                    left: panel.x + 18.0,
-                    top: input.y
-                        + input.height
-                        + 9.0
-                        + self.agent_input_options().len().min(6) as f32 * 24.0,
-                    width: panel.width - 36.0,
-                    height: 24.0,
-                    color: theme_red,
-                    font_size: 13.0,
-                    line_height: 18.0,
-                });
-            }
-            for (index, row) in self.agent_input_option_rows() {
-                let selected = prompt.editor.text() == self.agent_input_options()[index];
-                overlay_rectangles.push(RectBlock {
-                    left: row.x,
-                    top: row.y,
-                    width: row.width,
-                    height: row.height,
-                    color: if selected {
-                        theme_selection
-                    } else {
-                        theme_mantle
-                    },
-                });
-                overlay_blocks.push(TextBlock {
-                    text: ui::truncate_display_width(
-                        &self.agent_input_options()[index],
-                        ((row.width - 16.0) / (13.0 * 0.6)).max(1.0) as usize,
-                    ),
-                    spans: vec![],
-                    left: row.x + 8.0,
-                    top: row.y + 3.0,
-                    width: row.width - 16.0,
-                    height: row.height - 3.0,
-                    color: theme_text,
-                    font_size: 13.0,
-                    line_height: 18.0,
-                });
-            }
-        }
-        if self.palette_visible {
-            let _palette = FramePhase::new("scene_palette");
-            let capacity = self.palette_capacity();
-            let all_actions = self.palette_actions(&ActionRegistry::default());
-            let count = all_actions.len();
-            let visible = ui::scrolled_range(count, self.palette_scroll, capacity);
-            let actions: Vec<_> = all_actions[visible.clone()]
-                .iter()
-                .map(|(id, title)| (id.as_str(), title.as_str()))
-                .collect();
-            let panel = self.command_palette_panel(count);
-            overlay_rectangles.push(RectBlock {
-                left: panel.x,
-                top: panel.y,
-                width: panel.width,
-                height: panel.height,
-                color: theme_blue,
-            });
-            overlay_rectangles.push(RectBlock {
-                left: panel.x + 1.0,
-                top: panel.y + 1.0,
-                width: (panel.width - 2.0).max(1.0),
-                height: (panel.height - 2.0).max(1.0),
-                color: theme_mantle,
-            });
-            let palette_rows = ui::palette_rows(panel, visible.len());
-            if let Some((track, thumb)) =
-                ui::list_scrollbar(panel, count, visible.len(), self.palette_scroll)
-            {
-                overlay_rectangles.push(RectBlock {
-                    left: track.x,
-                    top: track.y,
-                    width: track.width,
-                    height: track.height,
-                    color: theme_crust,
-                });
-                overlay_rectangles.push(RectBlock {
-                    left: thumb.x,
-                    top: thumb.y,
-                    width: thumb.width,
-                    height: thumb.height,
-                    color: theme_subtext,
-                });
-            }
-            let highlighted = self
-                .palette_hover
-                .filter(|index| visible.contains(index))
-                .unwrap_or(self.palette_index);
-            if visible.contains(&highlighted) {
-                let selected_row = highlighted.saturating_sub(visible.start);
-                let selected = palette_rows[selected_row];
-                overlay_rectangles.push(RectBlock {
-                    left: selected.x,
-                    top: selected.y,
-                    width: selected.width,
-                    height: selected.height,
-                    color: theme_selection,
-                });
-                overlay_rectangles.push(RectBlock {
-                    left: selected.x,
-                    top: selected.y,
-                    width: 3.0,
-                    height: selected.height,
-                    color: theme_blue,
-                });
-            }
-            for (index, action) in actions.iter().enumerate() {
-                let absolute = visible.start + index;
-                let selected = absolute == highlighted;
-                let shortcut = (!action.0.is_empty())
-                    .then(|| self.shortcut_for_action(action.0))
-                    .flatten();
-                let shortcut_width = shortcut
-                    .as_deref()
-                    .map_or(0.0, |label| ui::display_width(label) as f32 * 13.0 * 0.6);
-                let spans = if selected {
-                    vec![
-                        TextSpan {
-                            text: "> ".into(),
-                            color: theme_blue,
-                            bold: true,
-                            italic: false,
-                        },
-                        TextSpan {
-                            text: action.1.to_owned(),
-                            color: theme_text,
-                            bold: true,
-                            italic: false,
-                        },
-                    ]
-                } else {
-                    vec![TextSpan {
-                        text: format!("  {}", action.1),
-                        color: theme_text,
-                        bold: false,
-                        italic: false,
-                    }]
-                };
-                let row = palette_rows[index];
-                overlay_blocks.push(TextBlock {
-                    text: String::new(),
-                    spans,
-                    left: panel.x + 18.0,
-                    top: row.y,
-                    width: (panel.width - 48.0 - shortcut_width).max(40.0),
-                    height: row.height,
-                    color: theme_text,
-                    font_size: 16.0,
-                    line_height: row.height,
-                });
-                if let Some(shortcut) = shortcut {
-                    overlay_blocks.push(TextBlock {
-                        text: shortcut,
-                        spans: vec![],
-                        left: panel.x + panel.width - 18.0 - shortcut_width,
-                        top: row.y,
-                        width: shortcut_width.max(1.0),
-                        height: row.height,
-                        color: if selected { theme_blue } else { theme_subtext },
-                        font_size: 13.0,
-                        line_height: row.height,
-                    });
-                }
-            }
-        }
-        if self.notifications_visible
-            && self.close_confirmation.is_none()
-            && self.codex_trust_confirmation.is_none()
-            && self.prompt.is_none()
-            && !self.palette_visible
-        {
-            let panel = self.notification_panel();
-            let pending_requests = self.pending_agent_request_list();
-            let notification_panel = self.notification_list_panel(pending_requests.len());
-            let visible = self.notification_range();
-            let notification_rows = ui::notification_row_layouts(notification_panel, visible.len());
-            overlay_rectangles.extend(context_menu_frame(panel, theme_surface, theme_blue));
-            if !pending_requests.is_empty() {
-                let request_range = self.agent_request_range(pending_requests.len());
-                let action_sets = pending_requests[request_range.clone()]
-                    .iter()
-                    .map(agent_approval_actions)
-                    .collect::<Vec<_>>();
-                let action_counts = action_sets
-                    .iter()
-                    .map(|actions| actions.len())
-                    .collect::<Vec<_>>();
-                let cards = ui::agent_approval_cards(
-                    self.agent_approval_region(pending_requests.len()),
-                    &action_counts,
-                );
-                overlay_blocks.push(TextBlock {
-                    text: format!(
-                        "{}  {}/{}",
-                        self.language.agent_approval(),
-                        request_range.start + 1,
-                        pending_requests.len()
-                    ),
-                    spans: vec![],
-                    left: panel.x + 18.0,
-                    top: panel.y + 14.0,
-                    width: panel.width - 36.0,
-                    height: 24.0,
-                    color: theme_yellow,
-                    font_size: 14.0,
-                    line_height: 21.0,
-                });
-                for (card_index, card) in cards.iter().enumerate() {
-                    let absolute = request_range.start + card_index;
-                    let request = &pending_requests[absolute];
-                    let selected = self.agent_request_selection == absolute;
-                    overlay_rectangles.push(RectBlock {
-                        left: card.bounds.x,
-                        top: card.bounds.y,
-                        width: card.bounds.width,
-                        height: card.bounds.height,
-                        color: if selected {
-                            theme_selection
-                        } else {
-                            theme_mantle
-                        },
-                    });
-                    overlay_rectangles.push(RectBlock {
-                        left: card.bounds.x,
-                        top: card.bounds.y,
-                        width: 3.0,
-                        height: card.bounds.height,
-                        color: theme_yellow,
-                    });
-                    overlay_blocks.push(TextBlock {
-                        text: format!(
-                            "{} · {}",
-                            self.agent_request_source(request),
-                            self.language.details()
-                        ),
-                        spans: vec![],
-                        left: card.content.x,
-                        top: card.content.y,
-                        width: card.content.width,
-                        height: 20.0,
-                        color: theme_blue,
-                        font_size: 13.0,
-                        line_height: 18.0,
-                    });
-                    let columns = (card.content.width / (13.0 * 0.6)).floor() as usize;
-                    for (line, text) in ui::notification_preview(&request.message, columns, 2, None)
-                        .into_iter()
-                        .enumerate()
-                    {
-                        overlay_blocks.push(TextBlock {
-                            text,
-                            spans: vec![],
-                            left: card.content.x,
-                            top: card.content.y + 22.0 + line as f32 * 18.0,
-                            width: card.content.width,
-                            height: 18.0,
-                            color: theme_text,
-                            font_size: 13.0,
-                            line_height: 17.0,
-                        });
-                    }
-                    for (action_index, (action, button)) in action_sets[card_index]
-                        .iter()
-                        .zip(&card.buttons)
-                        .enumerate()
-                    {
-                        let hovered = self.navigation_hover
-                            == Some(NavigationHover::AgentApproval(absolute, action_index));
-                        let keyboard_selected =
-                            selected && self.agent_request_action == action_index;
-                        overlay_rectangles.push(RectBlock {
-                            left: button.x,
-                            top: button.y,
-                            width: button.width,
-                            height: button.height,
-                            color: if hovered || keyboard_selected {
-                                if matches!(action, AgentApprovalAction::Deny) {
-                                    theme_red
-                                } else {
-                                    theme_blue
-                                }
-                            } else {
-                                theme_hover
-                            },
-                        });
-                        let label = agent_approval_action_label(self.language, *action, request);
-                        let font_size = 12.0;
-                        let (label, left) =
-                            ui::centered_truncated_text_left(*button, label, font_size);
-                        overlay_blocks.push(TextBlock {
-                            text: label,
-                            spans: vec![],
-                            left,
-                            top: button.y + 4.0,
-                            width: button.width,
-                            height: button.height - 4.0,
-                            color: theme_text,
-                            font_size,
-                            line_height: 19.0,
-                        });
-                    }
-                }
-            }
-            overlay_blocks.push(TextBlock {
-                text: format!(
-                    "{}  {}  {}/{}",
-                    self.language.needs_attention(),
-                    self.state
-                        .notifications
-                        .iter()
-                        .filter(|item| !item.read)
-                        .count(),
-                    visible
-                        .start
-                        .saturating_add(1)
-                        .min(self.state.notifications.len()),
-                    self.state.notifications.len()
-                ),
-                spans: vec![],
-                left: notification_panel.x + 18.0,
-                top: notification_panel.y + 16.0,
-                width: (notification_panel.width - 154.0).max(1.0),
-                height: 24.0,
-                color: theme_text,
-                font_size: 14.0,
-                line_height: 21.0,
-            });
-            let mark_all_read = ui::notification_mark_all_read_button(notification_panel);
-            let has_unread = self.has_unread_notifications();
-            let mark_all_read_hovered =
-                self.navigation_hover == Some(NavigationHover::NotificationMarkAllRead);
-            overlay_rectangles.push(RectBlock {
-                left: mark_all_read.x,
-                top: mark_all_read.y,
-                width: mark_all_read.width,
-                height: mark_all_read.height,
-                color: if mark_all_read_hovered {
-                    theme_blue
-                } else if has_unread {
-                    theme_hover
-                } else {
-                    theme_mantle
-                },
-            });
-            let mark_all_read_label = self.language.mark_all_read();
-            overlay_blocks.push(TextBlock {
-                text: mark_all_read_label.into(),
-                spans: vec![],
-                left: ui::centered_text_left(mark_all_read, mark_all_read_label, 12.0),
-                top: mark_all_read.y + 4.0,
-                width: mark_all_read.width,
-                height: mark_all_read.height - 4.0,
-                color: if has_unread {
-                    theme_text
-                } else {
-                    theme_subtext
-                },
-                font_size: 12.0,
-                line_height: 19.0,
-            });
-            let now_ms = unix_time_ms();
-            for (row_index, item) in self
-                .state
-                .notifications
-                .iter()
-                .rev()
-                .skip(visible.start)
-                .take(visible.len())
-                .enumerate()
-            {
-                let row = notification_rows[row_index];
-                let absolute = visible.start + row_index;
-                let hovered = matches!(
-                    self.navigation_hover,
-                    Some(NavigationHover::Notification(index) | NavigationHover::NotificationClose(index))
-                        if index == absolute
-                );
-                let close_hovered =
-                    self.navigation_hover == Some(NavigationHover::NotificationClose(absolute));
-                if hovered || self.notification_selection == absolute {
-                    overlay_rectangles.push(RectBlock {
-                        left: row.bounds.x,
-                        top: row.bounds.y,
-                        width: row.bounds.width,
-                        height: row.bounds.height,
-                        color: if close_hovered {
-                            theme_selection
-                        } else {
-                            theme_hover
-                        },
-                    });
-                }
-                if !item.read {
-                    overlay_rectangles.push(RectBlock {
-                        left: row.accent.x,
-                        top: row.accent.y,
-                        width: row.accent.width,
-                        height: row.accent.height,
-                        color: match item.attention {
-                            AttentionState::NeedsInput => theme_yellow,
-                            AttentionState::Error => theme_red,
-                            _ => theme_blue,
-                        },
-                    });
-                }
-                if hovered {
-                    if close_hovered {
-                        overlay_rectangles.push(RectBlock {
-                            left: row.close.x,
-                            top: row.close.y,
-                            width: row.close.width,
-                            height: row.close.height,
-                            color: theme_red,
-                        });
-                    }
-                    overlay_blocks.push(TextBlock {
-                        text: "×".into(),
-                        spans: vec![],
-                        left: ui::centered_text_left(row.close, "×", 16.0),
-                        top: row.close.y,
-                        width: row.close.width,
-                        height: row.close.height,
-                        color: theme_text,
-                        font_size: 16.0,
-                        line_height: row.close.height,
-                    });
-                }
-                let age = notification_age_label(
-                    now_ms,
-                    item.created_at_unix_ms,
-                    self.language.is_chinese(),
-                );
-                let age_width = ui::display_width(&age) as f32 * 12.0 * 0.6;
-                overlay_blocks.push(TextBlock {
-                    text: ui::truncate_display_width(&item.title, 32),
-                    spans: vec![],
-                    left: row.content.x,
-                    top: row.content.y,
-                    width: (row.content.width - age_width - 8.0).max(24.0),
-                    height: 22.0,
-                    color: theme_text,
-                    font_size: 14.0,
-                    line_height: 20.0,
-                });
-                overlay_blocks.push(TextBlock {
-                    text: age,
-                    spans: vec![],
-                    left: row.content.x + (row.content.width - age_width).max(0.0),
-                    top: row.content.y + 1.0,
-                    width: age_width.max(1.0),
-                    height: 20.0,
-                    color: theme_weak,
-                    font_size: 12.0,
-                    line_height: 18.0,
-                });
-                let body_columns = (row.content.width / (13.0 * 0.6)).floor() as usize;
-                let scroll_line = hovered
-                    .then_some(self.notification_marquee_line)
-                    .filter(|line| *line > 0);
-                for (line_index, text) in
-                    ui::notification_preview(&item.body, body_columns, 2, scroll_line)
-                        .into_iter()
-                        .enumerate()
-                {
-                    overlay_blocks.push(TextBlock {
-                        text,
-                        spans: vec![],
-                        left: row.content.x,
-                        top: row.content.y + 26.0 + line_index as f32 * 20.0,
-                        width: row.content.width,
-                        height: 20.0,
-                        color: theme_subtext,
-                        font_size: 13.0,
-                        line_height: 19.0,
-                    });
-                }
-            }
-        }
-        if let Some((request_id, scroll)) = &self.agent_request_detail
-            && let Ok(Some(request)) = self.pending_agent_requests.get(request_id)
-        {
-            let layout = self.agent_request_detail_layout(&request, *scroll);
-            let panel = layout.panel;
-            overlay_rectangles.push(RectBlock {
-                left: 0.0,
-                top: 40.0,
-                width: self.window_size.width as f32,
-                height: (self.window_size.height as f32 - 40.0).max(1.0),
-                color: [0, 0, 0, 150],
-            });
-            overlay_rectangles.extend(context_menu_frame(panel, theme_surface, theme_blue));
-            overlay_blocks.push(TextBlock {
-                text: format!(
-                    "{} · {}",
-                    self.language.agent_approval(),
-                    request.kind.as_str()
-                ),
-                spans: vec![],
-                left: panel.x + 18.0,
-                top: panel.y + 14.0,
-                width: panel.width - 36.0,
-                height: 24.0,
-                color: theme_yellow,
-                font_size: 15.0,
-                line_height: 21.0,
-            });
-            let columns = ((layout.body.width - 18.0) / (13.0 * 0.6)).floor().max(1.0) as usize;
-            let lines = agent_request_detail_lines(&request.message, columns);
-            let start = (*scroll).min(layout.max_scroll);
-            for (index, line) in lines
-                .into_iter()
-                .skip(start)
-                .take(layout.visible_lines)
-                .enumerate()
-            {
-                overlay_blocks.push(TextBlock {
-                    text: line,
-                    spans: vec![],
-                    left: panel.x + 18.0,
-                    top: panel.y + 48.0 + index as f32 * 20.0,
-                    width: panel.width - 54.0,
-                    height: 20.0,
-                    color: theme_text,
-                    font_size: 13.0,
-                    line_height: 19.0,
-                });
-            }
-            if let Some((track, thumb)) = layout.scrollbar {
-                overlay_rectangles.push(RectBlock {
-                    left: track.x,
-                    top: track.y,
-                    width: track.width,
-                    height: track.height,
-                    color: theme_crust,
-                });
-                overlay_rectangles.push(RectBlock {
-                    left: thumb.x - 2.0,
-                    top: thumb.y,
-                    width: thumb.width + 4.0,
-                    height: thumb.height,
-                    color: theme_subtext,
-                });
-                overlay_blocks.push(TextBlock {
-                    text: format!(
-                        "{}–{} / {}",
-                        start + 1,
-                        (start + layout.visible_lines).min(layout.total_lines),
-                        layout.total_lines
-                    ),
-                    spans: vec![],
-                    left: panel.x + panel.width - 130.0,
-                    top: panel.y + 15.0,
-                    width: 96.0,
-                    height: 20.0,
-                    color: theme_subtext,
-                    font_size: 12.0,
-                    line_height: 18.0,
-                });
-            }
-        }
-        rectangles.push(RectBlock {
-            left: 0.0,
-            top: 0.0,
-            width: self.window_size.width as f32,
-            height: 40.0,
-            color: theme_mantle,
-        });
-        let command = self.titlebar_command_bounds();
-        rectangles.push(RectBlock {
-            left: command.x,
-            top: command.y,
-            width: command.width,
-            height: command.height,
-            color: if self.palette_visible {
-                theme_blue
-            } else {
-                theme_surface
-            },
-        });
-        rectangles.push(RectBlock {
-            left: command.x + 1.0,
-            top: command.y + 1.0,
-            width: (command.width - 2.0).max(1.0),
-            height: command.height - 2.0,
-            color: theme_surface,
-        });
-        let palette_prefix = format!("{} > ", self.palette_label());
-        let palette_prefix_columns = ui::display_width(&palette_prefix);
-        if self.palette_visible {
-            let prefix = format!("{} > ", self.palette_label());
-            let character_width = 14.0 * 0.6;
-            let palette_viewport = self.palette_query.viewport(editor_columns(
-                command.width - 24.0 - ui::display_width(&prefix) as f32 * character_width,
-                character_width,
-            ));
-            push_editor_highlights(
-                &mut rectangles,
-                &self.palette_query,
-                command.x + 12.0 + ui::display_width(&prefix) as f32 * character_width,
-                command.y + 2.0,
-                command.height - 4.0,
-                EditorHighlightStyle {
-                    character_width,
-                    colors: (theme_selection, theme_cursor),
-                    viewport: palette_viewport,
-                },
-            );
-        }
-        let mut palette_spans = vec![TextSpan {
-            text: palette_prefix,
-            color: if self.palette_visible {
-                theme_blue
-            } else {
-                theme_subtext
-            },
-            bold: false,
-            italic: false,
-        }];
-        if self.palette_visible {
-            palette_spans.extend(editor_spans(
-                &self.palette_query,
-                theme_blue,
-                theme_selection_text,
-                theme_cursor_text,
-                self.palette_query.viewport(editor_columns(
-                    command.width - 24.0 - palette_prefix_columns as f32 * 14.0 * 0.6,
-                    14.0 * 0.6,
-                )),
-            ));
-        }
-        blocks.push(TextBlock {
-            text: String::new(),
-            spans: palette_spans,
-            left: command.x + 12.0,
-            top: command.y + 4.0,
-            width: command.width - 24.0,
-            height: 24.0,
-            color: if self.palette_visible {
-                theme_blue
-            } else {
-                theme_subtext
-            },
-            font_size: 14.0,
-            line_height: 20.0,
-        });
-        let titlebar_unread = self
-            .state
-            .notifications
-            .iter()
-            .filter(|notification| !notification.read)
-            .count()
-            + self.pending_agent_requests.len().unwrap_or_default();
-        for (index, button) in self.titlebar_buttons().into_iter().enumerate() {
-            let hovered = self.navigation_hover == Some(NavigationHover::TitlebarButton(index));
-            rectangles.push(RectBlock {
-                left: button.bounds.x,
-                top: button.bounds.y,
-                width: button.bounds.width,
-                height: button.bounds.height,
-                color: if matches!(button.action, TitlebarAction::Close) && hovered {
-                    theme_red
-                } else if hovered {
-                    theme_hover
-                } else {
-                    theme_mantle
-                },
-            });
-            if button.active {
-                rectangles.push(RectBlock {
-                    left: button.bounds.x + 8.0,
-                    top: button.bounds.y + button.bounds.height - 3.0,
-                    width: button.bounds.width - 16.0,
-                    height: 3.0,
-                    color: theme_blue,
-                });
-            }
-            if matches!(button.action, TitlebarAction::ToggleSidebar) {
-                let center_x = button.bounds.x + button.bounds.width / 2.0;
-                let center_y = button.bounds.y + button.bounds.height / 2.0;
-                for offset in [-5.0_f32, 0.0, 5.0] {
-                    rectangles.push(RectBlock {
-                        left: center_x - 7.0,
-                        top: center_y + offset - 1.0,
-                        width: 14.0,
-                        height: 2.0,
-                        color: theme_text,
-                    });
-                }
-                continue;
-            }
-            if matches!(button.action, TitlebarAction::ToggleNotifications) && titlebar_unread > 0 {
-                let badge_width =
-                    (ui::display_width(&button.label) as f32 * 11.0 * 0.6 + 8.0).max(18.0);
-                let badge = ui::Bounds {
-                    x: button.bounds.x + (button.bounds.width - badge_width) / 2.0,
-                    y: button.bounds.y + (button.bounds.height - 18.0) / 2.0,
-                    width: badge_width,
-                    height: 18.0,
-                };
-                rectangles.push(RectBlock {
-                    left: badge.x,
-                    top: badge.y,
-                    width: badge.width,
-                    height: badge.height,
-                    color: theme_blue,
-                });
-                blocks.push(TextBlock {
-                    text: button.label.clone(),
-                    spans: vec![],
-                    left: ui::centered_text_left(badge, &button.label, 11.0),
-                    top: badge.y + 1.0,
-                    width: badge.width,
-                    height: badge.height,
-                    color: theme_crust,
-                    font_size: 11.0,
-                    line_height: 16.0,
-                });
-                continue;
-            }
-            blocks.push(TextBlock {
-                text: button.label.clone(),
-                spans: vec![],
-                left: ui::centered_text_left(button.bounds, &button.label, 14.0)
-                    .max(button.bounds.x),
-                top: button.bounds.y + 10.0,
-                width: (button.bounds.x + button.bounds.width
-                    - ui::centered_text_left(button.bounds, &button.label, 14.0)
-                        .max(button.bounds.x))
-                .max(1.0),
-                height: 22.0,
-                color: theme_text,
-                font_size: 14.0,
-                line_height: 19.0,
-            });
-        }
-        if let Some(menu) = self.tab_overflow_menu
-            && let Some(pane) = self.state.panes.get(&menu.pane)
-        {
-            let lines = self.tab_overflow_lines(menu.pane);
-            let layout = self.tab_overflow_layout(menu, &lines);
-            let panel = layout.panel;
-            overlay_rectangles.extend(context_menu_frame(panel, theme_surface, theme_border));
-            for (row, index) in layout.visible.clone().enumerate() {
-                let selected = index == pane.active_surface;
-                if self.navigation_hover == Some(NavigationHover::ContextAction(index)) {
-                    overlay_rectangles.push(RectBlock {
-                        left: panel.x + 3.0,
-                        top: panel.y + row as f32 * ui::TAB_OVERFLOW_ROW_HEIGHT + 2.0,
-                        width: panel.width - 6.0,
-                        height: 26.0,
-                        color: theme_hover,
-                    });
-                }
-                overlay_blocks.push(TextBlock {
-                    text: layout.line(&lines, index),
-                    spans: vec![],
-                    left: panel.x + 14.0,
-                    top: panel.y + row as f32 * ui::TAB_OVERFLOW_ROW_HEIGHT + 5.0,
-                    width: panel.width - 28.0,
-                    height: 25.0,
-                    color: if selected { theme_blue } else { theme_text },
-                    font_size: 15.0,
-                    line_height: 21.0,
-                });
-            }
-        }
-        if let Some(menu) = self.notification_context_menu {
-            let panel = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&self.language.notification_context_labels(false)),
-                30.0,
-                NOTIFICATION_CONTEXT_ACTIONS.len(),
-            );
-            overlay_rectangles.extend(context_menu_frame(panel, theme_surface, theme_border));
-            let is_read = self
-                .state
-                .notifications
-                .iter()
-                .find(|item| item.id == menu.notification)
-                .is_some_and(|item| item.read);
-            let labels = self.language.notification_context_labels(is_read);
-            for (index, label) in labels.into_iter().enumerate() {
-                if self.navigation_hover == Some(NavigationHover::ContextAction(index)) {
-                    overlay_rectangles.push(RectBlock {
-                        left: panel.x + 3.0,
-                        top: panel.y + index as f32 * 30.0 + 2.0,
-                        width: panel.width - 6.0,
-                        height: 26.0,
-                        color: theme_hover,
-                    });
-                    overlay_rectangles.push(RectBlock {
-                        left: panel.x + 3.0,
-                        top: panel.y + index as f32 * 30.0 + 2.0,
-                        width: 3.0,
-                        height: 26.0,
-                        color: theme_blue,
-                    });
-                }
-                overlay_blocks.push(TextBlock {
-                    text: label.into(),
-                    spans: vec![],
-                    left: panel.x + 14.0,
-                    top: panel.y + index as f32 * 30.0 + 5.0,
-                    width: panel.width - 28.0,
-                    height: 25.0,
-                    color: if matches!(
-                        NOTIFICATION_CONTEXT_ACTIONS[index],
-                        NotificationContextAction::Clear
-                    ) {
-                        theme_red
-                    } else {
-                        theme_text
-                    },
-                    font_size: 15.0,
-                    line_height: 21.0,
-                });
-            }
-        }
-        if let Some(drag) = self.workspace_drag.filter(|drag| drag.active) {
-            let layout = self.sidebar_layout();
-            if let Some(source) = layout
-                .rows
-                .iter()
-                .find(|row| row.index == drag.source_index)
-            {
-                let ghost_y = (self.cursor_position.1 - drag.grab_y).clamp(
-                    88.0,
-                    self.window_size.height as f32 - source.bounds.height - 32.0,
-                );
-                overlay_rectangles.push(RectBlock {
-                    left: source.bounds.x + 6.0,
-                    top: ghost_y + 1.0,
-                    width: (source.bounds.width - 12.0).max(1.0),
-                    height: source.bounds.height - 2.0,
-                    color: theme_selection,
-                });
-                if let Some(workspace) = self.state.workspaces.get(drag.source_index) {
-                    overlay_blocks.push(TextBlock {
-                        text: ui::truncate_display_width(&workspace.name, 28),
-                        spans: vec![],
-                        left: source.bounds.x + 16.0,
-                        top: ghost_y + 3.0,
-                        width: (source.bounds.width - 28.0).max(1.0),
-                        height: 20.0,
-                        color: theme_text,
-                        font_size: 14.0,
-                        line_height: 19.0,
-                    });
-                }
-                if let Some(target) = layout
-                    .rows
-                    .iter()
-                    .find(|row| row.index == drag.target_index)
-                {
-                    let insertion_y = if drag.target_index < drag.source_index {
-                        target.bounds.y
-                    } else {
-                        target.bounds.y + target.bounds.height
-                    };
-                    overlay_rectangles.push(RectBlock {
-                        left: target.bounds.x + 8.0,
-                        top: insertion_y - 1.5,
-                        width: (target.bounds.width - 16.0).max(1.0),
-                        height: 3.0,
-                        color: theme_blue,
-                    });
-                }
-            }
-        }
-        if let Some(menu) = self.terminal_context_menu {
-            let panel = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&self.language.terminal_context_labels()),
-                30.0,
-                TERMINAL_CONTEXT_ACTIONS.len(),
-            );
-            overlay_rectangles.extend(context_menu_frame(panel, theme_surface, theme_border));
-            let labels = self.language.terminal_context_labels();
-            for (index, label) in labels.into_iter().enumerate() {
-                if self.navigation_hover == Some(NavigationHover::ContextAction(index)) {
-                    overlay_rectangles.push(RectBlock {
-                        left: panel.x + 3.0,
-                        top: panel.y + index as f32 * 30.0 + 2.0,
-                        width: panel.width - 6.0,
-                        height: 26.0,
-                        color: theme_hover,
-                    });
-                    overlay_rectangles.push(RectBlock {
-                        left: panel.x + 3.0,
-                        top: panel.y + index as f32 * 30.0 + 2.0,
-                        width: 3.0,
-                        height: 26.0,
-                        color: theme_blue,
-                    });
-                }
-                let enabled = terminal_context_action_enabled(
-                    TERMINAL_CONTEXT_ACTIONS[index],
-                    self.selection,
-                    menu.pane,
-                );
-                overlay_blocks.push(TextBlock {
-                    text: label.into(),
-                    spans: vec![],
-                    left: panel.x + 14.0,
-                    top: panel.y + index as f32 * 30.0 + 5.0,
-                    width: panel.width - 28.0,
-                    height: 25.0,
-                    color: if enabled { theme_text } else { theme_weak },
-                    font_size: 15.0,
-                    line_height: 21.0,
-                });
-            }
-        }
-        if let Some(menu) = self.tab_context_menu {
-            let panel = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&self.language.tab_context_labels()),
-                30.0,
-                TAB_CONTEXT_ACTIONS.len(),
-            );
-            overlay_rectangles.extend(context_menu_frame(panel, theme_surface, theme_border));
-            let labels = self.language.tab_context_labels();
-            let tab_count = self
-                .state
-                .panes
-                .get(&menu.pane)
-                .map(|pane| pane.surfaces.len())
-                .unwrap_or(0);
-            for (index, label) in labels.into_iter().enumerate() {
-                if self.navigation_hover == Some(NavigationHover::ContextAction(index)) {
-                    overlay_rectangles.push(RectBlock {
-                        left: panel.x + 3.0,
-                        top: panel.y + index as f32 * 30.0 + 2.0,
-                        width: panel.width - 6.0,
-                        height: 26.0,
-                        color: theme_hover,
-                    });
-                    overlay_rectangles.push(RectBlock {
-                        left: panel.x + 3.0,
-                        top: panel.y + index as f32 * 30.0 + 2.0,
-                        width: 3.0,
-                        height: 26.0,
-                        color: theme_blue,
-                    });
-                }
-                let enabled = tab_context_action_enabled(TAB_CONTEXT_ACTIONS[index], tab_count);
-                overlay_blocks.push(TextBlock {
-                    text: label.into(),
-                    spans: vec![],
-                    left: panel.x + 14.0,
-                    top: panel.y + index as f32 * 30.0 + 5.0,
-                    width: panel.width - 28.0,
-                    height: 25.0,
-                    color: if !enabled {
-                        theme_weak
-                    } else {
-                        match TAB_CONTEXT_ACTIONS[index] {
-                            TabContextAction::Close => theme_red,
-                            TabContextAction::CloseOthers => theme_yellow,
-                            TabContextAction::NewSurface => theme_text,
-                        }
-                    },
-                    font_size: 15.0,
-                    line_height: 21.0,
-                });
-            }
-        }
-        if let Some(menu) = self.workspace_context_menu {
-            let panel = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&self.language.workspace_context_labels()),
-                30.0,
-                WORKSPACE_CONTEXT_ACTIONS.len(),
-            );
-            overlay_rectangles.extend(context_menu_frame(panel, theme_surface, theme_border));
-            let labels = self.language.workspace_context_labels();
-            for (index, label) in labels.into_iter().enumerate() {
-                if self.navigation_hover == Some(NavigationHover::ContextAction(index)) {
-                    overlay_rectangles.push(RectBlock {
-                        left: panel.x + 3.0,
-                        top: panel.y + index as f32 * 30.0 + 2.0,
-                        width: panel.width - 6.0,
-                        height: 26.0,
-                        color: theme_hover,
-                    });
-                    overlay_rectangles.push(RectBlock {
-                        left: panel.x + 3.0,
-                        top: panel.y + index as f32 * 30.0 + 2.0,
-                        width: 3.0,
-                        height: 26.0,
-                        color: theme_blue,
-                    });
-                }
-                let enabled = workspace_context_action_enabled(
-                    WORKSPACE_CONTEXT_ACTIONS[index],
-                    self.state.workspaces.len(),
-                );
-                overlay_blocks.push(TextBlock {
-                    text: label.into(),
-                    spans: vec![],
-                    left: panel.x + 14.0,
-                    top: panel.y + index as f32 * 30.0 + 5.0,
-                    width: panel.width - 28.0,
-                    height: 25.0,
-                    color: if !enabled {
-                        theme_weak
-                    } else if matches!(
-                        WORKSPACE_CONTEXT_ACTIONS[index],
-                        WorkspaceContextAction::Close
-                    ) {
-                        theme_red
-                    } else {
-                        theme_text
-                    },
-                    font_size: 15.0,
-                    line_height: 21.0,
-                });
-            }
-        }
-        if let Some(menu) = self.sidebar_context_menu {
-            let panel = ui::popup_menu(
-                menu.anchor.0,
-                menu.anchor.1,
-                self.window_size.width as f32,
-                self.window_size.height as f32,
-                ui::context_menu_width(&[self.language.new_workspace()]),
-                30.0,
-                1,
-            );
-            overlay_rectangles.extend(context_menu_frame(panel, theme_surface, theme_border));
-            if self.navigation_hover == Some(NavigationHover::ContextAction(0)) {
-                overlay_rectangles.push(RectBlock {
-                    left: panel.x + 3.0,
-                    top: panel.y + 2.0,
-                    width: panel.width - 6.0,
-                    height: 26.0,
-                    color: theme_hover,
-                });
-                overlay_rectangles.push(RectBlock {
-                    left: panel.x + 3.0,
-                    top: panel.y + 2.0,
-                    width: 3.0,
-                    height: 26.0,
-                    color: theme_blue,
-                });
-            }
-            overlay_blocks.push(TextBlock {
-                text: self.language.new_workspace().into(),
-                spans: vec![],
-                left: panel.x + 14.0,
-                top: panel.y + 5.0,
-                width: panel.width - 28.0,
-                height: 25.0,
-                color: theme_text,
-                font_size: 15.0,
-                line_height: 21.0,
-            });
-        }
+        self.paint_gui();
         self.update_ime_cursor_area();
         if let Some(renderer) = &mut self.renderer {
             let _layout = FramePhase::new("scene_layout_upload");
-            renderer.set_scene_with_overlays(
-                blocks,
-                rectangles,
-                overlay_blocks,
-                overlay_rectangles,
-            );
+            renderer.set_scene_with_rects(blocks, rectangles);
             renderer.window().request_redraw();
         }
     }
@@ -11748,7 +8300,7 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
             ))
             .with_min_inner_size(LogicalSize::new(600.0, 360.0))
             .with_window_icon(application_icon())
-            .with_decorations(false)
+            .with_decorations(self.config.window.decorations)
             .with_transparent(self.config.window.opacity < 1.0);
         #[cfg(target_os = "linux")]
         if let Some(token) = event_loop.read_token_from_env() {
@@ -11866,19 +8418,18 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
         if let Some(blink_wait) = self.update_cursor_blink(now) {
             wait = wait.min(blink_wait);
         }
-        if self.project_ui.mode == MainMode::Project
-            && self.project_execution_visible()
-            && self.orchestration_rows.is_some()
-            && self.prompt.is_none()
-            && let Some((view, next)) = &self.orchestration_refresh
-        {
-            if *next <= now && !self.orchestration_loading {
-                self.load_orchestration_view(view.clone(), None, true);
-            } else if *next > now {
-                wait = wait.min(*next - now);
+        if let Some(next) = self.gui.as_ref().and_then(|g| g.repaint) {
+            if next <= now {
+                self.rebuild_scene();
+            } else {
+                wait = wait.min(next.duration_since(now));
             }
         }
         self.rebuild_scene_if_due(now);
+        if self.quit_requested {
+            event_loop.exit();
+            return;
+        }
         if let Some(scene_wait) = self.scene_rebuild_wait(now) {
             wait = wait.min(scene_wait);
         }
@@ -11886,86 +8437,18 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
     }
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::EditorFailed(message) => {
+                if self.settings.is_none() {
+                    self.open_settings();
+                }
+                if let Some(panel) = self.settings.as_mut() {
+                    panel.error = Some(message);
+                }
+                self.rebuild_scene();
+            }
             UserEvent::TerminalWake => self.drain_terminal_events(event_loop),
-            UserEvent::ProjectUi(reply) => self.project_reply(reply),
             UserEvent::Rpc(request, response) => {
                 let _ = response.send(self.handle_rpc(request));
-            }
-            UserEvent::OrchestrationWrite { generation, result } => {
-                if let Some(write) = &mut self.orchestration_write
-                    && write.generation == generation
-                {
-                    if let Err(error) = result
-                        && project_ui::uncertain_execution_write(&error)
-                    {
-                        write.unknown = true;
-                    } else {
-                        self.orchestration_write = None;
-                    }
-                }
-            }
-            UserEvent::OrchestrationBrowser {
-                generation,
-                view,
-                refresh,
-                result,
-            } => {
-                let result = *result;
-                if generation != self.orchestration_generation {
-                    return;
-                }
-                self.orchestration_loading = false;
-                self.orchestration_refresh_in_flight = false;
-                if !self.project_execution_visible() || refresh && self.orchestration_rows.is_none()
-                {
-                    return;
-                }
-                if result.is_ok() && !refresh {
-                    self.remember_execution_location(&view);
-                }
-                if self.frame_metrics && result.is_ok() && !refresh {
-                    let title = view.title(Language::English);
-                    if let orchestration_browser::View::Patch { split, offset, .. } = &view {
-                        let layout = if *split { "side-by-side" } else { "unified" };
-                        eprintln!("wmcterm_view {title} | {layout} | {offset}");
-                    } else {
-                        eprintln!("wmcterm_view {title}");
-                    }
-                }
-                if result.is_ok()
-                    && !refresh
-                    && let Some(write) = &mut self.orchestration_write
-                    && write.unknown
-                    && write.view == view
-                {
-                    write.checked = true;
-                }
-                self.orchestration_view = Some(view.clone());
-                use orchestration_browser::View;
-                let interval = match view {
-                    View::Run { follow: true, .. } | View::Review { .. } => Some(2),
-                    View::WorkflowDag { .. } | View::WorkflowNode { .. } => Some(1),
-                    _ => None,
-                };
-                let workflow_refresh =
-                    refresh && matches!(view, View::WorkflowDag { .. } | View::WorkflowNode { .. });
-                self.orchestration_refresh = interval.map(|seconds| {
-                    (
-                        view,
-                        std::time::Instant::now() + std::time::Duration::from_secs(seconds),
-                    )
-                });
-                if refresh
-                    && let (Some(Ok(previous)), Ok(current)) = (&self.orchestration_rows, &result)
-                    && previous.same_view(current)
-                {
-                    return;
-                }
-                if workflow_refresh && self.frame_metrics {
-                    eprintln!("wmcterm_workflow_projection_changed");
-                }
-                self.orchestration_rows = Some(result);
-                self.rebuild_scene();
             }
             UserEvent::WorkspaceMetadata(metadata) => {
                 self.metadata_refresh_in_flight = false;
@@ -11994,6 +8477,7 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        self.gui_window_event(&event);
         match event {
             WindowEvent::CloseRequested => {
                 self.request_application_close();
@@ -12042,7 +8526,7 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                     self.sidebar_scrollbar_drag = None;
                     self.workspace_drag = None;
                     self.scrollbar_drag = None;
-                    self.text_edit_drag = None;
+
                     for (_, (terminal, input)) in self.terminal_key_presses.drain() {
                         if let Some(runtime) = self.terminals.get(&terminal) {
                             let _ = runtime.session.send(SessionCommand::KeyRelease(input));
@@ -12059,12 +8543,12 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
             WindowEvent::CursorMoved { position, .. } => {
                 let position: LogicalPosition<f64> = position.to_logical(self.scale_factor);
                 self.cursor_position = (position.x as f32, position.y as f32);
+                if self.settings.is_some() || self.gui_pointer_captured() {
+                    return;
+                }
                 self.update_palette_hover();
                 self.update_navigation_hover();
-                if self.project_ui.resizing {
-                    self.project_ui.sidebar_width = self.cursor_position.0.clamp(145.0, 400.0);
-                    self.rebuild_scene();
-                } else if self.mouse_pressed {
+                if self.mouse_pressed {
                     self.update_mouse_action();
                 } else if let Some((_, _, button)) = self.terminal_mouse_capture {
                     self.send_captured_terminal_mouse(MouseActionInput::Motion, Some(button));
@@ -12089,8 +8573,18 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 button: MouseButton::Left,
                 ..
             } => {
-                self.project_ui.resizing = false;
                 self.finish_mouse_action();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            } if self.settings.is_some() => {}
+            WindowEvent::MouseWheel { .. }
+                if self.settings.is_some()
+                    || self.close_confirmation.is_some()
+                    || self.codex_trust_confirmation.is_some() =>
+            {
+                self.gui_input(&event)
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -12101,12 +8595,17 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 if self.close_confirmation.is_some() || self.codex_trust_confirmation.is_some() {
                     return;
                 }
-                self.dismiss_notifications_outside_cursor();
-                if self.open_notification_context_menu() {
+                if self.agent_request_detail.is_some() {
                     return;
                 }
-                if self.project_ui.mode == MainMode::Project {
-                    self.project_context_at_cursor();
+                self.dismiss_notifications_outside_cursor();
+                if !self.notifications_visible
+                    && !self.gui_menu_visible()
+                    && self.gui_editor_click(egui::PointerButton::Secondary)
+                {
+                    return;
+                }
+                if self.open_notification_context_menu() {
                     return;
                 }
                 if self.open_workspace_context_menu()
@@ -12187,6 +8686,12 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.in_sidebar(self.cursor_position.0, self.cursor_position.1)
+                    && !self.pointer_over_overlay()
+                {
+                    self.scroll_sidebar(delta);
+                    return;
+                }
                 let cell_height = self.cell_height() as f64;
                 let lines = match delta {
                     MouseScrollDelta::LineDelta(_, y) => {
@@ -12221,6 +8726,9 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                         }
                         return;
                     }
+                }
+                if self.gui_menu_visible() {
+                    return;
                 }
                 if self.agent_request_detail.is_some() {
                     if lines != 0 {
@@ -12261,19 +8769,7 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                         return;
                     }
                 }
-                if self.project_ui.mode == MainMode::Project {
-                    if !self.palette_visible && self.prompt.is_none() && lines != 0 {
-                        self.project_scroll(lines);
-                    }
-                    return;
-                }
                 if self.pointer_over_overlay() {
-                    return;
-                }
-                if self.sidebar_visible && self.cursor_position.0 < self.sidebar_width() {
-                    if lines != 0 {
-                        self.scroll_sidebar(lines);
-                    }
                     return;
                 }
                 if lines != 0 && self.scroll_tabs_at_cursor(lines) {
@@ -12322,9 +8818,7 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 self.rebuild_scene();
             }
             WindowEvent::DroppedFile(path) => {
-                if self.project_ui.mode == MainMode::Workspace {
-                    self.drop_file_into_terminal(&path);
-                }
+                self.drop_file_into_terminal(&path);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if should_suppress_recent_focus_tab(
@@ -12334,12 +8828,14 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
                 ) {
                     return;
                 }
-                if should_defer_unmodified_tab(
-                    self.window_focused,
-                    &event,
-                    self.modifiers,
-                    self.physical_alt_pressed,
-                ) {
+                if self.settings.is_none()
+                    && should_defer_unmodified_tab(
+                        self.window_focused,
+                        &event,
+                        self.modifiers,
+                        self.physical_alt_pressed,
+                    )
+                {
                     self.pending_unmodified_tab = Some((event, std::time::Instant::now()));
                     event_loop.set_control_flow(ControlFlow::WaitUntil(
                         std::time::Instant::now() + UNMODIFIED_TAB_FOCUS_GRACE,
@@ -12398,10 +8894,8 @@ impl WmctermApplication {
             .state
             .execute(AppCommand::Pane(PaneCommand::Focus { id: pane }));
         self.workspace_search_focused = false;
-        self.workspace_search.clear_preedit();
         self.search_focused = false;
-        self.search_editor.clear_preedit();
-        self.text_edit_drag = None;
+
         self.notifications_visible = false;
         self.focus_input_quarantine = false;
         self.mark_terminal_notifications_read(terminal);
@@ -13111,32 +9605,6 @@ fn open_directory_in_terminal(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn context_menu_frame(panel: ui::Bounds, background: [u8; 4], border: [u8; 4]) -> [RectBlock; 3] {
-    [
-        RectBlock {
-            left: panel.x + 4.0,
-            top: panel.y + 4.0,
-            width: panel.width,
-            height: panel.height,
-            color: [0, 0, 0, 105],
-        },
-        RectBlock {
-            left: panel.x,
-            top: panel.y,
-            width: panel.width,
-            height: panel.height,
-            color: border,
-        },
-        RectBlock {
-            left: panel.x + 1.0,
-            top: panel.y + 1.0,
-            width: (panel.width - 2.0).max(1.0),
-            height: (panel.height - 2.0).max(1.0),
-            color: background,
-        },
-    ]
-}
-
 fn notification_destination(
     state: &AppState,
     notification: uuid::Uuid,
@@ -13447,114 +9915,6 @@ fn format_log_filter(filter: &LogFilter) -> String {
     parts.join(" ")
 }
 
-fn editor_spans(
-    editor: &TextEditor,
-    normal: [u8; 4],
-    selected: [u8; 4],
-    cursor_text: [u8; 4],
-    viewport: TextViewport,
-) -> Vec<TextSpan> {
-    fn push(spans: &mut Vec<TextSpan>, text: &str, color: [u8; 4]) {
-        if text.is_empty() {
-            return;
-        }
-        if let Some(last) = spans.last_mut()
-            && last.color == color
-            && !last.bold
-            && !last.italic
-        {
-            last.text.push_str(text);
-        } else {
-            spans.push(TextSpan {
-                text: text.into(),
-                color,
-                bold: false,
-                italic: false,
-            });
-        }
-    }
-
-    let selection = editor.selection_range();
-    let cursor = editor.cursor_byte();
-    let mut spans = Vec::new();
-    for (byte, character) in editor
-        .text()
-        .char_indices()
-        .filter(|(byte, _)| *byte >= viewport.start_byte && *byte < viewport.end_byte)
-    {
-        if byte == cursor && editor.has_preedit() {
-            push(&mut spans, &format!("「{}」", editor.preedit()), normal);
-        }
-        let color = if selection
-            .as_ref()
-            .is_some_and(|range| range.contains(&byte))
-        {
-            selected
-        } else if selection.is_none() && byte == cursor && !editor.has_preedit() {
-            cursor_text
-        } else {
-            normal
-        };
-        push(&mut spans, &character.to_string(), color);
-    }
-    if cursor == editor.text().len()
-        && cursor >= viewport.start_byte
-        && cursor <= viewport.end_byte
-        && editor.has_preedit()
-    {
-        push(&mut spans, &format!("「{}」", editor.preedit()), normal);
-    }
-    spans
-}
-
-struct EditorHighlightStyle {
-    character_width: f32,
-    colors: ([u8; 4], [u8; 4]),
-    viewport: TextViewport,
-}
-
-fn push_editor_highlights(
-    rectangles: &mut Vec<RectBlock>,
-    editor: &TextEditor,
-    left: f32,
-    top: f32,
-    height: f32,
-    style: EditorHighlightStyle,
-) {
-    let EditorHighlightStyle {
-        character_width,
-        colors: (selection, cursor),
-        viewport,
-    } = style;
-    if let Some((start, end)) = editor.selection_display_columns() {
-        let start = start.max(viewport.start_column);
-        let end = end.min(viewport.start_column + viewport.columns);
-        if start >= end {
-            return;
-        }
-        rectangles.push(RectBlock {
-            left: left + (start - viewport.start_column) as f32 * character_width,
-            top,
-            width: ((end - start) as f32 * character_width).max(1.0),
-            height,
-            color: selection,
-        });
-    } else if !editor.has_preedit() {
-        rectangles.push(RectBlock {
-            left: left
-                + (editor.cursor_display_column() - viewport.start_column) as f32 * character_width,
-            top,
-            width: editor.cursor_cell_width() as f32 * character_width,
-            height,
-            color: cursor,
-        });
-    }
-}
-
-fn editor_columns(width: f32, character_width: f32) -> usize {
-    (width.max(character_width) / character_width).floor() as usize
-}
-
 const fn theme_rgba(color: ThemeColor) -> [u8; 4] {
     [color.r, color.g, color.b, color.a]
 }
@@ -13640,15 +10000,6 @@ fn push_terminal_selection_rect(
         height: cell_height,
         color,
     });
-}
-
-const fn brighten_rgba([red, green, blue, alpha]: [u8; 4], amount: u8) -> [u8; 4] {
-    [
-        red.saturating_add(amount),
-        green.saturating_add(amount),
-        blue.saturating_add(amount),
-        alpha,
-    ]
 }
 
 fn terminal_theme(theme: &ThemeConfig) -> TerminalTheme {
@@ -13837,33 +10188,6 @@ fn should_suppress_recent_focus_tab(
     state == ElementState::Pressed
         && matches!(physical_key, PhysicalKey::Code(KeyCode::Tab))
         && focused_for < UNMODIFIED_TAB_FOCUS_GRACE
-}
-
-fn text_edit_shortcut(event: &KeyEvent, modifiers: ModifiersState) -> Option<TextEditShortcut> {
-    if !(modifiers.control_key() || modifiers.super_key()) || modifiers.alt_key() {
-        return None;
-    }
-    let character = match &event.logical_key {
-        Key::Character(value) if value.len() == 1 => value.chars().next(),
-        _ => physical_ascii_character(event.physical_key),
-    }?;
-    match character.to_ascii_lowercase() {
-        'a' => Some(TextEditShortcut::SelectAll),
-        'c' => Some(TextEditShortcut::Copy),
-        'x' => Some(TextEditShortcut::Cut),
-        _ => None,
-    }
-}
-
-fn apply_text_edit_shortcut(editor: &mut TextEditor, shortcut: TextEditShortcut) -> Option<String> {
-    match shortcut {
-        TextEditShortcut::SelectAll => {
-            editor.select_all();
-            None
-        }
-        TextEditShortcut::Copy => editor.selected_text().map(ToOwned::to_owned),
-        TextEditShortcut::Cut => editor.take_selection(),
-    }
 }
 
 fn shortcut_for_event(event: &KeyEvent, modifiers: ModifiersState) -> Option<Shortcut> {
@@ -18352,10 +14676,6 @@ mod tests {
             Some(NavigationHover::ConfirmationConfirm)
         );
         assert_eq!(confirmation_hover(cancel, confirm, 115.0, 25.0), None);
-        assert_eq!(
-            brighten_rgba([240, 250, 255, 128], 28),
-            [255, 255, 255, 128]
-        );
     }
 
     #[test]
@@ -19220,4 +15540,11 @@ fn only_plain_enter_predicts_submission() {
         ModifiersState::empty()
     ));
     assert!(agent_submission_starts_turn("first line\nsecond line"));
+}
+pub(crate) fn label(lang: Language, en: &'static str, zh: &'static str) -> &'static str {
+    if lang == Language::SimplifiedChinese {
+        zh
+    } else {
+        en
+    }
 }

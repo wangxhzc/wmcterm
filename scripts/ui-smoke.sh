@@ -34,7 +34,9 @@ for language in en zh-CN; do
         export WGPU_BACKEND=gl
         export XDG_RUNTIME_DIR="$2/runtime"
         export XDG_CONFIG_HOME="$2/config"
-        export XDG_DATA_HOME="$2/data"
+        # Each locale starts with a clean workspace, independent of session checkpoints.
+        export XDG_DATA_HOME="$2/data/$1"
+        mkdir -p "$XDG_DATA_HOME"
         unset WMCTERM_CONTROL_SOCKET WMCTERM_SOCKET
         unset WMCTERM_WORKSPACE_ID WMCTERM_PANE_ID WMCTERM_SURFACE_ID
         cd "$2/workspace"
@@ -75,6 +77,14 @@ for language in en zh-CN; do
         xdotool mouseup 1
         sleep 0.2
         xdotool windowfocus --sync "$window_id"
+        # Open the gear, preview a change, and discard the draft.
+        xdotool mousemove --window "$window_id" 820 20 click 1
+        sleep 0.2
+        xdotool key Tab Right
+        sleep 0.25
+        import -window "$window_id" "$2/settings-$1.png"
+        xdotool key Escape
+        test ! -e "$XDG_CONFIG_HOME/wmcterm/config.toml"
         xdotool mousemove --window "$window_id" 20 20
         xdotool click 1
         sleep 0.2
@@ -166,6 +176,12 @@ for language in en zh-CN; do
         echo "$language UI screenshot appears blank (entropy=$entropy)" >&2
         exit 1
     }
+    settings_difference="$(compare -metric AE "$screenshot" "$ui_tmp/settings-$language.png" null: 2>&1 || true)"
+    awk -v pixels="$settings_difference" 'BEGIN { exit !(pixels > 100000) }' || {
+        echo "$language settings preview missing" >&2
+        exit 1
+    }
+    cp "$ui_tmp/settings-$language.png" "target/ui-smoke-$language-settings.png"
     cp "$screenshot" "target/ui-smoke-$language.png"
     hover_difference="$(compare -metric AE "$screenshot" \
         "$sidebar_hover_screenshot" null: 2>&1 || true)"

@@ -80,6 +80,16 @@ with open(sys.argv[1], 'ab', buffering=0) as output:
                 xdo("key", "ctrl+alt+f")
                 wait_for(lambda: b"\x1b[O" in data()[before:])
                 assert not next(item for item in rpc("app.diagnostics")["terminals"] if item["surface_id"] == target)["input_focused"]
+                if clipboard_fixture:
+                    query = ("长文本👩‍💻e\u0301 " * 32 + "SEARCH_ISOLATION").encode()
+                    xclip = ["xclip", "-selection", "clipboard"]
+                    subprocess.run([*xclip, "-i"], input=query, env=env, check=True,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    xdo("key", "ctrl+v", "End", "x", "ctrl+a", "ctrl+c")
+                    wait_for(lambda: subprocess.check_output([*xclip, "-o"], env=env, timeout=2,
+                                                            stderr=subprocess.DEVNULL) == query + b"x")
+                    assert b"SEARCH_ISOLATION" not in data()[before:]
+                    print("PASS long Unicode search, clipboard round trip and PTY isolation")
                 xdo("mousemove", "--window", window, "600", "300")
                 xdo("click", "1")
                 wait_for(lambda: b"\x1b[I" in data()[before:])

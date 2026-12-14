@@ -1,4 +1,5 @@
 use super::*;
+use crate::input_regression::editor_frame;
 
 // Reuse the isolated application test's event loop, as winit permits only one.
 pub(super) fn check(app: &mut WmctermApplication) {
@@ -10,13 +11,22 @@ pub(super) fn check(app: &mut WmctermApplication) {
     app.notifications_visible = false;
     app.agent_request_detail = None;
     app.execute_action("terminal.find");
-    app.commit_ime_text("query".into());
+    let ctx = egui::Context::default();
+    let commit = |value: &str| egui::Event::Ime(egui::ImeEvent::Commit(value.to_owned()));
+    editor_frame(&ctx, app, vec![]);
+    editor_frame(&ctx, app, vec![commit("query")]);
     assert_eq!(app.search_editor.text(), "query");
     assert!(!app.terminal_accepts_keyboard());
 
     let (_, rect) = app.pane_rects()[0];
     app.cursor_position = (rect.x + 30.0, rect.y + 60.0);
     app.begin_mouse_action();
+    assert!(
+        editor_frame(&ctx, app, vec![])
+            .platform_output
+            .ime
+            .is_none()
+    );
     assert!(app.search_visible);
     assert!(!app.search_focused);
     assert!(app.terminal_accepts_keyboard());
@@ -31,22 +41,30 @@ pub(super) fn check(app: &mut WmctermApplication) {
     app.cursor_position = (left + 40.0, 20.0);
     app.begin_mouse_action();
     assert!(app.search_focused);
+    assert!(
+        editor_frame(&ctx, app, vec![])
+            .platform_output
+            .ime
+            .is_some()
+    );
     assert_eq!(app.input_focus_terminal, None);
     app.mouse_pressed = false;
-    app.text_edit_drag = None;
 
     app.sidebar_context_menu = Some(SidebarContextMenu { anchor: (0.0, 0.0) });
     let query = app.search_editor.text().to_owned();
     app.commit_ime_text("blocked".into());
     app.update_ime_preedit("blocked");
     assert_eq!(app.search_editor.text(), query);
-    assert!(!app.search_editor.has_preedit());
+    let blocked = editor_frame(&ctx, app, vec![commit("blocked")]);
+    assert!(blocked.platform_output.ime.is_none());
+    assert_eq!(app.search_editor.text(), query);
     app.sidebar_context_menu = None;
 
     // A notification panel must not steal ownership from an explicit editor.
     app.notifications_visible = true;
     app.search_editor = TextEditor::default();
-    app.commit_ime_text("editor".into());
+    editor_frame(&ctx, app, vec![]);
+    editor_frame(&ctx, app, vec![commit("editor")]);
     assert_eq!(app.search_editor.text(), "editor");
     app.search_visible = false;
     app.search_focused = false;
@@ -102,10 +120,26 @@ fn check_file_drop(app: &mut WmctermApplication) {
 
     app.cursor_position = (rect.x + 40.0, rect.y + 70.0);
     app.search_visible = true;
-    app.search_focused = true;
     app.workspace_search_focused = true;
-    app.search_editor.set_preedit("search");
-    app.workspace_search.set_preedit("workspace");
+    app.search_focused = false;
+    let ctx = egui::Context::default();
+    let preedit = |text: &str| {
+        egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: text.to_owned(),
+            active_range_chars: None,
+        })
+    };
+    let workspace_query = app.workspace_search.text().to_owned();
+    let terminal_query = app.search_editor.text().to_owned();
+    editor_frame(&ctx, app, vec![]);
+    let workspace_editor = ctx.memory(|m| m.focused()).unwrap();
+    editor_frame(&ctx, app, vec![preedit("workspace")]);
+    assert_eq!(app.workspace_search.text(), workspace_query);
+    app.search_focused = true;
+    editor_frame(&ctx, app, vec![]);
+    assert_ne!(ctx.memory(|m| m.focused()), Some(workspace_editor));
+    editor_frame(&ctx, app, vec![preedit("search")]);
+    assert_eq!(app.search_editor.text(), terminal_query);
     app.focus_input_quarantine = true;
     app.notifications_visible = true;
     app.rebuild_scene();
@@ -120,8 +154,15 @@ fn check_file_drop(app: &mut WmctermApplication) {
     assert!(!app.search_focused);
     assert!(app.search_visible);
     assert!(!app.workspace_search_focused);
-    assert!(!app.search_editor.has_preedit());
-    assert!(!app.workspace_search.has_preedit());
+    assert!(
+        editor_frame(&ctx, app, vec![])
+            .platform_output
+            .ime
+            .is_none()
+    );
+    assert!(ctx.memory(|m| m.focused()).is_none());
+    assert_eq!(app.search_editor.text(), terminal_query);
+    assert_eq!(app.workspace_search.text(), workspace_query);
     assert!(!app.notifications_visible);
     assert!(!app.focus_input_quarantine);
 

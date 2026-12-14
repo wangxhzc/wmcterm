@@ -1,4 +1,3 @@
-mod orchestration_cli;
 use std::{
     env, fs,
     io::{Read, Write},
@@ -35,18 +34,9 @@ fn main() -> Result<()> {
     if mode.is_none() || mode.as_deref() == Some("gui") {
         return wmcterm_app::run();
     }
-    if let Some(
-        scope @ ("service" | "project" | "worktree" | "operation" | "task" | "scheduler"
-        | "agent-definition" | "test-recipe" | "workflow" | "artifact" | "gate"
-        | "schedule" | "run" | "session" | "turn" | "execution" | "integration" | "node"
-        | "request" | "diff" | "review"),
-    ) = mode.as_deref()
-    {
-        return orchestration_cli::run(scope, env::args().skip(2).collect());
-    }
-    if let Some(project_dir) = mode.as_deref().filter(|value| Path::new(value).is_dir()) {
-        env::set_current_dir(project_dir)
-            .with_context(|| format!("could not enter project directory {project_dir}"))?;
+    if let Some(directory) = mode.as_deref().filter(|value| Path::new(value).is_dir()) {
+        env::set_current_dir(directory)
+            .with_context(|| format!("could not enter directory {directory}"))?;
         return wmcterm_app::run();
     }
     if mode.as_deref() == Some("rpc") {
@@ -147,12 +137,9 @@ fn ensure_supported_windows() -> Result<()> {
 
 fn print_help() {
     println!(
-        "Orchestration: service start|status|stop|drain|diagnostics|capabilities, project register|list|get|pause|resume|archive, worktree create|list|get|remove, operation get, task create|enqueue|retry|get|list|cancel, scheduler status|pause|resume, agent-definition publish|publish-toml|get|list, test-recipe publish|list|get, workflow templates|validate|publish|publish-template|get|list|revoke|enqueue|retry|retry-select|retry-preview, gate get|resolve, schedule create|update|get|list|pause|resume|disable, execution list|get|pause|resume, node pause|resume, integration edit|submit|cancel, artifact list|get, run get|list|continue|finish|interrupt|transcript|diagnose|reconcile, session get, turn get|list, request list|reply|allow-once|cancel, diff snapshot|get|list|page|file|untracked|comments|comment|comment-edit|comment-resolve|comment-reopen, review start|get|list|decide|decision"
-    );
-    println!(
         "wmcterm - GPU terminal workspace\n\
          \nUSAGE:\n\
-         \x20 wmcterm [gui|PROJECT_DIR]\n\
+         \x20 wmcterm [gui|DIRECTORY]\n\
          \x20 wmcterm dump [--cols N] [--rows N] [--] [COMMAND [ARG...]]\n\
          \x20 wmcterm workspace list|new|activate|rename|describe|cwd|move|close ...\n\
          \x20 wmcterm pane split [--pane ID|--surface ID] [--left|--right|--up|--down] [--no-focus] [--command CMD] [--cwd DIR] [--env KEY=VALUE] [--title TITLE]\n\
@@ -204,7 +191,8 @@ fn print_help() {
          \x20 wmcterm docker CONTAINER [COMMAND...]\n\
          \x20 wmcterm kube POD [COMMAND...]\n\
          \x20 wmcterm config path|show|validate|init|import-ghostty [PATH]\n\
-         \x20 wmcterm window new [PROJECT_DIR]\n\
+         \x20   GUI: Ctrl+, opens Application Settings. Use Edit config.toml for advanced options.\n\
+         \x20 wmcterm window new [DIRECTORY]\n\
          \x20 wmcterm capabilities\n\
          \x20 wmcterm diagnostics\n\
          \x20 wmcterm status\n\
@@ -860,8 +848,8 @@ fn run_cli(scope: String) -> Result<()> {
         "config" => return run_config(args),
         "window" if args.next().as_deref() == Some("new") => {
             let mut command = std::process::Command::new(env::current_exe()?);
-            if let Some(project) = args.next() {
-                command.arg(project);
+            if let Some(directory) = args.next() {
+                command.arg(directory);
             } else {
                 command.arg("gui");
             }
@@ -2507,9 +2495,7 @@ fn run_config(mut args: impl Iterator<Item = String>) -> Result<()> {
             toml::to_string_pretty(&wmcterm_config::load_or_default()?)?
         ),
         "validate" => {
-            let config = wmcterm_config::load_or_default()?;
-            config.theme.validate()?;
-            config.resolved_keybindings()?;
+            wmcterm_config::load_or_default()?;
             println!("configuration is valid: {}", path.display());
         }
         "init" => {

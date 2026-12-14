@@ -13,9 +13,6 @@ members = [
     "crates/wmcterm-ipc",
     "crates/wmcterm-session",
     "crates/wmcterm-surface",
-    "crates/wmcterm-orchestration",
-    "crates/wmcterm-git",
-    "crates/wmcterm-daemon",
 ]
 exclude = ["vendor/libghostty-vt-sys", "vendor/portable-pty"]
 resolver = "2"
@@ -28,9 +25,12 @@ portable-pty = { path = "vendor/portable-pty" }
 version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.90"
+rust-version = "1.95"
 
 [workspace.dependencies]
+egui = { version = "0.38", features = ["default_fonts"] }
+egui-wgpu = { version = "0.38", default-features = false }
+egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "wayland", "x11"] }
 anyhow = "1.0"
 arboard = "3.6"
 base64 = "0.22"
@@ -49,8 +49,8 @@ thiserror = "2"
 toml = "0.9"
 toml_edit = "0.25"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tungstenite = "0.28"
+unicode-segmentation = "1.13"
 unicode-width = "0.2"
 unicode-script = "0.5"
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -67,7 +67,6 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-wmcterm-orchestration = { path = "crates/wmcterm-orchestration" }
 directories.workspace = true
 flume.workspace = true
 wmcterm-core = { path = "crates/wmcterm-core" }
@@ -81,7 +80,6 @@ wmcterm-pty = { path = "crates/wmcterm-pty" }
 wmcterm-terminal = { path = "crates/wmcterm-terminal" }
 serde_json.workspace = true
 toml.workspace = true
-uuid.workspace = true
 
 [build-dependencies]
 winresource = "0.1"

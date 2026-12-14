@@ -75,6 +75,8 @@ Section "wmcterm" SEC_MAIN
   SetOutPath "$INSTDIR"
   File /oname=wmcterm.exe "${SOURCE_EXE}"
   File /oname=wmcterm-gui.exe "${SOURCE_GUI_EXE}"
+  File /oname=Maple-Mono.LICENSE "../../assets/fonts/MapleMonoNormal-NF-unhinted/LICENSE.txt"
+  File /oname=Noto-Sans-CJK.LICENSE "../../assets/fonts/NotoSansCJK/LICENSE.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   ; Keep GUI launches out of the protected installation directory so agents
@@ -118,6 +120,8 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\wmcterm"
   Delete "$INSTDIR\wmcterm.exe"
   Delete "$INSTDIR\wmcterm-gui.exe"
+  Delete "$INSTDIR\Maple-Mono.LICENSE"
+  Delete "$INSTDIR\Noto-Sans-CJK.LICENSE"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
   ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" "Path"

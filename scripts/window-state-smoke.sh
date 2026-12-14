@@ -25,17 +25,13 @@ xvfb-run -a --server-args="-screen 0 1280x800x24" sh -eu -c '
     cd "$1/workspace"
 
     start_window() {
-        excluded_window_id="${2:-}"
         "$binary" gui >"$1/window.log" 2>&1 &
         app_pid=$!
         window_id=""
         attempt=0
         while [ "$attempt" -lt 80 ]; do
-            for candidate in $(xdotool search --name "^wmcterm$" 2>/dev/null || true); do
-                if [ "$candidate" != "$excluded_window_id" ]; then
-                    window_id="$candidate"
-                fi
-            done
+            # X11 may reuse the old window ID after the first process exits.
+            window_id=$(xdotool search --all --pid "$app_pid" --name "^wmcterm$" 2>/dev/null | head -n 1 || true)
             [ -n "$window_id" ] && break
             attempt=$((attempt + 1))
             sleep 0.1
@@ -46,11 +42,10 @@ xvfb-run -a --server-args="-screen 0 1280x800x24" sh -eu -c '
     start_window "$1"
     xdotool windowsize "$window_id" 900 600
     sleep 0.3
-    closing_window_id=$window_id
     xdotool mousemove --window "$window_id" 880 20 click 1
     closing_pid=$app_pid
 
-    start_window "$1" "$closing_window_id"
+    start_window "$1"
     wait "$closing_pid"
     [ -S "$XDG_RUNTIME_DIR/wmcterm.sock" ] || {
         echo "replacement control socket was removed by the previous instance" >&2

@@ -1258,52 +1258,10 @@ notifications = true
 
 ---
 
-## 23. 项目配置
+## 23. 工作目录
 
-项目目录中支持：
-
-```text
-project/
-└── .wmcterm.toml
-```
-
-例如：
-
-```toml
-[workspace]
-
-name = "ctsp"
-
-
-[[command]]
-
-name = "Claude"
-
-command = "claude"
-
-
-[[command]]
-
-name = "Dev Server"
-
-command = "docker compose up"
-```
-
-进入项目：
-
-```bash
-wmcterm .
-```
-
-自动产生：
-
-```text
-Workspace: ctsp
-
-├─ Claude
-├─ Dev Server
-└─ Shell
-```
+使用 `wmcterm .` 从当前目录启动终端。新工作区按 `workspace.inherit-cwd` 和
+`workspace.default-cwd` 选择工作目录，未指定时使用进程当前目录。
 
 ---
 
@@ -1589,7 +1547,6 @@ Notification Center
 
 ```text
 Session Restore
-Project Config
 Agent Resume
 ```
 
@@ -1928,7 +1885,7 @@ Programmability
 
 ### 33.4 配置、恢复与发布
 
-- 配置由用户级 `wmcterm/config.toml` 与项目级 `.wmcterm.toml` 分层加载；
+- 用户配置保存在 `wmcterm/config.toml`，
   支持主题、256 色 palette、cursor/selection 颜色、字体、
   快捷键、scrollback、侧栏、工作区 cwd、通知、语言和窗口选项。
 - `config import-ghostty` 读取 Ghostty 配置并输出合并预览，不覆盖原配置。
@@ -1976,7 +1933,7 @@ wmcterm
 └── wmcterm-surface    Markdown、Logs 与 Browser 占位后端
 ```
 
-项目使用 Rust 2024 edition，声明的最低 Rust 版本为 1.90。代码变更的完整本地
+项目使用 Rust 2024 edition，声明的最低 Rust 版本为 1.95。代码变更的完整本地
 门禁为：
 
 ```bash
