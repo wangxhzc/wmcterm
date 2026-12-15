@@ -358,6 +358,16 @@ same modal boundaries as keyboard input. Terminal search visibility is separate
 from search focus: clicking a terminal restores input while preserving search
 highlights; clicking the search field resumes editing. Scrolling tabs in a
 background pane changes its selected tab without moving keyboard focus.
+
+On Linux X11 with `XMODIFIERS=@im=fcitx`, a window switcher can consume
+the Alt release. winit synthesizes a release for the application after the
+XIM context loses focus. The application remembers the Alt key until a real
+release arrives or the window regains focus for 120 ms. If XQueryKeymap
+confirms the key is up, XFilterEvent forwards the missing release to the
+window's input method. The XIM context and selected input mode stay intact.
+`scripts/sogou-focus-smoke.sh` checks PTY input across GNOME Alt+Tab switches
+with Fcitx 4 and Sogou Pinyin in an isolated Xvfb session.
+
 File drops insert the shell-quoted path into the terminal under the pointer,
 then focus that pane and release local search ownership without submitting the
 command. Drops blocked by menus or modal editors leave terminal input and focus
@@ -506,6 +516,8 @@ controls when enabled.
 ### 窗口控件与终端输入
 
 每个窗口使用一个 `egui` 上下文。`egui-wgpu` 与终端共用设备、队列和交换链。渲染器先用 `wgpu` 和 `glyphon` 绘制终端快照、Markdown 和日志正文，再合成界面。标题栏、侧栏、标签页、分隔线、滚动条和空白页由 `gui_chrome` 绘制。
+
+libghostty-vt 默认启用光标闪烁。终端程序可通过 DECSCUSR 选择闪烁或常亮，使用 CSI 0 SP q 恢复默认样式。窗口根据键盘焦点所属终端的快照读取光标可见性和闪烁标志，每 500 毫秒切换一次闪烁光标的显示状态。焦点转移时重置计时，失焦终端的可见光标保持半透明常亮。
 
 渲染器从系统字体库选择 Inter 或系统无衬线字体，Windows 优先回退到 Segoe UI。
 `egui` 的比例字体用于正文、普通输入框及提示，等宽字体以内置 Maple Mono Normal NF

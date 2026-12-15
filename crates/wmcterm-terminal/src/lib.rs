@@ -195,6 +195,7 @@ impl TerminalEngine {
             rows: size.rows,
             max_scrollback,
         })?;
+        terminal.set_default_cursor_blink(Some(true))?;
         let queue = Arc::clone(&effects);
         terminal.on_pty_write(move |_terminal, bytes| {
             queue
@@ -1644,6 +1645,19 @@ mod tests {
         );
         assert_eq!(normalize_restored_history("one\ntwo\n"), b"one\r\ntwo\r\n");
         assert!(normalize_restored_history("").is_empty());
+    }
+
+    #[test]
+    fn cursor_blinks_by_default_and_respects_vt_overrides() {
+        let mut terminal = TerminalEngine::new(TerminalSize::new(12, 3).unwrap()).unwrap();
+        assert!(terminal.snapshot().unwrap().cursor.unwrap().blinking);
+
+        terminal.feed(b"\x1b[2 q");
+        assert!(!terminal.snapshot().unwrap().cursor.unwrap().blinking);
+        terminal.feed(b"\x1b[0 q");
+        assert!(terminal.snapshot().unwrap().cursor.unwrap().blinking);
+        terminal.feed(b"\x1b[?25l");
+        assert!(!terminal.snapshot().unwrap().cursor.unwrap().visible);
     }
 
     #[test]

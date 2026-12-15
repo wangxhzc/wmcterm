@@ -22,6 +22,8 @@ mod system_proxy;
 mod terminal_runtime;
 mod text_edit;
 mod ui;
+#[cfg(target_os = "linux")]
+mod xim;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
@@ -1071,6 +1073,8 @@ struct WmctermApplication {
     proxy: AppEventProxy,
     modifiers: ModifiersState,
     physical_alt_pressed: bool,
+    #[cfg(target_os = "linux")]
+    xim_alt: xim::PendingAltRelease,
     pending_unmodified_tab: Option<(KeyEvent, std::time::Instant)>,
     focus_input_quarantine: bool,
     palette_visible: bool,
@@ -1288,6 +1292,8 @@ impl WmctermApplication {
             proxy,
             modifiers: ModifiersState::empty(),
             physical_alt_pressed: false,
+            #[cfg(target_os = "linux")]
+            xim_alt: xim::PendingAltRelease::default(),
             pending_unmodified_tab: None,
             focus_input_quarantine: false,
             palette_visible: false,
@@ -3962,12 +3968,10 @@ impl WmctermApplication {
     }
 
     fn active_cursor_blinks(&self) -> bool {
-        self.window_focused
-            && self
-                .active_terminal_id()
-                .and_then(|id| self.terminals.get(&id))
-                .and_then(|runtime| runtime.snapshot.cursor)
-                .is_some_and(|cursor| cursor.visible && cursor.blinking)
+        self.input_focus_terminal
+            .and_then(|id| self.terminals.get(&id))
+            .and_then(|runtime| runtime.snapshot.cursor)
+            .is_some_and(|cursor| cursor.visible && cursor.blinking)
     }
 
     fn reset_cursor_blink(&mut self) {
@@ -7169,6 +7173,8 @@ impl WmctermApplication {
                 }
             }
             self.input_focus_terminal = focused;
+            self.cursor_blink_visible = true;
+            self.cursor_blink_last_toggle = std::time::Instant::now();
         }
         self.scene_dirty = true;
     }
@@ -7518,9 +7524,10 @@ impl WmctermApplication {
                                 );
                             }
                         }
+                        let focused = self.input_focus_terminal == Some(id);
                         if let Some(cursor) = runtime.snapshot.cursor.filter(|cursor| {
                             cursor.visible
-                                && (!cursor.blinking || !active || self.cursor_blink_visible)
+                                && (!cursor.blinking || !focused || self.cursor_blink_visible)
                         }) {
                             let cursor_width = runtime
                                 .snapshot
@@ -7538,11 +7545,7 @@ impl WmctermApplication {
                                     theme_lavender[0],
                                     theme_lavender[1],
                                     theme_lavender[2],
-                                    if active && self.window_focused {
-                                        theme_lavender[3]
-                                    } else {
-                                        145
-                                    },
+                                    if focused { theme_lavender[3] } else { 145 },
                                 ],
                             });
                         }
@@ -8395,6 +8398,16 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
         {
             wait = wait.min(UNMODIFIED_TAB_FOCUS_GRACE.saturating_sub(queued_at.elapsed()));
         }
+        #[cfg(target_os = "linux")]
+        if self.window_focused
+            && let Some(renderer) = &self.renderer
+        {
+            self.xim_alt.poll(
+                renderer.window(),
+                self.window_focus_gained_at.elapsed(),
+                &mut wait,
+            );
+        }
         if self.update_selection_autoscroll() {
             wait = wait.min(std::time::Duration::from_millis(16));
         }
@@ -8820,7 +8833,14 @@ impl ApplicationHandler<UserEvent> for WmctermApplication {
             WindowEvent::DroppedFile(path) => {
                 self.drop_file_into_terminal(&path);
             }
-            WindowEvent::KeyboardInput { event, .. } => {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: _synthetic,
+                ..
+            } => {
+                #[cfg(target_os = "linux")]
+                self.xim_alt
+                    .observe(event.physical_key, event.state, _synthetic);
                 if should_suppress_recent_focus_tab(
                     event.state,
                     event.physical_key,

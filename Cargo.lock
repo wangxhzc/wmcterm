@@ -3968,6 +3968,7 @@ dependencies = [
  "wmcterm-session",
  "wmcterm-surface",
  "wmcterm-terminal",
+ "x11-dl",
 ]
 
 [[package]]

@@ -10,7 +10,32 @@ pub(super) fn check(app: &mut WmctermApplication) {
     app.palette_visible = false;
     app.notifications_visible = false;
     app.agent_request_detail = None;
+    let terminal = app.active_terminal_id().unwrap();
+    let snapshot = &mut app.terminals.get_mut(&terminal).unwrap().snapshot;
+    let previous = snapshot.cursor.replace(wmcterm_terminal::CursorSnapshot {
+        x: 0,
+        y: 0,
+        visible: true,
+        blinking: true,
+    });
+    app.rebuild_scene();
+    assert!(app.active_cursor_blinks());
+    app.cursor_blink_visible = false;
+    app.set_command_palette_visible(true);
+    assert!(!app.active_cursor_blinks());
+    assert!(app.cursor_blink_visible);
+    app.set_command_palette_visible(false);
+    assert!(app.active_cursor_blinks());
+
+    app.execute_action("workspace.rename");
+    assert!(!app.active_cursor_blinks());
+    app.prompt = None;
+    app.workspace_search_focused = true;
+    app.rebuild_scene();
+    assert!(!app.active_cursor_blinks());
+    app.workspace_search_focused = false;
     app.execute_action("terminal.find");
+    assert!(!app.active_cursor_blinks());
     let ctx = egui::Context::default();
     let commit = |value: &str| egui::Event::Ime(egui::ImeEvent::Commit(value.to_owned()));
     editor_frame(&ctx, app, vec![]);
@@ -30,6 +55,7 @@ pub(super) fn check(app: &mut WmctermApplication) {
     assert!(app.search_visible);
     assert!(!app.search_focused);
     assert!(app.terminal_accepts_keyboard());
+    assert!(app.active_cursor_blinks());
     assert_eq!(app.input_focus_terminal, app.active_terminal_id());
     app.mouse_pressed = false;
     app.selection = None;
@@ -48,6 +74,8 @@ pub(super) fn check(app: &mut WmctermApplication) {
             .is_some()
     );
     assert_eq!(app.input_focus_terminal, None);
+    assert!(!app.active_cursor_blinks());
+    app.terminals.get_mut(&terminal).unwrap().snapshot.cursor = previous;
     app.mouse_pressed = false;
 
     app.sidebar_context_menu = Some(SidebarContextMenu { anchor: (0.0, 0.0) });
