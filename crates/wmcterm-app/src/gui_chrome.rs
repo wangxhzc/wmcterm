@@ -1,6 +1,6 @@
 //! Navigation widgets share physical bounds with the window and pane drag handlers.
 use super::*;
-use crate::gui::{bounds, color};
+use crate::gui::{BODY_SIZE, DETAIL_SIZE, bounds, color};
 use egui::{Color32, FontId, Rect as ERect, RichText, Ui, pos2, vec2};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -113,48 +113,58 @@ fn tab_button(ui: &Ui, area: ERect, text: &str, size: f32, fg: Color32, bg: Colo
     painter.galley(origin, icon, fg);
 }
 
-const DETAIL_SIZE: f32 = 12.;
-
-fn workspace_font(ui: &Ui, size: f32) -> FontId {
-    let family = egui::FontFamily::Name("workspace-card".into());
-    if ui.fonts(|fonts| fonts.definitions().families.contains_key(&family)) {
-        FontId::new(size, family)
-    } else {
-        FontId::proportional(size)
-    }
-}
-
-fn workspace_title(ui: &Ui, name: &str, color: Color32) -> RichText {
+fn workspace_title(name: &str, color: Color32) -> RichText {
     RichText::new(name)
-        .font(workspace_font(ui, 14.))
+        .font(FontId::proportional(BODY_SIZE))
         .color(color)
 }
 
 fn workspace_path(ui: &Ui, path: &str, width: f32) -> String {
-    let font = workspace_font(ui, DETAIL_SIZE);
-    let fits = |text: &str| {
+    elide_text(ui, path, width, DETAIL_SIZE, false)
+}
+
+fn elide_text(ui: &Ui, text: &str, width: f32, size: f32, keep_prefix: bool) -> String {
+    let font = FontId::proportional(size);
+    let fits = |candidate: &str| {
         ui.painter()
-            .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)
+            .layout_no_wrap(candidate.to_owned(), font.clone(), Color32::WHITE)
             .size()
             .x
             <= width
     };
-    if fits(path) {
-        return path.to_owned();
+    if fits(text) {
+        return text.to_owned();
     }
     if !fits("…") {
         return String::new();
     }
-    // Keep the longest fitting suffix, including the ellipsis in each measurement.
-    let starts: Vec<_> = path
+    let starts: Vec<_> = text
         .grapheme_indices(true)
-        .map(|(index, _)| index)
+        .map(|(i, _)| i)
+        .chain([text.len()])
         .collect();
-    let first = starts.partition_point(|&start| !fits(&format!("…{}", &path[start..])));
-    format!(
-        "…{}",
-        &path[starts.get(first).copied().unwrap_or(path.len())..]
-    )
+    // Grow both ends together, giving the final path component more room.
+    let candidate = |count: usize| {
+        let head = if keep_prefix { (count + 1) / 3 } else { 0 };
+        let tail = count - head;
+        format!(
+            "{}…{}",
+            &text[..starts[head]],
+            &text[starts[starts.len() - 1 - tail]..]
+        )
+    };
+    // Each candidate hides at least one grapheme. Zero leaves just the ellipsis.
+    let mut low = 0;
+    let mut high = starts.len() - 1;
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if fits(&candidate(mid)) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    candidate(low)
 }
 
 fn detail(ui: &mut Ui, area: ERect, prefix: &str, value: &str, muted: Color32, fg: Color32) {
@@ -163,7 +173,7 @@ fn detail(ui: &mut Ui, area: ERect, prefix: &str, value: &str, muted: Color32, f
         job.append(
             text,
             0.,
-            egui::TextFormat::simple(workspace_font(ui, DETAIL_SIZE), color),
+            egui::TextFormat::simple(FontId::proportional(DETAIL_SIZE), color),
         );
     }
     label(ui, area, job);
@@ -271,7 +281,7 @@ fn empty_button(
     colors: &ChromeColors,
 ) -> bool {
     let note = area.translate(vec2(0., -34.));
-    centered(ui, note, message, 14., colors.muted);
+    centered(ui, note, message, BODY_SIZE, colors.muted);
     let mut child = ui.new_child(egui::UiBuilder::new().scope_id(id).max_rect(area));
     child.shrink_clip_rect(area);
     let response = gui::button(
@@ -577,7 +587,7 @@ impl WmctermApplication {
         label(
             ui,
             rect(area.left() + 16., top + 2., area.width() - 28., 20.),
-            workspace_title(ui, &workspace.name, colors.text),
+            workspace_title(&workspace.name, colors.text),
         );
         if let Some(target) = sidebar
             .rows
@@ -692,7 +702,7 @@ impl WmctermApplication {
         label(
             ui,
             rect(title_left, area.top() + 2., right - title_left, 20.),
-            workspace_title(ui, &item.name, fg),
+            workspace_title(&item.name, fg),
         );
         let mut line = rect(left, area.top() + 24., right - left, 18.);
         if priority > 0 {
@@ -737,7 +747,7 @@ impl WmctermApplication {
             ui,
             line,
             RichText::new(path)
-                .font(workspace_font(ui, DETAIL_SIZE))
+                .font(FontId::proportional(DETAIL_SIZE))
                 .color(colors.muted),
         );
     }
@@ -824,35 +834,38 @@ impl WmctermApplication {
             0.,
             colors.border,
         );
-        let paint_button = |area: ui::Bounds, text: &str, size, target| {
-            let hovered = self.navigation_hover == Some(target);
-            tab_button(
-                ui,
-                bounds(area).shrink(2.),
-                text,
-                size,
-                if hovered { colors.text } else { colors.muted },
-                if hovered {
-                    colors.hover
-                } else {
-                    Color32::TRANSPARENT
-                },
-            );
-        };
-        paint_button(
-            self.surface_new_tab_bounds(area),
+        let hovered = self.navigation_hover == Some(NavigationHover::TabNew(pane_id));
+        tab_button(
+            ui,
+            bounds(self.surface_new_tab_bounds(area)).shrink(2.),
             "+",
             16.,
-            NavigationHover::TabNew(pane_id),
+            if hovered { colors.text } else { colors.muted },
+            if hovered {
+                colors.hover
+            } else {
+                Color32::TRANSPARENT
+            },
         );
         if let Some(overflow) = self.surface_tab_overflow_bounds(pane_id, area) {
             let hidden = pane.surfaces.len().saturating_sub(tabs.len());
-            paint_button(
-                overflow,
-                &format!("⋯{hidden}"),
-                12.,
-                NavigationHover::TabOverflow(pane_id),
-            );
+            let hovered = self.navigation_hover == Some(NavigationHover::TabOverflow(pane_id));
+            let area = bounds(overflow).shrink(2.);
+            let painter = ui.painter().with_clip_rect(area);
+            if hovered {
+                painter.rect_filled(area, 2., colors.hover);
+            }
+            let fg = if hovered { colors.text } else { colors.muted };
+            let center = tab_content_center(area);
+            let count =
+                painter.layout_no_wrap(hidden.to_string(), FontId::proportional(DETAIL_SIZE), fg);
+            let x = center.x - (count.size().x + 12.) * 0.5;
+            let tip = pos2(x + count.size().x + 8., center.y + 2.);
+            painter.galley(pos2(x, center.y - count.mesh_bounds.center().y), count, fg);
+            painter.add(egui::Shape::line(
+                vec![tip - vec2(4., 4.), tip, tip + vec2(4., -4.)],
+                egui::Stroke::new(1.4, fg),
+            ));
         }
         if pane.surfaces.is_empty() {
             ui.shrink_clip_rect(rect(area.x, area.y + 25., area.width, area.height - 25.));
@@ -884,7 +897,7 @@ impl WmctermApplication {
             let selected = tab.index == pane.active_surface;
             let hovered = self.navigation_hover == Some(NavigationHover::Tab(pane_id, tab.index));
             let area = bounds(tab.bounds);
-            ui.interact(
+            let response = ui.interact(
                 area,
                 ui.scope_id().with(("surface-tab", surface.id)),
                 egui::Sense::hover(),
@@ -922,18 +935,16 @@ impl WmctermApplication {
                 ui.painter()
                     .rect_filled(rect(area.left() + 2., area.top() + 5., 2., 14.), 0., fg);
             }
-            let size = self.terminal_font_size.min(12.);
+            let size = BODY_SIZE;
             let fg = if selected { colors.text } else { colors.muted };
             let (title, number) =
                 ui::surface_tab_text_bounds(tab.bounds, tab.close, tab.index, size * 0.6);
-            let number = tab_title(
-                ui,
-                bounds(title),
-                bounds(number),
-                ui::surface_tab_title(&surface.title, surface.agent.is_some()),
-                size,
-                fg,
-            );
+            let full = ui::surface_tab_title(&surface.title, surface.agent.is_some());
+            let label = elide_text(ui, &full, title.width, size, true);
+            if label != full {
+                response.on_hover_text(full);
+            }
+            let number = tab_title(ui, bounds(title), bounds(number), label, size, fg);
             tab_text(
                 ui,
                 number,
@@ -989,6 +1000,60 @@ mod tests {
     }
 
     #[test]
+    fn terminal_zoom_preserves_tab_geometry() {
+        let mut app = empty_pane();
+        app.state = AppState::new("workspace", env::temp_dir());
+        let pane = *app.state.panes.keys().next().unwrap();
+        app.state.surfaces.values_mut().next().unwrap().title = "中文 terminal workspace".into();
+        let area = Rect {
+            x: 0.,
+            y: 0.,
+            width: 800.,
+            height: 500.,
+        };
+        app.terminal_font_size = 8.;
+        let tabs = app.surface_tabs_layout(pane, area);
+        assert_eq!(tabs.len(), 1);
+        app.terminal_font_size = 40.;
+        assert_eq!(app.surface_tabs_layout(pane, area), tabs);
+    }
+
+    #[test]
+    fn tab_elision_keeps_graphemes_and_the_directory_suffix() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let width = |s: &str| {
+                ui.painter()
+                    .layout_no_wrap(s.into(), FontId::proportional(BODY_SIZE), Color32::WHITE)
+                    .size()
+                    .x
+            };
+            let full = "开发👩‍💻e\u{301}host:/long/project/path/wmcterm";
+            let fit = |limit| elide_text(ui, full, limit, BODY_SIZE, true);
+            assert_eq!(fit(width(full)), full);
+            assert_eq!(fit(0.), "");
+            assert_eq!(fit(width("…")), "…");
+            let short = fit(width("开发👩‍💻e\u{301}…/wmcterm"));
+            assert!(
+                short.starts_with("开发") && short.ends_with("/wmcterm"),
+                "{short}"
+            );
+            for limit in 1..width(full) as usize {
+                let label = fit(limit as f32);
+                assert!(width(&label) <= limit as f32);
+                if let Some((head, tail)) = label.split_once('…') {
+                    assert!(full.grapheme_indices(true).any(|(i, _)| i == head.len()));
+                    assert!(
+                        tail.is_empty()
+                            || full.grapheme_indices(true).any(|(i, _)| &full[i..] == tail)
+                    );
+                }
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn tab_titles_and_numbers_share_a_centered_line_at_each_scale() {
         for scale in [1., 1.25, 1.5, 2.] {
             let ctx = egui::Context::default();
@@ -1004,13 +1069,13 @@ mod tests {
                     ui,
                     area,
                     "10".into(),
-                    12.,
+                    BODY_SIZE,
                     Color32::WHITE,
                     egui::Align::Center,
                 );
                 let digit = ui.painter().layout_no_wrap(
                     "0".into(),
-                    FontId::proportional(12.),
+                    FontId::proportional(BODY_SIZE),
                     Color32::WHITE,
                 );
                 assert!((number.top() + digit.mesh_bounds.center().y - 52.).abs() < 0.01);
@@ -1019,7 +1084,7 @@ mod tests {
                         ui,
                         area,
                         title.into(),
-                        12.,
+                        BODY_SIZE,
                         Color32::WHITE,
                         egui::Align::LEFT,
                     );
@@ -1039,10 +1104,10 @@ mod tests {
             for text in ["iiiiiiiiiiiiiiiiiiii", "Claude Code", "中文 e\u{301}"] {
                 let width = ui
                     .painter()
-                    .layout_no_wrap(text.into(), FontId::proportional(12.), Color32::WHITE)
+                    .layout_no_wrap(text.into(), FontId::proportional(BODY_SIZE), Color32::WHITE)
                     .size()
                     .x;
-                let number = tab_title(ui, title, limit, text.into(), 12., Color32::WHITE);
+                let number = tab_title(ui, title, limit, text.into(), BODY_SIZE, Color32::WHITE);
                 assert!((number.left() - title.left() - width - 4.).abs() < 1.);
             }
             let number = tab_title(
@@ -1050,7 +1115,7 @@ mod tests {
                 title,
                 limit,
                 "terminal workspace ".repeat(5),
-                12.,
+                BODY_SIZE,
                 Color32::WHITE,
             );
             assert!(number.left() <= limit.left());
@@ -1072,7 +1137,7 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 let width = |s: &str| {
                     ui.painter()
-                        .layout_no_wrap(s.into(), workspace_font(ui, DETAIL_SIZE), Color32::WHITE)
+                        .layout_no_wrap(s.into(), FontId::proportional(DETAIL_SIZE), Color32::WHITE)
                         .size()
                         .x
                 };

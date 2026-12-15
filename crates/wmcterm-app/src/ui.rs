@@ -874,15 +874,22 @@ pub(crate) fn surface_tabs_layout(
         .iter()
         .map(|width| width.clamp(64.0, 240.0))
         .collect();
-    let all_fit = preferred_widths.iter().sum::<f32>() <= full_available;
-    let overflow_width = if all_fit {
+    const MIN_LABEL_WIDTH: f32 = 80.0;
+    // Reserve the menu only when compression alone cannot show every tab.
+    let needs_menu = tab_count > 1
+        && preferred_widths
+            .iter()
+            .map(|w| w.min(MIN_LABEL_WIDTH))
+            .sum::<f32>()
+            > full_available;
+    let overflow_width = if !needs_menu {
         0.0
     } else {
         SURFACE_TAB_OVERFLOW_WIDTH.min(full_available)
     };
     let available = (full_available - overflow_width).max(1.0);
-    let minimum_width = 64.0_f32.min(available);
-    let visible_count = if all_fit {
+    let minimum_width = MIN_LABEL_WIDTH.min(available);
+    let visible_count = if !needs_menu {
         tab_count
     } else {
         ((available / minimum_width).floor() as usize).clamp(1, tab_count)
@@ -891,7 +898,10 @@ pub(crate) fn surface_tabs_layout(
     let end = (start + visible_count).min(tab_count);
     let visible_preferred = &preferred_widths[start..end];
     let preferred_total = visible_preferred.iter().sum::<f32>();
-    let minimum_total = minimum_width * visible_preferred.len() as f32;
+    let minimum_total = visible_preferred
+        .iter()
+        .map(|w| w.min(minimum_width))
+        .sum::<f32>();
     let widths: Vec<_> = if preferred_total <= available {
         visible_preferred.to_vec()
     } else {
@@ -900,7 +910,8 @@ pub(crate) fn surface_tabs_layout(
         visible_preferred
             .iter()
             .map(|width| {
-                minimum_width + distributable * (width - minimum_width).max(0.0) / preferred_extra
+                width.min(minimum_width)
+                    + distributable * (width - minimum_width).max(0.0) / preferred_extra
             })
             .collect()
     };
@@ -1759,6 +1770,23 @@ mod tests {
         assert_eq!(tabs[0].bounds.width, 92.0);
         assert_eq!(tabs[1].bounds.width, 80.0);
         assert!(tabs[1].bounds.x + tabs[1].bounds.width < 472.0);
+    }
+
+    #[test]
+    fn compressed_tabs_use_the_menu_space_when_none_are_hidden() {
+        let pane = Bounds {
+            x: 0.,
+            y: 0.,
+            width: 180.,
+            height: 300.,
+        };
+        for widths in [&[240.][..], &[64., 240.]] {
+            let tabs = surface_tabs_layout(pane, widths, 0);
+            assert_eq!(tabs.len(), widths.len());
+            let last = tabs.last().unwrap().bounds;
+            assert_eq!(last.x + last.width, pane.width - 28.);
+            assert!(surface_tab_overflow_bounds(pane, tabs.len(), widths.len()).is_none());
+        }
     }
 
     #[test]

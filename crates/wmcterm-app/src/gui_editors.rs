@@ -326,7 +326,7 @@ impl WmctermApplication {
         let mut text = pending
             .filter(|_| active)
             .unwrap_or_else(|| self.gui_editor_value(editor).to_owned());
-        let font = egui::FontId::proportional(14.);
+        let font = egui::FontId::proportional(gui::BODY_SIZE);
         let mut out = gui::single_line(&mut text)
             .id(id)
             .frame(egui::Frame::NONE)
@@ -456,7 +456,13 @@ impl WmctermApplication {
             Editor::Search.reset(ui.ctx());
             frame(ui, command, theme.panel_background, theme.active_border);
             let mut inner = command.shrink2(egui::vec2(10., 2.));
-            let prefix = label(ui, inner, &self.palette_prefix(), theme.active_border, 14.);
+            let prefix = label(
+                ui,
+                inner,
+                &self.palette_prefix(),
+                theme.active_border,
+                gui::BODY_SIZE,
+            );
             inner.min.x = prefix.right();
             self.shell_input(ui, Editor::Palette, inner, "");
             self.draw_palette_rows(ui);
@@ -479,7 +485,13 @@ impl WmctermApplication {
                 theme.muted_foreground
             };
             frame(ui, command, theme.panel_background, theme.border);
-            label(ui, command.shrink2(egui::vec2(10., 2.)), &caption, ink, 14.);
+            label(
+                ui,
+                command.shrink2(egui::vec2(10., 2.)),
+                &caption,
+                ink,
+                gui::BODY_SIZE,
+            );
             ui.interact(command, Id::unique("open-palette"), egui::Sense::hover())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if self.search_visible {
@@ -506,7 +518,7 @@ impl WmctermApplication {
         let mut count = input;
         count.min.x = (controls - 9. * status.len() as f32).max(input.left() + 44.);
         count.max.x = controls;
-        label(ui, count, &status, theme.muted_foreground, 13.);
+        label(ui, count, &status, theme.muted_foreground, gui::DETAIL_SIZE);
         input.max.x = count.min.x - 4.;
         self.shell_input(ui, Editor::Search, input, self.language.find());
         for (i, caption) in ["↑", "↓", "×"].into_iter().enumerate() {
@@ -552,7 +564,7 @@ impl WmctermApplication {
                 bounds(panel).shrink(14.),
                 hint,
                 theme.muted_foreground,
-                14.,
+                gui::BODY_SIZE,
             );
             return;
         }
@@ -598,12 +610,12 @@ impl WmctermApplication {
                     inner.right_center(),
                     egui::Align2::RIGHT_CENTER,
                     shortcut,
-                    egui::FontId::proportional(13.),
+                    egui::FontId::proportional(gui::KEYBINDING_SIZE),
                     color(theme_rgba(theme.muted_foreground)),
                 );
                 inner.max.x = rect.left() - 8.;
             }
-            label(ui, inner, title, theme.foreground, 15.);
+            label(ui, inner, title, theme.foreground, gui::BODY_SIZE);
             if response.clicked() {
                 self.palette_index = index;
                 self.palette_hover = Some(index);
@@ -697,7 +709,7 @@ impl WmctermApplication {
         let cancel = accept.translate(egui::vec2(-88., 0.));
         footer.max.x = cancel.left() - 6.;
         if let Some(error) = &prompt.error {
-            label(ui, footer, error, theme.error, 13.);
+            label(ui, footer, error, theme.error, gui::BODY_SIZE);
             ui.interact(footer, Id::unique("prompt-error"), egui::Sense::hover())
                 .on_hover_text(error);
         }

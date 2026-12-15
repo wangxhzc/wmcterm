@@ -507,7 +507,7 @@ impl WmctermApplication {
         c.label(
             bounds(x, y + 6., w, 36.),
             t("Application settings", "应用设置"),
-            17.,
+            16.,
             theme.foreground,
             false,
         );
@@ -541,7 +541,7 @@ impl WmctermApplication {
             c.label(
                 bounds(x + 6., top, w - 214., row.height),
                 label,
-                14.,
+                gui::BODY_SIZE,
                 theme.foreground,
                 false,
             );
@@ -596,7 +596,7 @@ impl WmctermApplication {
             c.label(
                 bounds(info.x, info.y, info.width, 21.),
                 reason,
-                13.,
+                gui::BODY_SIZE,
                 theme.error,
                 false,
             );
@@ -641,7 +641,7 @@ impl WmctermApplication {
                     "待审批请求会保留在通知中心。",
                 ),
             };
-            c.label(info, hint, 13., theme.muted_foreground, false);
+            c.label(info, hint, gui::BODY_SIZE, theme.muted_foreground, false);
         }
         for (left, width, label, control) in [
             (

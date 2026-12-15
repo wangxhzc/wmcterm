@@ -3,6 +3,11 @@ use super::*;
 use egui::{AtomExt, Color32, Rect as ERect, RichText};
 use std::time::Instant;
 
+// Logical pixels, scaled once by egui for the window's DPI.
+pub(super) const BODY_SIZE: f32 = 13.;
+pub(super) const DETAIL_SIZE: f32 = 12.;
+pub(super) const KEYBINDING_SIZE: f32 = 11.;
+
 pub(super) struct Gui {
     ctx: egui::Context,
     state: egui_winit::State,
@@ -104,7 +109,7 @@ pub(super) fn button(
     bg: Color32,
     accent: Option<Color32>,
 ) -> egui::Response {
-    let button = egui::Button::new(RichText::new(caption).size(13.).color(fg))
+    let button = egui::Button::new(RichText::new(caption).size(DETAIL_SIZE).color(fg))
         .truncate()
         .corner_radius(4)
         .min_size(area.size())

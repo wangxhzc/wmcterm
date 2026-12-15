@@ -3709,7 +3709,6 @@ impl WmctermApplication {
         let Some(pane) = self.state.panes.get(&pane) else {
             return Vec::new();
         };
-        let tab_font_size = self.terminal_font_size.min(12.0);
         let preferred_widths: Vec<_> = pane
             .surfaces
             .iter()
@@ -3719,7 +3718,7 @@ impl WmctermApplication {
                     ui::surface_tab_width_at(
                         &surface.title,
                         index,
-                        tab_font_size * 0.6,
+                        gui::BODY_SIZE * 0.6,
                         surface.agent.is_some(),
                     )
                 })
@@ -7332,6 +7331,11 @@ impl WmctermApplication {
             let Some(surface) = surface else {
                 continue;
             };
+            let (font_size, line_height) = if matches!(surface.kind, SurfaceKind::Terminal(_)) {
+                (self.terminal_font_size, self.cell_height())
+            } else {
+                (gui::BODY_SIZE, gui::line_height(gui::BODY_SIZE))
+            };
             let mut terminal_wide_glyphs = Vec::new();
             let (text, spans) = match surface.kind {
                 SurfaceKind::Terminal(id) => self
@@ -7554,8 +7558,7 @@ impl WmctermApplication {
                     .unwrap_or_default(),
                 SurfaceKind::Markdown(_) => {
                     let offset = self.document_scroll.get(&surface.id).copied().unwrap_or(0);
-                    let visible_rows =
-                        ((rect.height - 30.0) / self.cell_height()).max(1.0) as usize;
+                    let visible_rows = ((rect.height - 30.0) / line_height).max(1.0) as usize;
                     let palette = DocumentColors {
                         text: if active { theme_text } else { theme_subtext },
                         muted: theme_subtext,
@@ -7588,8 +7591,7 @@ impl WmctermApplication {
                 }
                 SurfaceKind::Logs(_) => {
                     let offset = self.document_scroll.get(&surface.id).copied().unwrap_or(0);
-                    let visible_rows =
-                        ((rect.height - 30.0) / self.cell_height()).max(1.0) as usize;
+                    let visible_rows = ((rect.height - 30.0) / line_height).max(1.0) as usize;
                     let palette = DocumentColors {
                         text: if active { theme_text } else { theme_subtext },
                         muted: theme_subtext,
@@ -7648,8 +7650,8 @@ impl WmctermApplication {
                         0.0
                     },
                 color: if active { theme_text } else { theme_subtext },
-                font_size: self.terminal_font_size,
-                line_height: self.cell_height(),
+                font_size,
+                line_height,
             });
             blocks.append(&mut terminal_wide_glyphs);
             if let SurfaceKind::Terminal(terminal) = surface.kind
@@ -11792,7 +11794,9 @@ fn agent_request_detail_layout(
         width: (panel.width - 24.0).max(1.0),
         height: (panel.height - 54.0).max(1.0),
     };
-    let columns = ((body.width - 18.0) / (13.0 * 0.6)).floor().max(1.0) as usize;
+    let columns = ((body.width - 18.0) / (gui::BODY_SIZE * 0.6))
+        .floor()
+        .max(1.0) as usize;
     let total_lines = agent_request_detail_lines(message, columns).len();
     let visible_lines = (body.height / 20.0).floor().max(1.0) as usize;
     let max_scroll = total_lines.saturating_sub(visible_lines);

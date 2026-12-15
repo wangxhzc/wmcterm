@@ -519,13 +519,18 @@ controls when enabled.
 
 libghostty-vt 默认启用光标闪烁。终端程序可通过 DECSCUSR 选择闪烁或常亮，使用 CSI 0 SP q 恢复默认样式。窗口根据键盘焦点所属终端的快照读取光标可见性和闪烁标志，每 500 毫秒切换一次闪烁光标的显示状态。焦点转移时重置计时，失焦终端的可见光标保持半透明常亮。
 
-渲染器从系统字体库选择 Inter 或系统无衬线字体，Windows 优先回退到 Segoe UI。
-`egui` 的比例字体用于正文、普通输入框及提示，等宽字体以内置 Maple Mono Normal NF
+窗口初始化时，Linux 通过 `gtk-query-settings` 读取 GTK 界面字体，查询失败时通过
+`gsettings` 读取 GNOME 的 `font-name`。KDE 优先通过 `kreadconfig6` 或 `kreadconfig5`
+读取 `kdeglobals` 的 `General/font`。渲染器按字体族匹配常规字重，保留控件字号，
+匹配失败时回退到系统无衬线字体。Windows 优先选择 Segoe UI，缺失字形依次由微软雅黑和
+内置 Noto Sans CJK SC 补齐。
+`egui` 的比例字体用于正文、工作区卡片、普通输入框及提示，等宽字体以内置 Maple Mono Normal NF
 绘制命令、JSON 和配置。两个字体族共用内置 Noto Sans CJK 字集的简体中文面。
 终端沿用独立的字体配置和网格度量。系统缺少 Noto Sans Mono CJK SC 时，渲染器将同一字集
 注册到终端字体库，供中日韩文字回退使用。
 
-通知正文按字号的 1.4 倍计算行高，向上取整，为中文笔画留出上下空间。
+界面正文、辅助文字和快捷键提示分别使用 13、12 和 11 个逻辑像素。标签页宽度估算和绘制共用正文字号。长标题按字素边界和实际渲染宽度在中间省略，优先保留路径末尾。悬停显示完整标题。存在隐藏标签时，标签栏为隐藏数量和下拉箭头预留 44 个逻辑像素。
+Markdown、日志和通知正文按字号的 1.4 倍计算行高并向上取整。Markdown 和日志按该行高计算可见行数，终端缩放保留界面及文档的布局。
 
 标题栏左侧的侧栏图标按侧栏位置显示分隔线，展开时显示下划线。单击图标触发 `sidebar.toggle`，收起侧栏时释放搜索框焦点。旧配置中的 `navigation.items` 仍接受 `sidebar`，布局时跳过此项。
 

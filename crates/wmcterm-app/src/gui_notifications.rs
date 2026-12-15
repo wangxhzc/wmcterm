@@ -53,8 +53,8 @@ fn message(ui: &mut Ui, area: ERect, text: &str, fg: Color32) {
             ui.add(
                 egui::Label::new(
                     RichText::new(text)
-                        .size(13.)
-                        .line_height(Some(gui::line_height(13.)))
+                        .size(gui::BODY_SIZE)
+                        .line_height(Some(gui::line_height(gui::BODY_SIZE)))
                         .color(fg),
                 )
                 .wrap()
@@ -355,7 +355,7 @@ impl WmctermApplication {
                     self.agent_request_source(request),
                     self.language.details()
                 ),
-                13.,
+                gui::BODY_SIZE,
                 tint(theme.active_border),
             );
             for (index, text) in ui::notification_preview(
@@ -371,7 +371,7 @@ impl WmctermApplication {
                     &mut card_ui,
                     line(content, 22. + index as f32 * 18., 18.),
                     text,
-                    13.,
+                    gui::BODY_SIZE,
                     tint(theme.foreground),
                 );
             }
@@ -494,8 +494,20 @@ impl WmctermApplication {
             title.set_right(content.right() - width - 4.);
             let mut age_area = line(content, 1., 20.);
             age_area.set_left(content.right() - width);
-            label(&mut entry, title, &item.title, 14., tint(theme.foreground));
-            label(&mut entry, age_area, age, 12., tint(theme.weak_foreground));
+            label(
+                &mut entry,
+                title,
+                &item.title,
+                gui::BODY_SIZE,
+                tint(theme.foreground),
+            );
+            label(
+                &mut entry,
+                age_area,
+                age,
+                gui::DETAIL_SIZE,
+                tint(theme.weak_foreground),
+            );
             let scroll = hovered
                 .then_some(self.notification_marquee_line)
                 .filter(|l| *l > 0);
@@ -508,7 +520,7 @@ impl WmctermApplication {
                     &mut entry,
                     line(content, 26. + index as f32 * 20., 20.),
                     text,
-                    13.,
+                    gui::BODY_SIZE,
                     tint(theme.muted_foreground),
                 );
             }
@@ -597,12 +609,14 @@ impl WmctermApplication {
                 (start + layout.visible_lines).min(layout.total_lines),
                 layout.total_lines
             ),
-            12.,
+            gui::DETAIL_SIZE,
             tint(theme.muted_foreground),
         );
         let body = bounds(layout.body);
         dialog.shrink_clip_rect(body);
-        let columns = ((body.width() - 18.) / (13.0 * 0.6)).floor().max(1.) as usize;
+        let columns = ((body.width() - 18.) / (gui::BODY_SIZE * 0.6))
+            .floor()
+            .max(1.) as usize;
         let lines = agent_request_detail_lines(&request.message, columns);
         for (index, text) in lines
             .into_iter()
@@ -613,12 +627,13 @@ impl WmctermApplication {
             // Preserve every character in the decision text, including wide glyphs.
             let pos = body.min + vec2(6., 4. + index as f32 * 20.);
             let fg = tint(theme.foreground);
-            let mut galley =
-                dialog
-                    .painter()
-                    .layout_no_wrap(text.clone(), egui::FontId::monospace(13.), fg);
+            let mut galley = dialog.painter().layout_no_wrap(
+                text.clone(),
+                egui::FontId::monospace(gui::BODY_SIZE),
+                fg,
+            );
             if galley.size().x > body.width() - 18. {
-                let size = 13. * (body.width() - 18.) / galley.size().x;
+                let size = gui::BODY_SIZE * (body.width() - 18.) / galley.size().x;
                 galley = dialog
                     .painter()
                     .layout_no_wrap(text, egui::FontId::monospace(size), fg);

@@ -218,7 +218,7 @@ impl WmctermApplication {
             }
             let button = gui::menu_button(
                 RichText::new(&row.caption)
-                    .size(14.)
+                    .size(gui::BODY_SIZE)
                     .color(color(theme_rgba(fg))),
                 r.size(),
             );

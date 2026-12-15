@@ -26,24 +26,75 @@ fn system_font(db: &Database, families: &[Family<'_>], weight: Weight) -> Option
     })
 }
 
-fn gui_fonts(db: &Database) -> egui::FontDefinitions {
+#[cfg(target_os = "linux")]
+fn desktop_font() -> Option<String> {
+    use std::{env, process::Command};
+
+    if env::var("XDG_CURRENT_DESKTOP")
+        .is_ok_and(|v| v.split(':').any(|d| d.eq_ignore_ascii_case("KDE")))
+    {
+        for tool in ["kreadconfig6", "kreadconfig5"] {
+            if let Some(font) = setting(
+                tool,
+                &[
+                    "--file",
+                    "kdeglobals",
+                    "--group",
+                    "General",
+                    "--key",
+                    "font",
+                ],
+            ) {
+                return Some(font.split(',').next()?.trim().to_owned());
+            }
+        }
+    }
+
+    fn setting(tool: &str, args: &[&str]) -> Option<String> {
+        let output = Command::new(tool).args(args).output().ok()?;
+        let value = String::from_utf8(output.stdout).ok()?;
+        let value = value.trim();
+        (output.status.success() && !value.is_empty()).then(|| value.to_owned())
+    }
+
+    let description = setting("gtk-query-settings", &["gtk-font-name"])
+        .and_then(|line| {
+            line.split_once(':')
+                .map(|(_, value)| value.trim().to_owned())
+        })
+        .or_else(|| {
+            setting(
+                "gsettings",
+                &["get", "org.gnome.desktop.interface", "font-name"],
+            )
+        })?;
+    Some(pango_family(&description).to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn pango_family(description: &str) -> &str {
+    let name = description.trim().trim_matches(['\'', '"']);
+    // GTK and GSettings include a point size. The UI controls its own sizing.
+    let family = name
+        .rsplit_once(' ')
+        .filter(|(_, size)| size.trim_end_matches("px").parse::<f32>().is_ok())
+        .map_or(name, |(family, _)| family.trim_end());
+    family.strip_suffix(" Regular").unwrap_or(family)
+}
+
+fn gui_fonts(db: &Database, desktop: Option<&str>) -> egui::FontDefinitions {
     use Family::{Name, SansSerif};
     use egui::FontFamily::{Monospace, Proportional};
 
     let mut fonts = egui::FontDefinitions::default();
-    let sans = system_font(
-        db,
-        &[
-            Name("Inter"),
-            Name("Inter Variable"),
-            #[cfg(windows)]
-            Name("Segoe UI"),
-            SansSerif,
-            Name("DejaVu Sans"),
-            Name("Liberation Sans"),
-        ],
-        Weight::NORMAL,
-    );
+    let mut families = Vec::new();
+    #[cfg(windows)]
+    families.push(Name("Segoe UI"));
+    if let Some(name) = desktop {
+        families.push(Name(name));
+    }
+    families.extend([SansSerif, Name("DejaVu Sans"), Name("Liberation Sans")]);
+    let sans = system_font(db, &families, Weight::NORMAL);
     fonts.font_data.insert(
         "noto-sc".into(),
         Arc::new(egui::FontData::from_blob(
@@ -64,6 +115,15 @@ fn gui_fonts(db: &Database) -> egui::FontDefinitions {
         body.insert(0, "ui-sans".into());
     }
     body.insert(1, "noto-sc".into());
+    #[cfg(windows)]
+    if let Some(yahei) = system_font(
+        db,
+        &[Name("Microsoft YaHei"), Name("微软雅黑")],
+        Weight::NORMAL,
+    ) {
+        fonts.font_data.insert("yahei".into(), Arc::new(yahei));
+        body.insert(1, "yahei".into());
+    }
     body.push("maple".into()); // Nerd Font workspace and tab icons
     let code = fonts.families.get_mut(&Monospace).unwrap();
     code.insert(0, "maple".into());
@@ -83,19 +143,16 @@ fn gui_fonts(db: &Database) -> egui::FontDefinitions {
             family.push("symbols".into());
         }
     }
-    // Use one face for Latin and Chinese, independent of installed bold weights.
-    let mut card = fonts.families[&Proportional].clone();
-    card.retain(|name| name != "noto-sc");
-    card.insert(0, "noto-sc".into());
-    fonts
-        .families
-        .insert(egui::FontFamily::Name("workspace-card".into()), card);
     fonts
 }
 
 impl GpuRenderer {
     pub fn gui_fonts(&self) -> egui::FontDefinitions {
-        gui_fonts(self.font_system.db())
+        #[cfg(target_os = "linux")]
+        let desktop = desktop_font();
+        #[cfg(not(target_os = "linux"))]
+        let desktop: Option<String> = None;
+        gui_fonts(self.font_system.db(), desktop.as_deref())
     }
 
     pub fn set_gui(&mut self, ctx: &egui::Context, mut output: egui::FullOutput) {
@@ -184,13 +241,28 @@ mod tests {
         assert_ne!(index("Noto Sans Mono CJK SC"), NOTO_SC_INDEX);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_family_preserves_multiword_names_and_uses_the_requested_face() {
+        assert_eq!(pango_family("'Noto Sans CJK SC 10'"), "Noto Sans CJK SC");
+        assert_eq!(pango_family("\"Ubuntu Sans 10.5px\""), "Ubuntu Sans");
+        assert_eq!(pango_family("DejaVu Sans Regular 11"), "DejaVu Sans");
+        let mut db = Database::new();
+        db.load_font_source(glyphon::cosmic_text::fontdb::Source::Binary(Arc::new(
+            NOTO_SANS_CJK,
+        )));
+        let fonts = gui_fonts(&db, Some("Noto Sans CJK SC"));
+        assert_eq!(fonts.families[&FontFamily::Proportional][0], "ui-sans");
+        assert_eq!(fonts.font_data["ui-sans"].index, NOTO_SC_INDEX);
+    }
+
     #[test]
     fn gui_without_system_fonts_keeps_cjk_and_monospace_metrics_at_each_scale() {
         let ctx = egui::Context::default();
-        let definitions = gui_fonts(&Database::new());
+        let definitions = gui_fonts(&Database::new(), None);
         assert_eq!(definitions.families[&FontFamily::Monospace][0], "maple");
         assert_eq!(
-            definitions.families[&FontFamily::Name("workspace-card".into())][0],
+            definitions.families[&FontFamily::Proportional][1],
             "noto-sc"
         );
         ctx.set_fonts(definitions);
@@ -205,8 +277,7 @@ mod tests {
                 ui.ctx().fonts_mut(|fonts| {
                     let body = FontId::proportional(14.);
                     let code = FontId::monospace(14.);
-                    let card = FontId::new(14., FontFamily::Name("workspace-card".into()));
-                    for font in [&body, &code, &card] {
+                    for font in [&body, &code] {
                         assert!(fonts.has_glyphs(font, "中文，工作树。Aa09{}"));
                     }
                     assert!(fonts.glyph_width(&body, 'W') > fonts.glyph_width(&body, 'i'));
