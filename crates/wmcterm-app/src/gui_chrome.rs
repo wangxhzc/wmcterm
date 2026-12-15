@@ -97,11 +97,6 @@ fn tab_text(
     rendered
 }
 
-fn tab_title(ui: &Ui, title: ERect, number: ERect, text: String, size: f32, fg: Color32) -> ERect {
-    let rendered = tab_text(ui, title, text, size, fg, egui::Align::LEFT);
-    number.translate(vec2((rendered.right() - title.right()).min(0.), 0.))
-}
-
 fn tab_button(ui: &Ui, area: ERect, text: &str, size: f32, fg: Color32, bg: Color32) {
     if !area.is_positive() {
         return;
@@ -944,10 +939,10 @@ impl WmctermApplication {
             if label != full {
                 response.on_hover_text(full);
             }
-            let number = tab_title(ui, bounds(title), bounds(number), label, size, fg);
+            tab_text(ui, bounds(title), label, size, fg, egui::Align::LEFT);
             tab_text(
                 ui,
-                number,
+                bounds(number),
                 (tab.index + 1).to_string(),
                 size,
                 fg,
@@ -1096,30 +1091,43 @@ mod tests {
     }
 
     #[test]
-    fn tab_number_follows_proportional_title_and_stays_clear_of_close() {
+    fn tab_number_stays_next_to_close_for_short_and_elided_titles() {
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let title = rect(10., 10., 120., 25.);
-            let limit = rect(134., 10., 18., 25.);
-            for text in ["iiiiiiiiiiiiiiiiiiii", "Claude Code", "中文 e\u{301}"] {
+            let cell = BODY_SIZE * 0.6;
+            for (index, text) in [
+                "Shell",
+                "iiiiiiiiiiiiiiiiiiii",
+                "中文 e\u{301}",
+                "a very long terminal title that must be elided",
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let width = ui
                     .painter()
                     .layout_no_wrap(text.into(), FontId::proportional(BODY_SIZE), Color32::WHITE)
                     .size()
                     .x;
-                let number = tab_title(ui, title, limit, text.into(), BODY_SIZE, Color32::WHITE);
-                assert!((number.left() - title.left() - width - 4.).abs() < 1.);
+                let pane = ui::Bounds {
+                    x: 0.,
+                    y: 0.,
+                    width: 500.,
+                    height: 300.,
+                };
+                let index = index * 9;
+                let tab =
+                    &ui::surface_tabs_layout(pane, &[ui::surface_tab_width(width, index, cell)], 0)
+                        [0];
+                let (title, number) =
+                    ui::surface_tab_text_bounds(tab.bounds, tab.close, index, cell);
+                let close = tab.close.unwrap();
+                assert!((close.x - number.x - number.width - 1.).abs() < 0.01);
+                assert!(title.x + title.width < number.x);
+                if width < 180. {
+                    assert!(title.width >= width && title.width - width < 5.);
+                }
             }
-            let number = tab_title(
-                ui,
-                title,
-                limit,
-                "terminal workspace ".repeat(5),
-                BODY_SIZE,
-                Color32::WHITE,
-            );
-            assert!(number.left() <= limit.left());
-            assert!(limit.left() - number.left() < 14.);
         });
         output.textures_delta.clear();
     }

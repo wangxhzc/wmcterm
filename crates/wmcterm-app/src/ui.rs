@@ -652,16 +652,20 @@ fn split_agent_spinner(title: &str) -> (Option<char>, &str) {
 /// when a title is short or contains wide characters.
 const SURFACE_TAB_LEFT_INSET: f32 = 7.0;
 const SURFACE_TAB_TITLE_NUMBER_GAP: f32 = 4.0;
-const SURFACE_TAB_TITLE_SHAPING_SLACK: f32 = 4.0;
-const SURFACE_TAB_NUMBER_CLOSE_GAP: f32 = 4.0;
-const SURFACE_TAB_NUMBER_SLACK: f32 = 4.0;
-const SURFACE_TAB_MAX_CLOSE_WIDTH: f32 = 24.0;
+const SURFACE_TAB_TITLE_SHAPING_SLACK: f32 = 1.0;
+const SURFACE_TAB_NUMBER_CLOSE_GAP: f32 = 1.0;
+const SURFACE_TAB_NUMBER_SLACK: f32 = 2.0;
+const SURFACE_TAB_MAX_CLOSE_WIDTH: f32 = 20.0;
 
 pub(crate) fn surface_tab_width_at(title: &str, index: usize, cell_width: f32, agent: bool) -> f32 {
-    let title_columns = display_width(&surface_tab_title(title, agent)) as f32;
+    let width = display_width(&surface_tab_title(title, agent)) as f32 * cell_width;
+    surface_tab_width(width, index, cell_width)
+}
+
+pub(crate) fn surface_tab_width(title_width: f32, index: usize, cell_width: f32) -> f32 {
     let number_columns = display_width(&(index + 1).to_string()) as f32;
     (SURFACE_TAB_LEFT_INSET
-        + title_columns * cell_width
+        + title_width
         + SURFACE_TAB_TITLE_SHAPING_SLACK
         + SURFACE_TAB_TITLE_NUMBER_GAP
         + number_columns * cell_width
@@ -926,9 +930,7 @@ pub(crate) fn surface_tabs_layout(
                 height: 25.0,
             };
             x += width;
-            let close_width = (width * 0.22)
-                .clamp(16.0, SURFACE_TAB_MAX_CLOSE_WIDTH)
-                .min(width);
+            let close_width = SURFACE_TAB_MAX_CLOSE_WIDTH.min(width);
             SurfaceTab {
                 index,
                 bounds,
@@ -1513,7 +1515,7 @@ mod tests {
         );
         let equally_visible = surface_tab_width_at("a title that …", 0, 8.0, false);
         assert!(long > equally_visible);
-        assert_eq!(surface_tab_width_at("tab", 0, 8.0, false), 79.0);
+        assert_eq!(surface_tab_width_at("tab", 0, 8.0, false), 67.0);
         assert_eq!(
             surface_tab_width_at("终端", 0, 8.0, false),
             surface_tab_width_at("term", 0, 8.0, false)
@@ -1554,9 +1556,9 @@ mod tests {
                 height: 25.0,
             };
             let close = Bounds {
-                x: tab.x + tab.width - 24.0,
+                x: tab.x + tab.width - SURFACE_TAB_MAX_CLOSE_WIDTH,
                 y: tab.y,
-                width: 24.0,
+                width: SURFACE_TAB_MAX_CLOSE_WIDTH,
                 height: tab.height,
             };
             let (title, number) = surface_tab_text_bounds(tab, Some(close), index, 7.2);

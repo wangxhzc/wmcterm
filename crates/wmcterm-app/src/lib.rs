@@ -3715,12 +3715,14 @@ impl WmctermApplication {
             .enumerate()
             .map(|(index, surface)| {
                 self.state.surfaces.get(surface).map_or(64.0, |surface| {
-                    ui::surface_tab_width_at(
-                        &surface.title,
-                        index,
-                        gui::BODY_SIZE * 0.6,
-                        surface.agent.is_some(),
-                    )
+                    let agent = surface.agent.is_some();
+                    let cell_width = gui::BODY_SIZE * 0.6;
+                    if let Some(gui) = &self.gui {
+                        let title = ui::surface_tab_title(&surface.title, agent);
+                        ui::surface_tab_width(gui.tab_title_width(title), index, cell_width)
+                    } else {
+                        ui::surface_tab_width_at(&surface.title, index, cell_width, agent)
+                    }
                 })
             })
             .collect();

@@ -140,6 +140,15 @@ pub(super) fn button(
 }
 
 impl Gui {
+    pub(super) fn tab_title_width(&self, title: String) -> f32 {
+        self.ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(title, egui::FontId::proportional(BODY_SIZE), Color32::WHITE)
+                .size()
+                .x
+        })
+    }
+
     // Modifiers and a click can arrive before the next egui frame.
     fn modifiers(&self) -> egui::Modifiers {
         self.state
